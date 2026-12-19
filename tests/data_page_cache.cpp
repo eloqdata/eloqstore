@@ -6,11 +6,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstdlib>
+#include <future>
 #include <string>
 #include <vector>
 
 #include "common.h"
 #include "fail_point.h"
+#include "storage/shard.h"
 #include "test_utils.h"
 
 using test_util::MapVerifier;
@@ -154,6 +156,80 @@ TEST_CASE("data page cache: works in append mode", "[data_page_cache]")
     REQUIRE(store->DataCacheHits() + store->DataCacheMisses() == 50);
     // Pages just written should be in cache from WritePage promotion.
     REQUIRE(store->DataCacheHits() > 0);
+}
+
+TEST_CASE("compaction preserves the physical addresses of a live scan snapshot",
+          "[data_page_cache][compact]")
+{
+    using namespace eloqstore;
+    KvOptions opts = CacheOpts(/*append=*/true);
+    opts.pages_per_file_shift = 1;  // One data page and its root fill a file.
+    opts.file_amplify_factor = 0;   // Only compact on explicit request.
+    EloqStore *store = InitStore(opts);
+
+    // Retain a reader's snapshot across compaction without relying on timing.
+    // Access the mapping and release its last reference on the shard thread.
+    MappingSnapshot::Ref reader;
+    std::vector<FilePageId> before, after, current;
+    std::promise<void> captured, finished;
+    BatchWriteRequest write;
+    write.SetTableId(test_tbl_id);
+    write.AddWrite("k", "v", 1, WriteOp::Upsert);
+    auto mapping = []
+    {
+        auto *mgr = shard->IndexManager()->RootMetaManager();
+        return mgr->FindNoErase(test_tbl_id)
+            ->meta_.mapper_->GetMappingSnapshot();
+    };
+    auto addresses = [](const MappingSnapshot::Ref &snapshot)
+    {
+        std::vector<FilePageId> ids;
+        for (PageId id = 0; id < snapshot->mapping_tbl_.size(); ++id)
+        {
+            ids.push_back(snapshot->ToFilePage(id));
+        }
+        return ids;
+    };
+    REQUIRE(store->ExecAsyn(&write,
+                            0,
+                            [&](KvRequest *req)
+                            {
+                                if (req->Error() == KvError::NoError)
+                                {
+                                    reader = mapping();
+                                    before = addresses(reader);
+                                }
+                                captured.set_value();
+                            }));
+    captured.get_future().wait();
+    REQUIRE(write.Error() == KvError::NoError);
+
+    CompactRequest compact;
+    compact.SetTableId(test_tbl_id);
+    REQUIRE(store->ExecAsyn(&compact,
+                            0,
+                            [&](KvRequest *)
+                            {
+                                after = addresses(reader);
+                                current = addresses(mapping());
+                                reader = MappingSnapshot::Ref();
+                                finished.set_value();
+                            }));
+    finished.get_future().wait();
+    REQUIRE(compact.Error() == KvError::NoError);
+    REQUIRE(before.size() == 2);
+    REQUIRE(after == before);
+    REQUIRE(current.size() == before.size());
+    REQUIRE(current[0] != before[0]);
+    REQUIRE(current[1] != before[1]);
+
+    store->ResetDataCacheCounters();
+    ReadRequest read;
+    read.SetArgs(test_tbl_id, "k");
+    store->ExecSync(&read);
+    REQUIRE(read.Error() == KvError::NoError);
+    REQUIRE(read.value_ == "v");
+    REQUIRE(store->DataCacheHits() == 1);
 }
 
 #ifndef NDEBUG

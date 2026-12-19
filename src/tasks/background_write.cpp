@@ -12,44 +12,6 @@
 
 namespace eloqstore
 {
-class MovingCachedPages
-{
-public:
-    MovingCachedPages(size_t cap)
-    {
-        pages_.reserve(cap);
-    }
-    ~MovingCachedPages()
-    {
-        // Moving operations are aborted
-        for (auto &entry : pages_)
-        {
-            entry.handle->SetFilePageId(entry.src_fp_id);
-        }
-    }
-    void Add(MemCachedPage::Handle handle, FilePageId src_fp_id)
-    {
-        pages_.push_back({std::move(handle), src_fp_id});
-    }
-    void Finish()
-    {
-        // Moving operations are succeed
-        for (auto &entry : pages_)
-        {
-            entry.handle.Reset();
-        }
-        pages_.clear();
-    }
-
-private:
-    struct Entry
-    {
-        MemCachedPage::Handle handle;
-        FilePageId src_fp_id;
-    };
-    std::vector<Entry> pages_;
-};
-
 namespace
 {
 bool FilePageLess(const std::pair<FilePageId, PageId> &lhs,
@@ -139,11 +101,9 @@ KvError BackgroundWrite::Compact()
     // installs an AppendAllocator, so segment compaction runs whenever the
     // segment mapping exceeds its amplification threshold, regardless of the
     // data-page mode.
-    MovingCachedPages moving_cached(
-        opts->data_append_mode ? cow_meta_.mapper_->MappingCount() : 0);
     if (opts->data_append_mode)
     {
-        err = DoCompactDataFile(moving_cached);
+        err = DoCompactDataFile();
         CHECK_KV_ERR(err);
     }
     if (cow_meta_.segment_mapper_ != nullptr)
@@ -156,13 +116,12 @@ KvError BackgroundWrite::Compact()
     // compaction just produced this state and must not re-signal itself.
     err = UpdateMeta(/*trigger_compact=*/false);
     CHECK_KV_ERR(err);
-    moving_cached.Finish();
     RunFileGc();
     LOG(INFO) << "finish compaction on " << tbl_ident_;
     return KvError::NoError;
 }
 
-KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
+KvError BackgroundWrite::DoCompactDataFile()
 {
     const KvOptions *opts = Options();
     PageMapper *mapper = cow_meta_.mapper_.get();
@@ -280,12 +239,11 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
                 if (handle && !handle->IsDetached())
                 {
                     auto [_, new_fp_id] = AllocatePage(page_id);
-                    FilePageId src_fp_id = handle->GetFilePageId();
-                    handle->SetFilePageId(new_fp_id);
-                    err = WritePage(handle, new_fp_id);
-                    // WritePage can report an error before it returns.
-                    // Include this page in rollback even on that path.
-                    moving_cached.Add(std::move(handle), src_fp_id);
+                    // Readers still resolve this shared page through its
+                    // source address. Keep a pin through publication, and
+                    // give the I/O its own pin on the unchanged bytes.
+                    cow_meta_.moved_pages_.emplace_back(handle.Get());
+                    err = WritePage(VarPage(std::move(handle)), new_fp_id);
                     CHECK_KV_ERR(err);
                 }
                 else

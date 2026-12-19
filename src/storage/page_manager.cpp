@@ -400,6 +400,26 @@ void PageManager::UpdateRoot(const TableIdent &tbl_ident, CowRootMeta new_meta)
     auto *entry = root_meta_mgr_.Find(tbl_ident);
     assert(entry != nullptr);
     RootMeta &meta = entry->meta_;
+    // Compaction wrote the destination IDs into the private mapping. Before
+    // reusing a cache entry, preserve its source ID in every older snapshot
+    // so readers and file GC agree on which files those snapshots need.
+    for (const auto &page : new_meta.moved_pages_)
+    {
+        MaybeYield();
+        MappingSnapshot *current = new_meta.mapper_->GetMapping();
+        for (MappingSnapshot *snapshot : meta.mapping_snapshots_)
+        {
+            if (snapshot != current)
+            {
+                snapshot->Unswizzling(page.Get());
+            }
+        }
+        const PageId id = page->GetPageId();
+        assert(MappingSnapshot::IsFilePageId(current->mapping_tbl_.Get(id)));
+        page->SetFilePageId(current->ToFilePage(id));
+        current->AddSwizzling(id, page.Get());
+    }
+
     meta.root_id_ = new_meta.root_id_;
     meta.ttl_root_id_ = new_meta.ttl_root_id_;
     if (meta.mapper_ != nullptr && !Options()->data_append_mode)
