@@ -72,9 +72,12 @@ requests in each `PendingWriteQueue`.
   per-file utilization re-checked against `file_amplify_factor`), then over
   segment files (`segment_file_amplify_factor`, yielding every
   `segment_compact_yield_every` segments to the low-priority queue); one
-  `UpdateMeta(false)`; one `RunFileGc`. The segment pass is also part of the
-  append-mode compaction pipeline; non-append segment compaction is not a
-  supported mode.
+  `UpdateMeta(false)`; one `RunFileGc`. When moving cached index or data
+  pages, compaction pins the source pages and records destination IDs only in
+  the private mapping. After the manifest commits, `UpdateRoot` replaces
+  each shared cache pointer in older snapshots with its source ID before
+  binding the cache entry to the destination. An in-flight scan can keep
+  reading the source file, and aborting a move simply releases its pins.
 - **TTL cleanup** (`CleanExpiredKeys`): when `RootMeta::next_expire_ts_` has
   passed, scan the TTL tree range `[0, now]`, delete expired keys from both
   trees.

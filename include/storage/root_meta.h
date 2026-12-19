@@ -266,6 +266,9 @@ struct CowRootMeta
     FilePageId first_unflushed_fp_id_{0};
     FilePageId first_unflushed_seg_fp_id_{0};
     RootMetaMgr::Handle root_handle_{};
+    // Compaction pins cached source pages until UpdateRoot can rebind them.
+    // Discarding this CoW root on failure only releases the pins.
+    std::vector<MemCachedPage::Handle> moved_pages_;
 };
 
 }  // namespace eloqstore

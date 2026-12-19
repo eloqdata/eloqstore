@@ -7,8 +7,6 @@
 
 namespace eloqstore
 {
-class MovingCachedPages;
-
 class BackgroundWrite : public WriteTask
 {
 public:
@@ -48,7 +46,7 @@ private:
      * `cow_meta_.mapper_`; does NOT call UpdateMeta or RunFileGc -- the
      * caller (`Compact`) batches the flush across both passes.
      */
-    KvError DoCompactDataFile(MovingCachedPages &moving_cached);
+    KvError DoCompactDataFile();
 
     /**
      * @brief Rewrite loop for under-utilized segment files. Operates on

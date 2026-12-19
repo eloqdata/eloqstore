@@ -279,13 +279,6 @@ KvError WriteTask::WritePage(MemCachedPage::Handle &page)
     auto [page_id, file_page_id] = AllocatePage(page->GetPageId());
     page->SetPageId(page_id);
     page->SetFilePageId(file_page_id);
-    return WritePage(page, file_page_id);
-}
-
-KvError WriteTask::WritePage(MemCachedPage::Handle &page,
-                             FilePageId file_page_id)
-{
-    SetChecksum({page->PagePtr(), Options()->data_page_size});
     // Create a temporary handle for VarPage to keep pinning during IO.
     MemCachedPage::Handle io_handle(page.Get());
     return WritePage(VarPage(std::move(io_handle)), file_page_id);
@@ -479,6 +472,13 @@ void WriteTask::WritePageCallback(VarPage page, KvError err)
     {
         MemCachedPage::Handle &handle = std::get<MemCachedPage::Handle>(page);
         MemCachedPage *idx_page = handle.Get();
+        // An already cached page is a compaction source. Its mapping
+        // must stay unchanged until the entire CoW root commits.
+        if (!idx_page->IsDetached())
+        {
+            assert(Type() == TaskType::BackgroundWrite);
+            break;
+        }
         if (err == KvError::NoError)
         {
             shard->IndexManager()->FinishIo(cow_meta_.mapper_->GetMapping(),

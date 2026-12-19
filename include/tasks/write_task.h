@@ -155,7 +155,6 @@ protected:
     KvError WritePage(DataPage &&page);
     KvError WritePage(OverflowPage &&page);
     KvError WritePage(MemCachedPage::Handle &page);
-    KvError WritePage(MemCachedPage::Handle &page, FilePageId file_page_id);
     KvError WritePage(VarPage page, FilePageId file_page_id);
     KvError AppendWritePage(VarPage page, FilePageId file_page_id);
     void FlushAppendWrites();
