@@ -304,3 +304,15 @@ snapshots), the live tables of branch and archive manifests on disk
 (`ProcessOneManifest`), the in-flight guard
 (`BranchGuard::least_unflushed_value_file_id_`, the head's file), and
 `DeleteUnreferencedLocalValueFiles`.
+
+## Binaries without the layout
+
+A separated partition is refused by any binary that carries the manifest
+guard of doc 06, with or without this layout: its manifest records end with
+the separated layout section, which such a binary does not know, so `Replay`
+returns `KvError::UnsupportedFormat` and nothing of the partition is read,
+written or deleted. A binary older than the guard ignores the section and
+corrupts the partition. The guard therefore has to be in every production
+binary before `kv_separation` is turned on anywhere. This binary treats its
+own section the same way: a version byte it does not know, or bytes after the
+section, and the partition is refused.

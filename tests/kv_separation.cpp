@@ -16,12 +16,16 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "coding.h"
 #include "common.h"
+#include "storage/root_meta.h"
 #include "test_utils.h"
 
 using eloqstore::KvError;
@@ -1015,4 +1019,95 @@ TEST_CASE("kv separation: the layout is fixed when a partition is created",
         store.Stop();
     }
     CleanupLocalStore(opts);
+}
+
+TEST_CASE(
+    "kv separation: a manifest section the binary cannot decode is "
+    "refused",
+    "[kv_separation][format-guard]")
+{
+    using eloqstore::ManifestBuilder;
+    const eloqstore::KvOptions opts = SeparatedOpts();
+    CleanupLocalStore(opts);
+    const eloqstore::TableIdent tbl{"sepguard", 0};
+    eloqstore::EloqStore store(opts);
+    REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+    MapVerifier verify(tbl, &store);
+    verify.SetAutoClean(false);
+    verify.SetValueSize(1000);
+    verify.Upsert(0, 500);
+    verify.Validate();
+    store.Stop();
+
+    auto slurp = [](const std::string &path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        REQUIRE(in);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    auto spit = [](const std::string &path, const std::string &bytes)
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        REQUIRE(out);
+    };
+    auto read = [&](uint64_t key)
+    {
+        eloqstore::ReadRequest req;
+        const std::string k = test_util::Key(key, 7);
+        req.SetArgs(tbl, k);
+        store.ExecSync(&req);
+        return req.Error();
+    };
+    auto write_one = [&]
+    {
+        std::vector<eloqstore::WriteDataEntry> entries;
+        entries.emplace_back(
+            test_util::Key(9000, 7), "v", 1, eloqstore::WriteOp::Upsert);
+        eloqstore::BatchWriteRequest req;
+        req.SetArgs(tbl, std::move(entries));
+        store.ExecSync(&req);
+        return req.Error();
+    };
+
+    // The snapshot of a separated partition ends with the separated layout
+    // section. Give it bytes after that section, as a later version of the
+    // section might have.
+    const std::string path =
+        opts.store_path[0] + '/' + tbl.ToString() + '/' +
+        eloqstore::BranchManifestFileName(eloqstore::MainBranchName, 0);
+    const std::string original = slurp(path);
+    REQUIRE(original.size() > ManifestBuilder::header_bytes);
+    const uint32_t payload_len =
+        eloqstore::DecodeFixed32(original.data() + ManifestBuilder::offset_len);
+    const eloqstore::PageId root = eloqstore::DecodeFixed32(
+        original.data() + ManifestBuilder::offset_root);
+    const eloqstore::PageId ttl_root = eloqstore::DecodeFixed32(
+        original.data() + ManifestBuilder::offset_ttl_root);
+    const size_t first_record = (ManifestBuilder::header_bytes + payload_len +
+                                 eloqstore::page_align - 1) &
+                                ~(size_t{eloqstore::page_align} - 1);
+    REQUIRE(original.size() >= first_record);
+    ManifestBuilder builder;
+    builder.Reset();
+    builder.AppendSegmentMapping(
+        original.substr(ManifestBuilder::header_bytes, payload_len) +
+        std::string("\x01newer"));
+    const std::string newer = std::string(builder.Finalize(root, ttl_root)) +
+                              original.substr(first_record);
+    spit(path, newer);
+
+    REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+    REQUIRE(read(0) == KvError::UnsupportedFormat);
+    REQUIRE(write_one() == KvError::UnsupportedFormat);
+    store.Stop();
+    REQUIRE(slurp(path) == newer);
+
+    // With its own manifest back the partition is whole.
+    spit(path, original);
+    REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+    verify.Validate();
+    verify.Upsert(500, 600);
+    verify.Validate();
+    store.Stop();
 }

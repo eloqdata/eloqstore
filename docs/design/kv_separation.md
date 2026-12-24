@@ -1369,25 +1369,33 @@ misreads it in two places:
   parses the pointer bytes as segment ids. A replace or delete takes the
   overflow path and frees the page ids it decodes from the pointer bytes.
 
-Two guards close this. Each protects only the binaries that carry it. That is
-acceptable while the engine has no production deployment, and neither guard
-is urgent, but both must be in every binary that goes to production, from the
-first one on.
+One guard closes this, and it is in the code (the commit "refuse a manifest
+with content this binary does not know", which applies to the classic code
+alone). It protects only the binaries that carry it, so it must be in every
+binary that goes to production, from the first one on, before a separated
+partition can exist.
 
-- **Unknown value type.** The decoder reports a combination of flag bits it
-  does not know as an unknown type and never decodes it as another type. The
-  framing of an entry does not depend on its type, so an iterator can step
-  over the entry.
-  - A point read returns an unknown-type status for the key.
-  - A scan skips the entry. Whether it should end with the status instead is
-    open: skipping makes a separated partition look empty to such a binary.
-  - A write task that has to rewrite a leaf holding such an entry fails with
-    the status. It must not skip there, because leaving the entry out of the
-    rewritten leaf drops the key.
-- **Unknown manifest content.** Not designed yet. The entry guard does not
-  cover it: compaction moves whole pages without decoding an entry, commits,
-  and can rewrite the snapshot. One candidate is that the decoders reject a
-  payload they do not fully understand.
+- **Unknown manifest content.** The decoders refuse a record that holds bytes
+  after the last section they know: `Replay` returns
+  `KvError::UnsupportedFormat` and the partition is not opened. Every use of
+  a partition starts with a replay of its manifest (open, reopen, file GC,
+  snapshot install), so such a binary reads, writes and deletes nothing of a
+  separated partition. Two rules make this exact:
+  - A separated partition's snapshot and log records always carry the
+    separated layout section, from the first record on.
+  - The section goes after the segment mapping section, which a separated
+    partition always writes, empty if need be. That section has no tag, so a
+    decoder takes whatever follows the branch metadata for it.
+
+  A binary with the feature applies the same rule to its own section: a
+  version it does not know, or bytes after the section, is refused with the
+  same status.
+- **Unknown value type.** Not implemented, and not needed for separated
+  partitions: a binary with the manifest guard never decodes an entry of a
+  partition it has refused. It stays available as a second line of defence
+  (the decoder reports the pointer combination as an unknown type and never
+  decodes it as another); its cost is the `ValueKind` change in the classic
+  code.
 
 File GC of such a binary leaves value files alone, because it acts only on the
 file names it knows.
@@ -1742,6 +1750,9 @@ for local stores:
   `max_compact_concurrency` compaction rounds per shard (default 1).
 - Every new data, value and segment file preallocated, and appends handed to
   io_uring's workers (both layouts).
+- The manifest guard: a record with content the replayer does not know is
+  refused with `UnsupportedFormat`, in the classic code and for the separated
+  layout's own section.
 
 Not in the code yet:
 
@@ -1754,7 +1765,6 @@ Not in the code yet:
 - The metrics under [Observability](#observability). The benchmark tree
   (`eloqstore_qos_kvsep`) has counters for device I/O by issuer, GC work and
   scheduling, written for the benchmark and not ported.
-- A manifest guard that binaries without the feature reject.
 - The options in the bindings: the C API, and with it the Rust and Python
   SDKs, have no setter for `kv_separation`, the value file size or
   `max_compact_concurrency`.
@@ -1793,16 +1803,15 @@ Three choices were made without data, to be checked by measurement:
    at a time. See [Data-page GC](#data-page-gc).
 3. **The dead-list threshold** of one eighth of the partition's bytes on disk.
 
-Two known gaps are accepted for now:
+One known gap is accepted for now, and one is settled:
 
 1. **Fresh files that are already victims.** Values just under half a page
    make data-page GC rewrite a partition without gaining space; see
    [Fresh files that are already victims](#fresh-files-that-are-already-victims).
    The case is expected to be rare. A value-file reclamation efficiency that
    stays at or below 1 in production is the signal to revisit the accounting.
-2. **Rejection by binaries without the feature.** Such a binary opens a
-   separated partition and corrupts it; see
-   [Binaries without the feature](#binaries-without-the-feature). The guard
-   for entries is decided: an unknown value type is reported as unknown. The
-   guard for the manifest is not designed. Neither is urgent while the engine
-   has no production deployment; both must be settled before the first one.
+2. **Rejection by binaries without the feature.** Settled 2026-12-24 by the
+   manifest guard; see
+   [Binaries without the feature](#binaries-without-the-feature). What is
+   left is a release rule, not code: the guard has to ship in every
+   production binary before the option is turned on anywhere.
