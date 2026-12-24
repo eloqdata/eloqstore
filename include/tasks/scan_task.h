@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "direct_io_buffer.h"
 #include "error.h"
 #include "storage/data_page.h"
 #include "storage/mem_cached_page.h"
@@ -36,7 +37,25 @@ public:
      * @return The kind decoded from the entry.
      */
     ValueKind Kind() const;
-    KvError ResolveValue(std::string &value);
+    /**
+     * @brief The value of the current entry.
+     *
+     * For a pointer entry (separated layout) the data page it points to is
+     * needed. The first such entry of a stretch reads the data pages of the
+     * entries that follow it in its key page as well, all together and with
+     * adjacent pages as one range, so that the next calls find theirs
+     * already read; see ReadAhead.
+     * @param[out] value The value.
+     * @param ahead_entries How many entries from the current one on the
+     * caller will still ask for, at most; bounds what is read ahead.
+     * @param ahead_bytes How many bytes of values the caller will still take,
+     * at most.
+     * @return KvError::LargeValueUnsupported for a very large value;
+     * otherwise the error of the read, or KvError::NoError.
+     */
+    KvError ResolveValue(std::string &value,
+                         size_t ahead_entries = 1,
+                         size_t ahead_bytes = 0);
     uint64_t ExpireTs() const;
     uint64_t Timestamp() const;
 
@@ -70,7 +89,41 @@ private:
     const compression::DictCompression *compression_{nullptr};
     /// Whether the partition is in the separated layout; set by Seek.
     bool separated_{false};
+    /// Whether the scan walks the TTL tree; set by Seek.
+    bool ttl_{false};
     std::vector<IndexFrame> index_stack_;
+
+    /** Most data pages read ahead for one stretch of entries. */
+    static constexpr size_t kReadAheadPages = 128;
+    /**
+     * Positions of the data pages read ahead, ascending. The page at
+     * read_ahead_positions_[i] is the i-th page of read_ahead_buf_.
+     */
+    std::vector<FilePageId> read_ahead_positions_;
+    /** The data pages read ahead, one after the other. */
+    DirectIoBuffer read_ahead_buf_;
+
+    /**
+     * @brief Read the data pages that the pointer entries from the current
+     * one on point to, within the current key page.
+     *
+     * The distinct positions are sorted and adjacent ones merged into
+     * ranges, and all ranges are read together. Right after a bulk load
+     * neighbouring keys share data pages and most of them merge; after
+     * random updates there is about one page per entry, but the reads no
+     * longer wait for each other.
+     * @param ahead_entries Most entries to look at.
+     * @param ahead_bytes Stop once the entries looked at hold this many
+     * bytes; 0 for no bound.
+     * @return The error of the read, or KvError::NoError.
+     */
+    KvError ReadAhead(size_t ahead_entries, size_t ahead_bytes);
+    /**
+     * @brief The data page at a position, if it was read ahead.
+     * @param position Position in the data stream.
+     * @return The page, or null.
+     */
+    const char *ReadAheadPage(FilePageId position) const;
 
     void ResetPrefetchState();
     void ClearIndexStack();

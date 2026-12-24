@@ -484,7 +484,8 @@ KvError ReadPointedValue(const TableIdent &tbl_id,
                          std::string_view key,
                          std::string_view encoded_ptr,
                          std::string &value,
-                         const compression::DictCompression *compression)
+                         const compression::DictCompression *compression,
+                         const char *head_page)
 {
     ValuePointer ptr;
     if (!ValuePointer::Decode(encoded_ptr, ptr))
@@ -496,17 +497,23 @@ KvError ReadPointedValue(const TableIdent &tbl_id,
     const uint32_t page_size = opts->data_page_size;
 
     // The data page that holds the entry. Data pages of a separated
-    // partition are not cached, so this is always a storage read.
-    Page page(true);
-    KvError err = IoMgr()->ReadValuePages(tbl_id, ptr.position_, 1, page.Ptr());
-    CHECK_KV_ERR(err);
-    if (TypeOfPage(page.Ptr()) != PageType::Data)
+    // partition are not cached, so this is a storage read unless the caller
+    // has done it.
+    Page page(head_page == nullptr);
+    KvError err = KvError::NoError;
+    if (head_page == nullptr)
+    {
+        err = IoMgr()->ReadValuePages(tbl_id, ptr.position_, 1, page.Ptr());
+        CHECK_KV_ERR(err);
+        head_page = page.Ptr();
+    }
+    if (TypeOfPage(head_page) != PageType::Data)
     {
         LOG(ERROR) << "value pointer of " << tbl_id << " names position "
                    << ptr.position_ << ", which is not a data page";
         return KvError::Corrupted;
     }
-    DataPageIter iter(std::string_view(page.Ptr(), page_size), opts);
+    DataPageIter iter(std::string_view(head_page, page_size), opts);
     if (!iter.Seek(key) || Comp()->Compare(iter.Key(), key) != 0)
     {
         LOG(ERROR) << "data page at position " << ptr.position_ << " of "

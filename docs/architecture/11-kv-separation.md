@@ -3,7 +3,8 @@
 Source: `include/storage/data_stream.h`, `src/storage/data_stream.cpp`,
 `include/storage/data_page.h` (`ValueKind`), `src/tasks/batch_write_task.cpp`
 (`AppendValueEntry`, `RetireValue`), `src/tasks/task.cpp`
-(`ReadPointedValue`), `src/tasks/background_write.cpp`
+(`ReadPointedValue`), `src/tasks/scan_task.cpp` (`ScanIterator::ReadAhead`),
+`src/tasks/background_write.cpp`
 (`DoCompactValueFiles`), `src/file_gc.cpp`, `tests/kv_separation.cpp`.
 
 This doc describes what the code does. The design, its reasons and the parts
@@ -168,7 +169,32 @@ per run inside a file, split at file boundaries.
 Expiry semantics are the classic ones: reads do not filter by expire time;
 the write path and `CleanExpiredKeys` remove expired entries.
 
-Scans resolve each pointer by itself for now (one read per entry).
+### Scans
+
+`ScanIterator` walks key pages. For a separated partition it takes them from
+the page cache, one per `PrefetchFromStack` call (a miss loads and caches the
+page); the classic path reads `prefetch_page_num` leaves from storage per
+batch, which would be one read after the other here.
+
+`ResolveValue` of a pointer entry looks for the data page among the pages
+read ahead (`ReadAheadPage`). When it is not there, `ReadAhead` walks the
+entries from the current one to the end of the key page, bounded by what the
+request can still take (`page_entries_`, `page_size_`) and by
+`kReadAheadPages` (128), collects the positions of their data pages, sorts
+them, drops duplicates, merges adjacent positions into
+`AsyncIoManager::ValuePageRange`s and reads them with
+`AsyncIoManager::ReadValueRanges`: all requests are sent before the task
+waits, one request per run of pages inside a value file, every page verified
+by its checksum. The pages stay in the iterator's buffer, in position order,
+until the next `ReadAhead`. `ReadPointedValue` then gets the page as
+`head_page` and reads nothing but the continuation pages of an overflow
+value.
+
+Right after a load in key order the pages of a run are adjacent and merge
+into a few ranges. After scattered updates there is about one page per
+entry: the number of reads is the same as resolving each pointer by itself,
+but they are in flight together. Scans of the TTL tree and of classic
+partitions are unchanged.
 
 ## Manifest
 

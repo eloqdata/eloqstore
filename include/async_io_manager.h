@@ -158,6 +158,48 @@ public:
         return KvError::InvalidArgs;
     }
 
+    /** A run of consecutive pages of a partition's data stream. */
+    struct ValuePageRange
+    {
+        FilePageId position_{0};  ///< Position of the first page.
+        uint32_t page_cnt_{0};    ///< Number of pages.
+    };
+
+    /**
+     * @brief Read several runs of pages of a partition's data stream into
+     * one buffer, with all the requests in flight together (separated
+     * layout). A scan uses it for the data pages its next entries point to.
+     *
+     * The pages of the runs are stored one after the other in @p dst, in the
+     * order of @p ranges. As in ReadValuePages there is one request per run
+     * of pages inside one value file, and every page is verified by its
+     * checksum.
+     *
+     * @param tbl_id The partition.
+     * @param ranges The runs to read.
+     * @param[out] dst Buffer for all the pages, aligned for direct I/O.
+     * @return KvError::NoError; KvError::Corrupted if a page fails its
+     * checksum; otherwise the error of a read.
+     */
+    virtual KvError ReadValueRanges(const TableIdent &tbl_id,
+                                    std::span<const ValuePageRange> ranges,
+                                    char *dst)
+    {
+        // Without a way to issue them together: one run after the other.
+        const uint32_t page_size = options_->data_page_size;
+        for (const ValuePageRange &range : ranges)
+        {
+            KvError err =
+                ReadValuePages(tbl_id, range.position_, range.page_cnt_, dst);
+            if (err != KvError::NoError)
+            {
+                return err;
+            }
+            dst += static_cast<size_t>(range.page_cnt_) * page_size;
+        }
+        return KvError::NoError;
+    }
+
     /**
      * @brief Write one page of a partition's data stream (separated layout)
      * without aggregation. The write is asynchronous, like WritePage.
@@ -654,6 +696,9 @@ public:
                            uint32_t page_cnt,
                            char *dst,
                            bool verify_checksum = true) override;
+    KvError ReadValueRanges(const TableIdent &tbl_id,
+                            std::span<const ValuePageRange> ranges,
+                            char *dst) override;
     KvError WriteValuePage(const TableIdent &tbl_id,
                            VarPage page,
                            FilePageId position) override;

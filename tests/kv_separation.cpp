@@ -1021,6 +1021,61 @@ TEST_CASE("kv separation: the layout is fixed when a partition is created",
     CleanupLocalStore(opts);
 }
 
+TEST_CASE("kv separation: scans read the data pages ahead together",
+          "[kv_separation][scan]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoValidate(false);
+    verify.SetValueSize(1000);
+    // Loaded in key order: neighbouring keys share data pages, so the pages
+    // a scan needs are adjacent and merge into few ranges.
+    verify.Upsert(0, 3000);
+    for (size_t page_entries : {size_t{1}, size_t{7}, size_t{100}, SIZE_MAX})
+    {
+        verify.Scan(0, 3000, page_entries);
+        verify.Scan(1234, 1300, page_entries);
+    }
+    // A byte limit ends a page of results before the entry limit does.
+    verify.Scan(0, 3000, SIZE_MAX, 4096);
+    verify.Scan(100, 2900, 50, 64 * 1024);
+
+    // Rewritten in strides, several times over: the entries of one key page
+    // now point all over the data stream, one data page per entry or so, and
+    // some of them into the same page.
+    for (uint64_t stride : {7, 5, 3})
+    {
+        for (uint64_t first = 0; first < stride; first += 2)
+        {
+            for (uint64_t key = first; key < 3000; key += stride)
+            {
+                verify.Upsert(key, key + 1);
+            }
+        }
+    }
+    // Values larger than a page among them: their first page is read ahead
+    // with the others, their continuation pages by the entry itself.
+    verify.SetValueSize(9000);
+    for (uint64_t key = 50; key < 3000; key += 211)
+    {
+        verify.Upsert(key, key + 1);
+    }
+    verify.SetValueSize(1000);
+    for (size_t page_entries : {size_t{1}, size_t{7}, size_t{100}, SIZE_MAX})
+    {
+        verify.Scan(0, 3000, page_entries);
+        verify.Scan(1234, 1300, page_entries);
+    }
+    verify.Scan(0, 3000, SIZE_MAX, 4096);
+    verify.Scan(100, 2900, 50, 64 * 1024);
+    verify.Validate();
+
+    Restart(store);
+    verify.Scan(0, 3000, 300);
+    verify.Validate();
+}
+
 TEST_CASE(
     "kv separation: a manifest section the binary cannot decode is "
     "refused",

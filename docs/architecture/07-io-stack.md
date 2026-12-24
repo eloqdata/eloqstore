@@ -89,8 +89,10 @@ carries the class in its two low bits (`DataFileKey`, `SegmentFileKey`,
 `ValueFileKey`), `TypedFileName` turns a typed id into the on-disk name, and
 `BranchFileRange::max_value_file_id_` resolves a value file to its branch and
 term. `ReadValuePages` reads consecutive pages of the value files into one
-buffer, one request per run inside a file; `WriteValuePage` and
-`SubmitMergedWrite` with a `ValueFileKey` write them. Cloud uploads and
+buffer, one request per run inside a file; `ReadValueRanges` reads several
+such runs with all requests in flight together (scans read data pages ahead
+with it); `WriteValuePage` and `SubmitMergedWrite` with a `ValueFileKey`
+write them. Cloud uploads and
 standby replication of value files are not implemented yet, and
 `kv_separation` is refused in those modes.
 

@@ -209,6 +209,9 @@ KvError ResolveValueOrMetadata(const TableIdent &tbl_id,
  * @param[out] value The value, decompressed.
  * @param compression Dictionary of the partition, for dictionary-compressed
  * values.
+ * @param head_page The data page at the pointer's position, if the caller
+ * has read it already (a scan reads the pages of several entries together);
+ * null to read it here.
  * @return KvError::Corrupted if the pointer or the pages it names do not hold
  * the entry; otherwise the error of the read, or KvError::NoError.
  */
@@ -216,7 +219,8 @@ KvError ReadPointedValue(const TableIdent &tbl_id,
                          std::string_view key,
                          std::string_view encoded_ptr,
                          std::string &value,
-                         const compression::DictCompression *compression);
+                         const compression::DictCompression *compression,
+                         const char *head_page = nullptr);
 /**
  * @brief Decode overflow pointers.
  * @param encoded The encoded overflow pointers.

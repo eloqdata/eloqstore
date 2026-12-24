@@ -29,6 +29,9 @@ via their next-links, prefetching up to `prefetch_page_num` leaves per batch
 entry/byte pagination limit; `HasRemaining()` tells the caller to resubmit
 from the last key. Holding the mapping snapshot for the whole scan page keeps
 the view consistent; very large values abort with `LargeValueUnsupported`.
+In a separated partition the leaves are key pages, taken from the page cache,
+and the data pages their entries point to are read ahead a run of entries at
+a time (doc 11, "Scans").
 
 ## Batch write (`BatchWriteTask`)
 

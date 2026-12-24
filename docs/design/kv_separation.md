@@ -583,7 +583,8 @@ It has four users:
   the range of its data page and continuation pages.
 - **Scans.** The data page positions collected from a run of key entries are
   sorted, and adjacent positions are merged into ranges. Right after a bulk
-  load most of them merge.
+  load most of them merge. The ranges of one run are read with all their
+  requests in flight together (`ReadValueRanges`).
 - **Data-page GC**, for the front-to-back read of a victim.
 - **Relocation of an overflow value** by GC.
 
@@ -595,19 +596,27 @@ first, as for any read.
 `ScanIterator` already walks leaves through an index stack. In the separated
 layout the leaves it walks are key pages:
 
-1. Position on the begin key in a key page.
+1. Position on the begin key in a key page. Key pages come from the page
+   cache, one at a time; a miss loads the page and caches it. (A classic scan
+   reads its leaves from storage in batches of `prefetch_page_num`. A key
+   page holds the entries of many data pages, so there is nothing to batch.)
 2. Take the next run of entries and collect the distinct data page positions
-   they reference. An overflow entry adds its continuation pages. Entries
+   they reference. A run ends with the key page, with what the request can
+   still take (its entry and byte limits), or at 128 data pages. Entries
    whose expire time has passed are not skipped (see [TTL](#ttl)).
 3. Read those pages as ranges of the data stream, merging adjacent
-   positions, and emit the entries in key order, seeking each key in its
-   page.
+   positions, with all the ranges in flight together, and emit the entries
+   in key order, seeking each key in its page. An overflow entry reads its
+   continuation pages when it is emitted; only its first page is part of the
+   run.
 
 Right after a bulk load, neighbouring keys share data pages and the scan reads
 about as many pages as today. After keys have been updated at random, a scan
 approaches one page read per key. GC does not change that. It packs the
 entries it moves in the order it reads them, and only the entries inside one
-data page are sorted.
+data page are sorted. Reading the pages of a run together does not lower that
+count; it takes the wait out of it, since the reads no longer queue behind
+each other.
 
 Very large values end a scan with `LargeValueUnsupported`, as today.
 
@@ -1734,6 +1743,8 @@ for local stores:
   the file live table.
 - The read path: point reads, floors and scans resolve pointers, with range
   reads of the data stream.
+- Scans that take key pages from the cache and read the data pages of a run
+  of entries together, adjacent ones as one range.
 - Key pages always cached.
 - Two append aggregators and the write-buffer rule.
 - File GC of value files: retention by the live tables of live snapshots and
@@ -1759,8 +1770,6 @@ Not in the code yet:
 - Cloud mode (one upload state per stream, the cloud buffer rules, the
   prefix-read counters) and standby replication of value files. The option
   is refused in those modes until then.
-- Scans that merge adjacent data pages into range reads, and key pages from
-  the cache in scans. Scans resolve each pointer by itself for now.
 - The key-page merge rule for short pages.
 - The metrics under [Observability](#observability). The benchmark tree
   (`eloqstore_qos_kvsep`) has counters for device I/O by issuer, GC work and

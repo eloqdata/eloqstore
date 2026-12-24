@@ -1075,6 +1075,165 @@ KvError IouringMgr::ReadValuePages(const TableIdent &tbl_id,
     return KvError::NoError;
 }
 
+KvError IouringMgr::ReadValueRanges(const TableIdent &tbl_id,
+                                    std::span<const ValuePageRange> ranges,
+                                    char *dst)
+{
+    /** One request: a run of pages inside one value file. */
+    struct RangeReq : BaseReq
+    {
+        LruFD::Ref fd_ref_;
+        char *dst_{nullptr};
+        size_t len_{0};
+        size_t done_{0};  ///< Bytes read so far; a short read continues.
+        uint64_t offset_{0};
+        FilePageId position_{0};
+        bool sent_{false};
+        bool finished_{false};
+    };
+
+    const uint32_t page_size = options_->data_page_size;
+    const uint32_t pages_per_file = uint32_t{1}
+                                    << options_->value_pages_per_file_shift;
+    // Every request is prepared before the first one is sent: the completion
+    // loop holds pointers into this vector.
+    std::vector<RangeReq> reqs;
+    reqs.reserve(ranges.size() + 1);
+    char *out = dst;
+    for (const ValuePageRange &range : ranges)
+    {
+        FilePageId position = range.position_;
+        uint32_t page_cnt = range.page_cnt_;
+        while (page_cnt > 0)
+        {
+            auto [file_id, offset] =
+                ConvFilePageId(position, /*value_file=*/true);
+            const uint32_t page_in_file =
+                static_cast<uint32_t>(position & (pages_per_file - 1));
+            const uint32_t run =
+                std::min(page_cnt, pages_per_file - page_in_file);
+            std::string branch_name;
+            uint64_t term;
+            if (!GetBranchNameAndTerm(
+                    tbl_id, ValueFileKey(file_id), branch_name, term))
+            {
+                LOG(WARNING)
+                    << "ReadValueRanges missing branch/term for position "
+                    << position << ", value file " << file_id << " in table "
+                    << tbl_id;
+                return KvError::ResourceMissing;
+            }
+            auto [fd_ref, err] =
+                OpenFD(tbl_id, ValueFileKey(file_id), true, branch_name, term);
+            if (err == KvError::NotFound)
+            {
+                err = KvError::ResourceMissing;
+            }
+            CHECK_KV_ERR(err);
+            RangeReq &req = reqs.emplace_back();
+            req.task_ = ThdTask();
+            req.fd_ref_ = std::move(fd_ref);
+            req.dst_ = out;
+            req.len_ = static_cast<size_t>(run) * page_size;
+            req.offset_ = offset;
+            req.position_ = position;
+            out += req.len_;
+            position += run;
+            page_cnt -= run;
+        }
+    }
+
+    // Send every request, then wait; a short or interrupted read is sent
+    // again for the rest.
+    KvError failure = KvError::NoError;
+    while (true)
+    {
+        bool all_finished = true;
+        for (RangeReq &req : reqs)
+        {
+            if (req.finished_)
+            {
+                continue;
+            }
+            if (req.sent_)
+            {
+                const int res = req.res_;
+                if (res == 0)
+                {
+                    LOG(ERROR)
+                        << "read value pages failed, reach end of file, "
+                        << "position " << req.position_ << " of " << tbl_id;
+                    failure = KvError::EndOfFile;
+                }
+                else if (res < 0)
+                {
+                    const KvError read_err = ToKvError(res);
+                    if (read_err != KvError::TryAgain)
+                    {
+                        failure = read_err;
+                    }
+                }
+                else
+                {
+                    req.done_ += static_cast<size_t>(res);
+                }
+                if (failure != KvError::NoError)
+                {
+                    break;
+                }
+                if (req.done_ >= req.len_)
+                {
+                    req.finished_ = true;
+                    continue;
+                }
+            }
+            auto [fd, registered] = req.fd_ref_.FdPair();
+            io_uring_sqe *sqe = GetSQE(UserDataType::BaseReq, &req);
+            if (registered)
+            {
+                sqe->flags |= IOSQE_FIXED_FILE;
+            }
+            io_uring_prep_read(sqe,
+                               fd,
+                               req.dst_ + req.done_,
+                               static_cast<unsigned>(req.len_ - req.done_),
+                               req.offset_ + req.done_);
+            req.sent_ = true;
+            req.res_ = 0;
+            all_finished = false;
+        }
+        if (failure != KvError::NoError || all_finished)
+        {
+            break;
+        }
+        ThdTask()->WaitIo();
+    }
+    if (failure != KvError::NoError)
+    {
+        // The requests still in flight point into reqs: let them complete
+        // before it goes away.
+        ThdTask()->WaitIo();
+        return failure;
+    }
+
+    if (!options_->skip_verify_checksum)
+    {
+        for (const RangeReq &req : reqs)
+        {
+            for (size_t off = 0; off < req.len_; off += page_size)
+            {
+                if (!ValidateChecksum({req.dst_ + off, page_size}))
+                {
+                    LOG(ERROR) << "corrupted " << tbl_id << " data stream page "
+                               << req.position_ + off / page_size;
+                    return KvError::Corrupted;
+                }
+            }
+        }
+    }
+    return KvError::NoError;
+}
+
 KvError IouringMgr::WritePageTo(const TableIdent &tbl_id,
                                 TypedFileId file_key,
                                 uint32_t offset,
