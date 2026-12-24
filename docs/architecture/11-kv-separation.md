@@ -52,7 +52,7 @@ differs.
   the `value_file_size` key of the `[permanent]` section sets it from a size.
   It is small because the value file is the unit of data-page GC (space
   comes back one whole file at a time, and the partition's writes wait while
-  a file is collected) and, once cloud mode is supported, the unit of upload.
+  a file is collected) and, in cloud mode, the unit of upload.
   It is permanent: every stored position encodes it. Code that splits a
   position must say which stream it belongs to
   (`ConvFilePageId(position, /*value_file=*/true)`,
@@ -330,6 +330,47 @@ snapshots), the live tables of branch and archive manifests on disk
 (`ProcessOneManifest`), the in-flight guard
 (`BranchGuard::least_unflushed_value_file_id_`, the head's file), and
 `DeleteUnreferencedLocalValueFiles`.
+
+## Cloud mode
+
+Value files are files of the local cache over objects of the same name, like
+data files (doc 07). What is specific to a second append stream:
+
+- **One upload state per stream.** `WriteTask` has `upload_state_` (data
+  files, and the manifest once the data file is uploaded) and
+  `value_upload_state_`; `MutableUploadState(value_stream)` picks one, and
+  `CloudStoreMgr::OnFileRangeWritePrepared` and `UploadFile` pick by the
+  file's class. A sealed value file is uploaded while the task goes on
+  (`OnDataFileSealed` with a `ValueFileKey`); the commit uploads both tails
+  (`SyncFiles`, which allows one dirty file per stream) and then writes the
+  manifest.
+- **Cloud buffers.** An upload state holds a cloud buffer as large as a file
+  (the larger of the two file sizes) for most of a task. With
+  `kv_separation` on, upload states never take the pool's reserve
+  (`KvOptions::CloudBufferReserve`: a quarter of
+  `direct_io_buffer_pool_size`, between 1 and 4), which is left for
+  downloads and for uploads in flight, so a task that holds its upload
+  buffers and needs a download always gets a buffer
+  (`CloudStoreMgr::AcquireUploadStateBuffers`, counted in
+  `upload_state_buffers_` until the buffer is back in the pool). A task of a
+  separated partition takes both buffers in one step and before its write
+  buffer, and submits the other stream's write buffer before it waits for a
+  replacement after a seal (`WriteTask::EnsureUploadBuffersBeforeWrite`).
+  `ReleaseCloudBuffer` wakes every waiter, since they wait for different
+  things. The pool must hold at least 3 buffers (0 = no limit);
+  `ValidateOptions` rejects a smaller one.
+- **Cache.** `RestoreLocalCacheState` accepts value files and drops the
+  newest one, like the newest data file. `EstimateFileSize` and `CreateFile`
+  account a value file by `ValueFileSize()`. Prewarm lists and downloads
+  value files (`PrewarmFile::is_value`).
+- **File GC.** `ExecuteCloudGC` classifies value files and deletes those
+  that are neither retained nor guarded (`DeleteUnreferencedCloudValueFiles`,
+  the rule of the local version), then schedules the cleanup of their cached
+  copies. `CloudStoreMgr::DeleteBranchFiles` deletes a branch's value files
+  with its data files.
+
+Standby replication of value files is not implemented; `kv_separation` is
+refused with `enable_local_standby`.
 
 ## Binaries without the layout
 

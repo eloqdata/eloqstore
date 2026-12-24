@@ -212,6 +212,31 @@ KvError DeleteUnreferencedCloudSegmentFiles(
     const RetainedFiles &retained_segment_files,
     const BranchGuardMap &branch_guards,
     CloudStoreMgr *cloud_mgr);
+
+/**
+ * @brief Delete the value files in the cloud that nothing references
+ * (separated layout).
+ *
+ * The rule is that of DeleteUnreferencedLocalValueFiles: a file is kept if
+ * it is in @p retained_value_files or protected by the in-flight write guard
+ * of its branch. A file of a term newer than the process is never deleted.
+ *
+ * @param tbl_id The partition.
+ * @param value_files Names of the value files listed in the cloud.
+ * @param retained_value_files Value files that must be kept.
+ * @param branch_guards In-flight write guard per branch.
+ * @param[out] deleted_filenames Names of the files deleted, for the cleanup
+ * of their copies in the local cache.
+ * @param cloud_mgr The I/O manager of the shard.
+ * @return The error of a delete request, or KvError::NoError.
+ */
+KvError DeleteUnreferencedCloudValueFiles(
+    const TableIdent &tbl_id,
+    const std::vector<std::string> &value_files,
+    const RetainedFiles &retained_value_files,
+    const BranchGuardMap &branch_guards,
+    std::vector<std::string> &deleted_filenames,
+    CloudStoreMgr *cloud_mgr);
 }  // namespace FileGarbageCollector
 
 }  // namespace eloqstore

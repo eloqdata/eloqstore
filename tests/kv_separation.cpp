@@ -1166,3 +1166,29 @@ TEST_CASE(
     verify.Validate();
     store.Stop();
 }
+
+TEST_CASE("kv separation: which store modes take the option", "[kv_separation]")
+{
+    using eloqstore::EloqStore;
+    // A local store needs append mode.
+    eloqstore::KvOptions opts = SeparatedOpts();
+    REQUIRE(EloqStore::ValidateOptions(opts));
+    opts.data_append_mode = false;
+    REQUIRE_FALSE(EloqStore::ValidateOptions(opts));
+
+    // A store with a standby is valid without the layout and not with it:
+    // value files are not replicated yet.
+    opts = append_opts;
+    opts.enable_local_standby = true;
+    REQUIRE(EloqStore::ValidateOptions(opts));
+    opts.kv_separation = true;
+    REQUIRE_FALSE(EloqStore::ValidateOptions(opts));
+
+    // Cloud storage takes it, given cloud buffers for a task's two upload
+    // states and a reserve.
+    opts = cloud_options;
+    opts.kv_separation = true;
+    REQUIRE(EloqStore::ValidateOptions(opts));
+    opts.direct_io_buffer_pool_size = 2;
+    REQUIRE_FALSE(EloqStore::ValidateOptions(opts));
+}

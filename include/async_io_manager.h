@@ -374,6 +374,32 @@ public:
     {
         (void) buffer;
     }
+    /**
+     * @brief Take cloud buffers for the upload states of a write task, all
+     * of them in one step (cloud mode).
+     *
+     * Waits until that many are free and the upload states of the shard
+     * stay within their share of the pool, which is the pool less
+     * KvOptions::CloudBufferReserve. A task that waits here has taken none
+     * of them yet.
+     * @param task The task that waits.
+     * @param[out] buffers One buffer per upload state.
+     */
+    virtual void AcquireUploadStateBuffers(KvTask *task,
+                                           std::span<DirectIoBuffer> buffers)
+    {
+        (void) task;
+        (void) buffers;
+    }
+    /**
+     * @brief Give back a buffer taken with AcquireUploadStateBuffers. It may
+     * have travelled with an upload in the meantime.
+     * @param buffer The buffer.
+     */
+    virtual void ReleaseUploadStateBuffer(DirectIoBuffer buffer)
+    {
+        (void) buffer;
+    }
 
     // Append-mode write buffer pool helpers (default no-op).
     virtual char *AcquireWriteBuffer(uint16_t &buf_index)
@@ -1461,6 +1487,9 @@ public:
     }
     DirectIoBuffer AcquireCloudBuffer(KvTask *task) override;
     void ReleaseCloudBuffer(DirectIoBuffer buffer) override;
+    void AcquireUploadStateBuffers(KvTask *task,
+                                   std::span<DirectIoBuffer> buffers) override;
+    void ReleaseUploadStateBuffer(DirectIoBuffer buffer) override;
     PrewarmStats &GetPrewarmStats()
     {
         return prewarm_stats_;
@@ -1750,6 +1779,11 @@ private:
     size_t inflight_cloud_slots_{0};
     WaitingZone cloud_slot_waiting_;
     size_t inflight_cloud_buffers_{0};
+    /**
+     * Of inflight_cloud_buffers_, those taken for upload states of write
+     * tasks and not given back yet (AcquireUploadStateBuffers).
+     */
+    size_t upload_state_buffers_{0};
     WaitingZone cloud_buffer_waiting_;
 
     friend class Prewarmer;

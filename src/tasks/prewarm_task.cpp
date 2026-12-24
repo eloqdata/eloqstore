@@ -166,6 +166,7 @@ void Prewarmer::Run()
 
         const char *file_kind_str = file.is_manifest  ? "manifest"
                                     : file.is_segment ? "segment"
+                                    : file.is_value   ? "value"
                                                       : "data";
         std::string log_filename;
         TypedFileId typed_id;
@@ -179,6 +180,12 @@ void Prewarmer::Run()
             log_filename =
                 SegmentFileName(file.file_id, file.branch_name, file.term);
             typed_id = SegmentFileKey(file.file_id);
+        }
+        else if (file.is_value)
+        {
+            log_filename =
+                ValueFileName(file.file_id, file.branch_name, file.term);
+            typed_id = ValueFileKey(file.file_id);
         }
         else
         {
@@ -573,6 +580,19 @@ void PrewarmService::PrewarmCloudCache(const std::string &remote_path,
                 file.branch_name = std::string(branch_name);
                 file.is_manifest = false;
                 file.is_segment = true;
+            }
+            else if (file_type == FileNameValue)
+            {
+                std::string_view branch_name;
+                if (!ParseValueFileSuffix(
+                        suffix, file.file_id, branch_name, file.term))
+                {
+                    total_files_skipped++;
+                    continue;
+                }
+                file.branch_name = std::string(branch_name);
+                file.is_manifest = false;
+                file.is_value = true;
             }
             else
             {

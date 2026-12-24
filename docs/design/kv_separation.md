@@ -866,9 +866,15 @@ Mechanics:
     step. It waits until two are available and takes both, never one and then
     the other, so a task waiting for them holds none. A task that writes one
     stream only, such as a compaction that only moves mapped pages, takes one.
+    (In the code every write task of a separated partition takes both;
+    telling the one-stream tasks apart is left for later.)
   - **Cloud buffers before write buffers.** The task takes them before its
     first write buffer, so submitting a write buffer never waits on the cloud
-    pool.
+    pool. The replacement after a seal is taken at the same point, before
+    the write buffer for the next file, and the other stream's write buffer
+    is submitted first if it is not yet: a task never waits for a cloud
+    buffer while it holds a write buffer it has not submitted
+    (`WriteTask::EnsureUploadBuffersBeforeWrite`).
   - **A reserve.** The pool has two kinds of users. An upload state keeps its
     buffer for most of a task and returns it only when the task gets as far
     as an upload. A download, or an upload in flight, keeps a buffer for one
@@ -900,9 +906,25 @@ Mechanics:
   tasks. The pool's default is not changed, because a buffer is as large as a
   data file and the default data file is 1 GiB; a separated store in cloud
   mode sets the pool for its own file sizes (value files are 8 MiB by
-  default, data files are whatever `pages_per_file_shift` says). The reserve of four is a starting
-  value. One is enough for progress, and more keeps downloads from queueing
-  behind each other. The pool must be at least the reserve plus two.
+  default, data files are whatever `pages_per_file_shift` says). The reserve
+  of four is a starting value. One is enough for progress, and more keeps
+  downloads from queueing behind each other.
+
+  As implemented (`KvOptions::CloudBufferReserve`,
+  `CloudStoreMgr::AcquireUploadStateBuffers`):
+  - The reserve is a quarter of the pool, at least one and at most four, so
+    four with the default pool of 16. The pool must hold at least three
+    buffers (two for one task, one in reserve); `kv_separation` with cloud
+    storage and a smaller pool is not a valid configuration. A pool of 0
+    has no limit and no reserve.
+  - A buffer taken for an upload state counts against the upload states'
+    share until it is back in the pool, also while it travels with the
+    upload of a sealed file. That is stricter than the rule needs: the
+    replacement a task asks for after a seal can wait for that upload. It
+    keeps the accounting in one place.
+  - The reserve exists only while `kv_separation` is on. A store without it
+    takes and returns cloud buffers exactly as before.
+  - A cloud buffer is sized to the larger of a data file and a value file.
 
 GC output goes to the stream it came from, together with fresh writes:
 relocated entries to the data stream, moved pages to the mapped stream. A
@@ -1351,7 +1373,7 @@ without an error. See
 | `overflow_pointers` (existing) | No effect on separated partitions; overflow values use continuation pages. |
 | `buffer_pool_size` (existing) | Must now hold the key pages; see [Memory and sizing](#memory-and-sizing). |
 | `write_buffer_size`, `write_buffer_ratio` (existing) | A write task of a separated partition can hold two write buffers, one per stream, so the pool serves half as many tasks before writes get smaller. |
-| `direct_io_buffer_pool_size` (existing) | In cloud mode a write task of a separated partition holds two cloud buffers, and a reserve is kept for downloads. The pool has to be about twice the wanted write concurrency plus the reserve; 32 is the suggested value with 8 MiB files. Its memory per shard is the buffer count times the file size. |
+| `direct_io_buffer_pool_size` (existing) | In cloud mode a write task of a separated partition holds two cloud buffers, and a reserve is kept for downloads (a quarter of the pool, between one and four buffers). The pool has to be about twice the wanted write concurrency plus the reserve; 32 is the suggested value with 8 MiB files. It must be at least 3, or 0 for no limit. Its memory per shard is the buffer count times the larger of the two file sizes. |
 | `pages_per_file_shift` (existing) | Size of data files only. In a separated partition they hold the index and key pages. The default stays 1 GiB: stores created with it depend on it. |
 | `max_compact_concurrency` (new, default 1) | Compaction rounds one shard runs at a time, both layouts; 0 = no limit. See [Data-page GC](#data-page-gc). Decided 2026-12-23. |
 | `value_pages_per_file_shift` (new, permanent; ini key `value_file_size`) | Size of value files: 8 MiB by default (shift 11 with 4 KiB pages). The value file is the GC unit and, in cloud mode, the upload unit, so it is small; a larger value means fewer files per partition and longer GC rounds. Decided 2026-12-23. |
@@ -1524,6 +1546,16 @@ The model is unchanged.
   once per key, so the reduction of random reads stands. They are still
   background reads on the local device, and they are counted on their own
   (see [Observability](#observability)).
+
+  The rest of the cloud code treats value files as it treats data files:
+  - the restore of the local cache at start drops the newest value file,
+    like the newest data file, because it may hold appends the cloud never
+    received;
+  - prewarm downloads value files;
+  - cloud file GC deletes the value files that neither a live snapshot, nor a
+    manifest in the cloud, nor the in-flight guard keeps, and then their
+    copies in the local cache;
+  - deleting a branch deletes its value files.
 - **Standby.** Replication must copy value files. The rsync job of the
   standby service (`StandbyService::StartRsyncJob`) copies the files named
   `data_*` and nothing else, then the manifest. Left as it is, a standby
@@ -1727,10 +1759,11 @@ The model is unchanged.
 
 ## Implementation status
 
-As of 2026-12-24, on the branch `feat/kv-separation`, not committed.
+As of 2026-12-24, on the branch `feat/kv-separation`.
 
-In the code, with tests (`tests/value_kind.cpp`, `tests/kv_separation.cpp`),
-for local stores:
+In the code, with tests (`tests/value_kind.cpp`, `tests/kv_separation.cpp`,
+and the `[kv_separation]` cases of `tests/cloud.cpp`), for local and cloud
+stores:
 
 - `ValueKind`, with the pointer kind, in the builder, the iterator and every
   reader of the flag bits.
@@ -1764,12 +1797,15 @@ for local stores:
 - The manifest guard: a record with content the replayer does not know is
   refused with `UnsupportedFormat`, in the classic code and for the separated
   layout's own section.
+- Cloud mode: one upload state per stream, the cloud buffer rules, uploads of
+  sealed value files and of both tails before the manifest, downloads, the
+  cache restore, prewarm, cloud file GC and branch deletion of value files.
 
 Not in the code yet:
 
-- Cloud mode (one upload state per stream, the cloud buffer rules, the
-  prefix-read counters) and standby replication of value files. The option
-  is refused in those modes until then.
+- Standby replication of value files. The option is refused with a standby
+  until then.
+- The prefix-read counters of cloud mode, with the other metrics below.
 - The key-page merge rule for short pages.
 - The metrics under [Observability](#observability). The benchmark tree
   (`eloqstore_qos_kvsep`) has counters for device I/O by issuer, GC work and

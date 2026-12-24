@@ -169,14 +169,30 @@ void SeedActiveBranchGuardFromInMemory(const TableIdent &tbl_id,
 }
 
 bool ParseCloudCleanupFilename(std::string_view filename,
-                               FileId &file_id,
+                               TypedFileId &typed_id,
                                uint64_t &term)
 {
     auto [type, suffix] = ParseFileName(filename);
+    FileId file_id = 0;
     if (type == FileNameData)
     {
         std::string_view branch_name;
-        return ParseDataFileSuffix(suffix, file_id, branch_name, term);
+        if (!ParseDataFileSuffix(suffix, file_id, branch_name, term))
+        {
+            return false;
+        }
+        typed_id = DataFileKey(file_id);
+        return true;
+    }
+    if (type == FileNameValue)
+    {
+        std::string_view branch_name;
+        if (!ParseValueFileSuffix(suffix, file_id, branch_name, term))
+        {
+            return false;
+        }
+        typed_id = ValueFileKey(file_id);
+        return true;
     }
     if (type == FileNameManifest)
     {
@@ -187,7 +203,7 @@ bool ParseCloudCleanupFilename(std::string_view filename,
         {
             return false;
         }
-        file_id = IouringMgr::LruFD::kManifest.value_;
+        typed_id = IouringMgr::LruFD::kManifest;
         return true;
     }
     return false;
@@ -203,17 +219,13 @@ void CollectLocalCleanupTargets(
     targets.reserve(deleted_filenames.size());
     for (const std::string &filename : deleted_filenames)
     {
-        FileId file_id = 0;
+        TypedFileId typed_id;
         uint64_t term = 0;
-        if (!ParseCloudCleanupFilename(filename, file_id, term))
+        if (!ParseCloudCleanupFilename(filename, typed_id, term))
         {
             continue;
         }
 
-        const TypedFileId typed_id =
-            file_id == IouringMgr::LruFD::kManifest.value_
-                ? IouringMgr::LruFD::kManifest
-                : DataFileKey(file_id);
         IouringMgr::LruFD::Ref fd_ref =
             cloud_mgr->GetOpenedFD(tbl_id, typed_id);
         if (fd_ref != nullptr && fd_ref.Get()->term_ == term)
@@ -1670,6 +1682,108 @@ KvError DeleteUnreferencedCloudSegmentFiles(
     return KvError::NoError;
 }
 
+KvError DeleteUnreferencedCloudValueFiles(
+    const TableIdent &tbl_id,
+    const std::vector<std::string> &value_files,
+    const RetainedFiles &retained_value_files,
+    const BranchGuardMap &branch_guards,
+    std::vector<std::string> &deleted_filenames,
+    CloudStoreMgr *cloud_mgr)
+{
+    std::vector<std::string> files_to_delete;
+    std::vector<std::string> names_to_delete;
+    const uint64_t process_term = cloud_mgr->ProcessTerm();
+
+    uint64_t poll_i = 0;
+    for (const std::string &file_name : value_files)
+    {
+        if (poll_i++ % kYieldPollStride == 0)
+        {
+            MaybeYield();
+        }
+        auto ret = ParseFileName(file_name);
+        if (ret.first != FileNameValue)
+        {
+            continue;
+        }
+
+        FileId file_id = 0;
+        std::string_view branch_name;
+        uint64_t term = 0;
+        if (!ParseValueFileSuffix(ret.second, file_id, branch_name, term))
+        {
+            LOG(ERROR) << "Failed to parse value file suffix: " << file_name
+                       << ", skipping";
+            continue;
+        }
+
+        // A file of a newer term belongs to another process.
+        if (term > process_term)
+        {
+            continue;
+        }
+
+        if (retained_value_files.contains(
+                RetainedFileKey{file_id, std::string(branch_name), term}))
+        {
+            continue;
+        }
+
+        // In-flight write guard, as in DeleteUnreferencedLocalValueFiles.
+        absl::string_view absl_branch(branch_name.data(), branch_name.size());
+        auto it = branch_guards.find(absl_branch);
+        if (it == branch_guards.end())
+        {
+            if (branch_name != cloud_mgr->GetActiveBranch())
+            {
+                continue;
+            }
+        }
+        else if (term >= it->second.newest_term_ &&
+                 file_id >= it->second.least_unflushed_value_file_id_)
+        {
+            continue;
+        }
+
+        files_to_delete.emplace_back(tbl_id.ToString() + "/" + file_name);
+        names_to_delete.emplace_back(file_name);
+    }
+
+    if (files_to_delete.empty())
+    {
+        return KvError::NoError;
+    }
+
+    KvTask *current_task = ThdTask();
+    std::vector<ObjectStore::DeleteTask> delete_tasks;
+    delete_tasks.reserve(files_to_delete.size());
+
+    for (const std::string &remote_path : files_to_delete)
+    {
+        delete_tasks.emplace_back(remote_path);
+        ObjectStore::DeleteTask &task = delete_tasks.back();
+        task.SetKvTask(current_task);
+        cloud_mgr->AcquireCloudSlot(current_task);
+        cloud_mgr->GetObjectStore().SubmitTask(&task, shard);
+    }
+
+    current_task->WaitIo();
+
+    for (size_t i = 0; i < delete_tasks.size(); ++i)
+    {
+        const ObjectStore::DeleteTask &task = delete_tasks[i];
+        if (task.error_ != KvError::NoError)
+        {
+            LOG(ERROR) << "Failed to delete value file " << task.remote_path_
+                       << ": " << ErrorString(task.error_);
+            return task.error_;
+        }
+        deleted_filenames.emplace_back(std::move(names_to_delete[i]));
+    }
+
+    return KvError::NoError;
+}
+
 KvError ExecuteCloudGC(const TableIdent &tbl_id,
                        RetainedFiles &retained_files,
                        RetainedFiles &retained_segment_files,
@@ -1724,6 +1838,7 @@ KvError ExecuteCloudGC(const TableIdent &tbl_id,
     std::vector<uint64_t> manifest_terms;
     std::vector<std::string> manifest_branch_names;
     std::vector<std::string> segment_files;
+    std::vector<std::string> value_files;
     ClassifyFiles(cloud_files,
                   archive_files,
                   archive_tags,
@@ -1731,7 +1846,8 @@ KvError ExecuteCloudGC(const TableIdent &tbl_id,
                   data_files,
                   manifest_terms,
                   manifest_branch_names,
-                  &segment_files);
+                  &segment_files,
+                  &value_files);
 
     // 3. check if term expired to avoid deleting invisible files.
     for (auto term : manifest_terms)
@@ -1811,6 +1927,31 @@ KvError ExecuteCloudGC(const TableIdent &tbl_id,
                                               retained_segment_files,
                                               branch_guards,
                                               cloud_mgr);
+    if (err != KvError::NoError)
+    {
+        return err;
+    }
+
+    // 6. delete unreferenced value files (separated layout), and their
+    // copies in the local cache. retained_value_files holds the live tables
+    // of the live snapshots and of every manifest in the cloud.
+    std::vector<std::string> deleted_value_files;
+    err = DeleteUnreferencedCloudValueFiles(tbl_id,
+                                            value_files,
+                                            retained_value_files,
+                                            branch_guards,
+                                            deleted_value_files,
+                                            cloud_mgr);
+    if (!deleted_value_files.empty())
+    {
+        std::vector<std::string> local_cleanup_targets;
+        CollectLocalCleanupTargets(
+            tbl_id, deleted_value_files, cloud_mgr, local_cleanup_targets);
+        if (!local_cleanup_targets.empty())
+        {
+            cloud_mgr->ScheduleLocalFileCleanup(tbl_id, local_cleanup_targets);
+        }
+    }
     if (err != KvError::NoError)
     {
         return err;

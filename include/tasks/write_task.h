@@ -56,16 +56,41 @@ public:
      */
     void WritePageCallback(VarPage page, KvError err);
 
-    UploadState &MutableUploadState()
+    /**
+     * @brief The upload state of one of the task's append streams (cloud
+     * mode): what the task has appended to that stream's tail file since the
+     * file's last upload.
+     * @param value_stream true for the data stream (value files of a
+     * separated partition); false for the mapped stream (data files), whose
+     * state also carries the manifest once the data file is uploaded.
+     * @return The state.
+     */
+    UploadState &MutableUploadState(bool value_stream = false)
     {
-        return upload_state_;
+        return value_stream ? value_upload_state_ : upload_state_;
     }
-    const UploadState &GetUploadState() const
+    /**
+     * @brief Read-only access to an upload state.
+     * @param value_stream As in MutableUploadState.
+     * @return The state.
+     */
+    const UploadState &GetUploadState(bool value_stream = false) const
     {
-        return upload_state_;
+        return value_stream ? value_upload_state_ : upload_state_;
     }
+    /** @brief Clear both upload states and give their buffers back. */
     void ResetUploadState();
-    void EnsureUploadStateBuffer();
+    /**
+     * @brief Clear one upload state and give its buffer back.
+     * @param value_stream As in MutableUploadState.
+     */
+    void ResetUploadState(bool value_stream);
+    /**
+     * @brief Make sure an upload state has its buffer, taking one from the
+     * cloud buffer pool if not. May wait for the pool.
+     * @param value_stream As in MutableUploadState.
+     */
+    void EnsureUploadStateBuffer(bool value_stream = false);
     void AddInflightUploadTask();
     void CompletePendingUploadTask(ObjectStore::UploadTask *task);
     void AddPendingUploadTask(std::unique_ptr<ObjectStore::UploadTask> task)
@@ -250,6 +275,23 @@ protected:
                                                bool value_file = false) const;
     virtual DirectIoBuffer AcquireUploadStateBuffer();
     virtual void ReleaseUploadStateBuffer(DirectIoBuffer buffer);
+    /**
+     * @brief Take the upload buffers a separated partition's task needs
+     * before it takes a write buffer (cloud mode).
+     *
+     * The task writes two streams, each with an upload state. It takes the
+     * buffers of both in one step, so that a task waiting for them holds
+     * none, and before its write buffer, so that submitting a write buffer
+     * never waits for the cloud pool. After a seal the sealed file's buffer
+     * travels with the upload, and the task takes a replacement here while
+     * it holds the other stream's buffer; the pool's reserve covers that
+     * wait. A write buffer of the other stream that is not submitted yet is
+     * submitted first: the task never waits for a cloud buffer while it
+     * holds one. Does nothing for a classic partition, which takes its one
+     * buffer at its first write as before.
+     * @param value_stream The stream about to take a write buffer.
+     */
+    void EnsureUploadBuffersBeforeWrite(bool value_stream);
 
     // Segment mapping deltas accumulated during this write task.
     // Format: varint32(page_id) + varint64(encoded_file_page_id) pairs.
@@ -294,6 +336,11 @@ protected:
     /// Aggregator of the data stream (value files); separated layout only.
     WriteBufferAggregator value_aggregator_{0};
     UploadState upload_state_;
+    /**
+     * Upload state of the data stream (value files); used by a separated
+     * partition in cloud mode.
+     */
+    UploadState value_upload_state_;
     uint32_t inflight_upload_tasks_{0};
     WaitingSeat upload_waiting_;
     std::vector<std::unique_ptr<ObjectStore::UploadTask>> pending_upload_tasks_;

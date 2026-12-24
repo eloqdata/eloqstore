@@ -3894,8 +3894,14 @@ CloudStoreMgr::CloudStoreMgr(const KvOptions *opts,
     {
         prewarmers_.emplace_back(std::make_unique<Prewarmer>(this));
     }
-    DirectIoBuffer::UpdateDefaultReserve(
-        std::max(options_->DataFileSize(), static_cast<size_t>(8 * MB)));
+    // A cloud buffer holds one whole file of either append stream.
+    size_t buffer_size =
+        std::max(options_->DataFileSize(), static_cast<size_t>(8 * MB));
+    if (options_->kv_separation)
+    {
+        buffer_size = std::max(buffer_size, options_->ValueFileSize());
+    }
+    DirectIoBuffer::UpdateDefaultReserve(buffer_size);
 }
 
 CloudStoreMgr::~CloudStoreMgr()
@@ -3960,7 +3966,10 @@ void CloudStoreMgr::OnFileRangeWritePrepared(const TableIdent &tbl_id,
     {
         filename = TypedFileName(file_id, branch_name, term);
     }
-    WriteTask::UploadState &state = owner->MutableUploadState();
+    // One state per append stream: a separated partition's task writes its
+    // data file and its value file in turns.
+    const bool value_stream = file_id.IsValueFile();
+    WriteTask::UploadState &state = owner->MutableUploadState(value_stream);
     if (state.invalid)
     {
         LOG(ERROR) << "WriteTask upload state already invalid, table=" << tbl_id
@@ -4014,7 +4023,7 @@ void CloudStoreMgr::OnFileRangeWritePrepared(const TableIdent &tbl_id,
                    << " filename=" << filename << " end_offset=" << new_end;
         return;
     }
-    owner->EnsureUploadStateBuffer();
+    owner->EnsureUploadStateBuffer(value_stream);
     state.buffer.resize(static_cast<size_t>(new_end));
     std::memcpy(state.buffer.data() + static_cast<size_t>(offset),
                 data.data(),
@@ -4325,6 +4334,11 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
     bool has_max_data_file = false;
     FileId max_file_id = 0;
     std::vector<size_t> max_data_file_indices;
+    // The same for the value files of a separated partition: the newest one
+    // is the tail of the data stream.
+    bool has_max_value_file = false;
+    FileId max_value_file_id = 0;
+    std::vector<size_t> max_value_file_indices;
 
     fs::directory_iterator end;
     for (; file_it != end; file_it.increment(ec))
@@ -4369,7 +4383,9 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
         bool is_data_file = prefix == FileNameData;
         bool is_manifest_file = prefix == FileNameManifest;
         bool is_segment_file = prefix == FileNameSegment;
-        if (!is_data_file && !is_manifest_file && !is_segment_file)
+        bool is_value_file = prefix == FileNameValue;
+        if (!is_data_file && !is_manifest_file && !is_segment_file &&
+            !is_value_file)
         {
             LOG(ERROR) << "Unknown cached file type " << file_it->path() << " ("
                        << filename << ") encountered during cache restore";
@@ -4425,6 +4441,30 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
                 max_data_file_indices.emplace_back(cached_files.size());
             }
         }
+        else if (is_value_file)
+        {
+            FileId file_id = 0;
+            std::string_view branch_name_out;
+            uint64_t term = 0;
+            if (!ParseValueFileSuffix(suffix, file_id, branch_name_out, term))
+            {
+                LOG(ERROR) << "Invalid value file name " << info.path
+                           << " encountered during cache restore";
+                return KvError::InvalidArgs;
+            }
+            info.file_id = file_id;
+            info.term = term;
+            if (!has_max_value_file || file_id > max_value_file_id)
+            {
+                has_max_value_file = true;
+                max_value_file_id = file_id;
+                max_value_file_indices = {cached_files.size()};
+            }
+            else if (file_id == max_value_file_id)
+            {
+                max_value_file_indices.emplace_back(cached_files.size());
+            }
+        }
 
         cached_files.emplace_back(std::move(info));
     }
@@ -4436,6 +4476,15 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
         return ToKvError(-ec.value());
     }
 
+    // The newest file of each append stream may hold appends that never
+    // reached the cloud: both are dropped from the cache.
+    if (has_max_value_file)
+    {
+        has_max_data_file = true;
+        max_data_file_indices.insert(max_data_file_indices.end(),
+                                     max_value_file_indices.begin(),
+                                     max_value_file_indices.end());
+    }
     if (has_max_data_file)
     {
         for (size_t idx : max_data_file_indices)
@@ -5887,6 +5936,15 @@ KvError CloudStoreMgr::DeleteBranchFiles(const TableIdent &tbl_id,
             data_prefix,
             [&](const std::string &suffix)
             { return suffix.find(branch_marker) != std::string::npos; });
+        // 4. The same for the branch's value files,
+        //    value_<file_id>_<branch>_<term> (separated layout).
+        std::string value_prefix = tbl_id.ToString() + "/" +
+                                   std::string(FileNameValue) +
+                                   std::string(1, FileNameSeparator);
+        list_and_collect(
+            value_prefix,
+            [&](const std::string &suffix)
+            { return suffix.find(branch_marker) != std::string::npos; });
     }
 
     KvTask *current_task = ThdTask();
@@ -5946,8 +6004,7 @@ int CloudStoreMgr::CreateFile(LruFD::Ref dir_fd,
                               std::string_view branch_name,
                               uint64_t term)
 {
-    size_t size = file_id.IsSegmentFile() ? options_->SegmentFileSize()
-                                          : options_->DataFileSize();
+    size_t size = EstimateFileSize(file_id);
     int res = ReserveCacheSpace(size);
     if (res < 0)
     {
@@ -6113,7 +6170,11 @@ KvError CloudStoreMgr::SyncFiles(const TableIdent &tbl_id,
     if (options_->data_append_mode && HasWriteBufferPool() &&
         CurrentWriteTask() != nullptr)
     {
+        // The same holds for each append stream by itself: a separated
+        // partition's task leaves at most one dirty data file and one dirty
+        // value file, the two tails.
         size_t dirty_data_files = 0;
+        size_t dirty_value_files = 0;
         for (LruFD::Ref fd : fds)
         {
             TypedFileId file_id = fd.Get()->file_id_;
@@ -6121,12 +6182,17 @@ KvError CloudStoreMgr::SyncFiles(const TableIdent &tbl_id,
             {
                 ++dirty_data_files;
             }
+            else if (file_id.IsValueFile())
+            {
+                ++dirty_value_files;
+            }
         }
-        if (dirty_data_files > 1)
+        if (dirty_data_files > 1 || dirty_value_files > 1)
         {
-            LOG(ERROR) << "SyncFiles found more than one dirty data file in a "
-                          "single write task, table="
-                       << tbl_id << " dirty_data_files=" << dirty_data_files;
+            LOG(ERROR) << "SyncFiles found more than one dirty file of a "
+                          "stream in a single write task, table="
+                       << tbl_id << " dirty_data_files=" << dirty_data_files
+                       << " dirty_value_files=" << dirty_value_files;
             return KvError::Corrupted;
         }
     }
@@ -6222,6 +6288,10 @@ size_t CloudStoreMgr::EstimateFileSize(TypedFileId file_id) const
     {
         return options_->SegmentFileSize();
     }
+    else if (file_id.IsValueFile())
+    {
+        return options_->ValueFileSize();
+    }
     else
     {
         assert(file_id.value_ < TypedFileId::kMinReserved);
@@ -6237,6 +6307,8 @@ size_t CloudStoreMgr::EstimateFileSize(std::string_view filename) const
         return options_->DataFileSize();
     case 's':  // segment_xxx
         return options_->SegmentFileSize();
+    case 'v':  // value_xxx
+        return options_->ValueFileSize();
     case 'm':  // manifest or manifest_xxx
         return options_->manifest_limit;
     default:
@@ -6769,6 +6841,39 @@ std::pair<ManifestFilePtr, KvError> StandbyStoreMgr::RefreshManifest(
     return IouringMgr::GetManifest(tbl_id);
 }
 
+void CloudStoreMgr::AcquireUploadStateBuffers(KvTask *task,
+                                              std::span<DirectIoBuffer> buffers)
+{
+    CHECK(task != nullptr);
+    const size_t count = buffers.size();
+    const size_t pool = options_->direct_io_buffer_pool_size;
+    if (pool != 0)
+    {
+        // Upload states never take the reserve: it is for the requests that
+        // give their buffer back by themselves (downloads, uploads in
+        // flight), which a task holding upload buffers may be waiting for.
+        const size_t share = pool - options_->CloudBufferReserve();
+        while (upload_state_buffers_ + count > share ||
+               inflight_cloud_buffers_ + count > pool)
+        {
+            cloud_buffer_waiting_.Wait(task);
+        }
+    }
+    upload_state_buffers_ += count;
+    inflight_cloud_buffers_ += count;
+    for (DirectIoBuffer &buffer : buffers)
+    {
+        buffer = direct_io_buffer_pool_.Acquire();
+    }
+}
+
+void CloudStoreMgr::ReleaseUploadStateBuffer(DirectIoBuffer buffer)
+{
+    CHECK_GT(upload_state_buffers_, 0);
+    --upload_state_buffers_;
+    ReleaseCloudBuffer(std::move(buffer));
+}
+
 DirectIoBuffer CloudStoreMgr::AcquireCloudBuffer(KvTask *task)
 {
     CHECK(task != nullptr);
@@ -6789,7 +6894,16 @@ void CloudStoreMgr::ReleaseCloudBuffer(DirectIoBuffer buffer)
     }
     CHECK_GT(inflight_cloud_buffers_, 0);
     --inflight_cloud_buffers_;
-    cloud_buffer_waiting_.WakeOne();
+    if (options_->kv_separation)
+    {
+        // The waiters differ in what they wait for (one buffer or two, with
+        // or without the upload states' share): each checks for itself.
+        cloud_buffer_waiting_.WakeAll();
+    }
+    else
+    {
+        cloud_buffer_waiting_.WakeOne();
+    }
 }
 
 void CloudStoreMgr::RecycleBuffers(std::vector<DirectIoBuffer> &buffers)
@@ -6817,11 +6931,24 @@ KvError IouringMgr::ReadFile(const TableIdent &tbl_id,
     auto [type, id_term_view] = ParseFileName(filename);
     const bool is_data_file = type == FileNameData;
     const bool is_segment_file = type == FileNameSegment;
+    const bool is_value_file = type == FileNameValue;
 
-    if (!is_data_file && !is_segment_file && type != FileNameManifest)
+    if (!is_data_file && !is_segment_file && !is_value_file &&
+        type != FileNameManifest)
     {
         LOG(ERROR) << "Unsupported file for upload: " << filename;
         return KvError::InvalidArgs;
+    }
+    if (is_value_file)
+    {
+        FileId file_id = 0;
+        std::string_view branch_name;
+        uint64_t term = 0;
+        if (!ParseValueFileSuffix(id_term_view, file_id, branch_name, term))
+        {
+            LOG(ERROR) << "Invalid value file name: " << filename;
+            return KvError::InvalidArgs;
+        }
     }
 
     if (is_data_file)
@@ -6973,6 +7100,7 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
     auto [prefix, suffix] = ParseFileName(upload_task->filename_);
     const bool is_data_file = (prefix == FileNameData);
     const bool is_segment_file = (prefix == FileNameSegment);
+    const bool is_value_file = (prefix == FileNameValue);
     if (is_data_file)
     {
         FileId file_id = 0;
@@ -6981,6 +7109,18 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
         if (!ParseDataFileSuffix(suffix, file_id, branch_name, term))
         {
             LOG(ERROR) << "Invalid data filename for upload: "
+                       << upload_task->filename_;
+            return KvError::InvalidArgs;
+        }
+    }
+    else if (is_value_file)
+    {
+        FileId file_id = 0;
+        std::string_view branch_name;
+        uint64_t term = 0;
+        if (!ParseValueFileSuffix(suffix, file_id, branch_name, term))
+        {
+            LOG(ERROR) << "Invalid value filename for upload: "
                        << upload_task->filename_;
             return KvError::InvalidArgs;
         }
@@ -7009,14 +7149,17 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
     uint64_t end_offset = 0;
     bool has_buffered_range = false;
 
+    // The upload state of the file's stream; the other stream's state keeps
+    // what it has buffered.
+    const bool value_stream = is_value_file;
     if (owner != nullptr)
     {
-        WriteTask::UploadState &state = owner->MutableUploadState();
+        WriteTask::UploadState &state = owner->MutableUploadState(value_stream);
         if (state.invalid)
         {
             LOG(ERROR) << "WriteTask upload state is invalid, table=" << tbl_id
                        << " filename=" << state.filename;
-            owner->ResetUploadState();
+            owner->ResetUploadState(value_stream);
             return KvError::InvalidArgs;
         }
         if (state.initialized && state.filename != upload_task->filename_)
@@ -7024,10 +7167,10 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
             LOG(ERROR) << "WriteTask upload state filename mismatch, table="
                        << tbl_id << " state=" << state.filename
                        << " upload=" << upload_task->filename_;
-            owner->ResetUploadState();
+            owner->ResetUploadState(value_stream);
             return KvError::Corrupted;
         }
-        owner->EnsureUploadStateBuffer();
+        owner->EnsureUploadStateBuffer(value_stream);
         upload_buffer = &state.buffer;
         has_buffered_range = state.initialized;
         start_offset = state.start_offset;
@@ -7043,7 +7186,7 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
     {
         if (owner != nullptr)
         {
-            owner->ResetUploadState();
+            owner->ResetUploadState(value_stream);
         }
         else
         {
@@ -7065,6 +7208,10 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
         if (is_data_file)
         {
             file_size = options_->DataFileSize();
+        }
+        else if (is_value_file)
+        {
+            file_size = options_->ValueFileSize();
         }
         else if (is_segment_file)
         {
@@ -7157,7 +7304,7 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
     upload_task->data_buffer_ = std::move(*upload_buffer);
     if (owner != nullptr)
     {
-        owner->ResetUploadState();
+        owner->ResetUploadState(value_stream);
     }
 
     AcquireCloudSlot(current_task);
@@ -7174,7 +7321,15 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
 
     current_task->WaitIo();
     KvError upload_err = upload_task->error_;
-    ReleaseCloudBuffer(std::move(upload_task->data_buffer_));
+    if (owner != nullptr)
+    {
+        // The buffer came from the owner's upload state.
+        ReleaseUploadStateBuffer(std::move(upload_task->data_buffer_));
+    }
+    else
+    {
+        ReleaseCloudBuffer(std::move(upload_task->data_buffer_));
+    }
     return upload_err;
 }
 

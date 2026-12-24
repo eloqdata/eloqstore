@@ -74,6 +74,7 @@ struct PrewarmFile
     size_t file_size;
     bool is_manifest;
     bool is_segment{false};
+    bool is_value{false};  ///< A value file of a separated partition.
     std::string mod_time;
 };
 

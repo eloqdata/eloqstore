@@ -390,6 +390,27 @@ struct KvOptions
      * @brief Size of a value file of a partition in the separated layout.
      * @return The size in bytes.
      */
+    /**
+     * @brief Cloud buffers that the upload states of write tasks never take
+     * (separated layout in cloud mode).
+     *
+     * An upload state keeps its buffer for most of a write task. Downloads
+     * and uploads in flight keep theirs for one request. The reserve is what
+     * is left for the latter, so a write task that holds its upload buffers
+     * and needs a download always gets one.
+     * @return The reserve: a quarter of direct_io_buffer_pool_size, at least
+     * one and at most four; 0 when the pool has no limit or the separated
+     * layout is off.
+     */
+    size_t CloudBufferReserve() const
+    {
+        if (!kv_separation || direct_io_buffer_pool_size == 0)
+        {
+            return 0;
+        }
+        return std::clamp<size_t>(direct_io_buffer_pool_size / 4, 1, 4);
+    }
+
     size_t ValueFileSize() const
     {
         return static_cast<size_t>(data_page_size)
@@ -464,8 +485,10 @@ struct KvOptions
      *
      * The layout is fixed when a partition is created and is recorded in its
      * manifest; turning the option on or off later affects only partitions
-     * created afterwards. Requires data_append_mode. See
-     * docs/design/kv_separation.md.
+     * created afterwards. Requires data_append_mode. Works for local and
+     * cloud stores; refused with a standby (enable_local_standby). With
+     * cloud storage direct_io_buffer_pool_size must be at least 3 (or 0).
+     * See docs/design/kv_separation.md.
      */
     bool kv_separation = false;
     /**

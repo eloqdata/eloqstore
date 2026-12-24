@@ -449,15 +449,24 @@ bool EloqStore::ValidateOptions(KvOptions &opts)
         LOG(ERROR) << "kv_separation requires a store_path";
         return false;
     }
-    if (opts.kv_separation &&
-        (!opts.cloud_store_path.empty() || opts.enable_local_standby))
+    if (opts.kv_separation && opts.enable_local_standby)
     {
-        // The separated layout's cloud uploads (one upload state per stream,
-        // the cloud buffer rules) and standby replication of value files are
-        // not implemented yet; refuse instead of writing a partition those
-        // modes would mishandle.
-        LOG(ERROR) << "kv_separation is not supported with cloud or standby "
-                      "storage yet";
+        // Standby replication of value files is not implemented yet; refuse
+        // instead of writing a partition a standby would receive without its
+        // values.
+        LOG(ERROR) << "kv_separation is not supported with standby storage "
+                      "yet";
+        return false;
+    }
+    if (opts.kv_separation && !opts.cloud_store_path.empty() &&
+        opts.direct_io_buffer_pool_size != 0 &&
+        opts.direct_io_buffer_pool_size < 3)
+    {
+        // A write task of a separated partition holds two cloud buffers, one
+        // per append stream, and the pool keeps a reserve for downloads.
+        LOG(ERROR) << "kv_separation with cloud storage needs "
+                      "direct_io_buffer_pool_size of at least 3 (or 0 for no "
+                      "limit)";
         return false;
     }
 

@@ -2276,3 +2276,351 @@ TEST_CASE("successful external reopen drives pending reopen waiters",
     store->Stop();
     CleanupStore(opts);
 }
+
+namespace
+{
+/**
+ * @brief Options of a cloud store whose new partitions use the separated
+ * layout, with value files of 128 pages (512 KiB) so that one batch seals
+ * several of them, and data files of 256 pages.
+ * @return The options.
+ */
+eloqstore::KvOptions SeparatedCloudOpts()
+{
+    eloqstore::KvOptions opts = cloud_options;
+    opts.kv_separation = true;
+    opts.value_pages_per_file_shift = 7;
+    return opts;
+}
+
+/**
+ * @brief Count the objects of a partition in the cloud whose name starts
+ * with a prefix.
+ * @param opts Options of the store.
+ * @param tbl_id The partition.
+ * @param prefix Prefix of the file name, such as "value_".
+ * @return The number of objects.
+ */
+size_t CountCloudFiles(const eloqstore::KvOptions &opts,
+                       const eloqstore::TableIdent &tbl_id,
+                       std::string_view prefix)
+{
+    size_t count = 0;
+    for (const std::string &name :
+         ListCloudFiles(opts, opts.cloud_store_path, tbl_id.ToString()))
+    {
+        if (name.rfind(prefix, 0) == 0)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+}  // namespace
+
+TEST_CASE("cloud kv separation: values are uploaded and read back",
+          "[cloud][kv_separation]")
+{
+    const eloqstore::KvOptions opts = SeparatedCloudOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    const eloqstore::TableIdent tbl{"sepcloud", 0};
+    MapVerifier tester(tbl, store, false);
+    tester.SetAutoClean(false);
+    tester.SetValueSize(1000);
+
+    // One batch of about 5 MiB of data pages: it seals several value files
+    // on the way (uploaded while the task goes on) and leaves two tails, one
+    // per stream, for the commit to upload.
+    tester.Upsert(0, 4000);
+    tester.Validate();
+    REQUIRE(CountCloudFiles(opts, tbl, "value_") >= 8);
+    REQUIRE(CountCloudFiles(opts, tbl, "data_") >= 1);
+
+    // Small commits: each uploads both tails again.
+    for (uint64_t key = 0; key < 4000; key += 97)
+    {
+        tester.Upsert(key, key + 2);
+    }
+    // Values larger than a page, with continuation pages.
+    tester.SetValueSize(20000);
+    tester.Upsert(4000, 4040);
+    tester.SetValueSize(1000);
+    tester.WriteRnd(0, 4000);
+    tester.Validate();
+
+    // Everything read back from the cloud: the local cache is gone.
+    store->Stop();
+    CleanupLocalStore(opts);
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) ==
+            eloqstore::KvError::NoError);
+    tester.Validate();
+    tester.Scan(0, 5000, 100);
+
+    // Appends after the restart continue the tails; then once more from the
+    // cloud alone.
+    tester.Upsert(5000, 6000);
+    tester.WriteRnd(0, 6000);
+    tester.Validate();
+    store->Stop();
+    CleanupLocalStore(opts);
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) ==
+            eloqstore::KvError::NoError);
+    tester.Validate();
+    tester.Scan(0, 6000, 1000);
+
+    tester.Clean();
+    store->Stop();
+    CleanupStore(opts);
+}
+
+TEST_CASE("cloud kv separation: a new term starts new files of both streams",
+          "[cloud][kv_separation][term]")
+{
+    eloqstore::KvOptions opts = SeparatedCloudOpts();
+    opts.allow_reuse_local_caches = true;
+    eloqstore::EloqStore *store = InitStore(opts);
+    store->Stop();
+
+    REQUIRE(store->Start(eloqstore::MainBranchName, 1) ==
+            eloqstore::KvError::NoError);
+    const eloqstore::TableIdent tbl{"septerm", 0};
+    MapVerifier tester(tbl, store, false);
+    tester.SetAutoClean(false);
+    tester.SetValueSize(1000);
+    tester.Upsert(0, 1000);
+    tester.Validate();
+    store->Stop();
+
+    // The cache is kept: its newest file of each stream may hold appends the
+    // cloud never got, and the restore drops both.
+    REQUIRE(store->Start(eloqstore::MainBranchName, 5) ==
+            eloqstore::KvError::NoError);
+    tester.Validate();
+    tester.Upsert(500, 1500);
+    tester.Validate();
+    bool value_of_term_5 = false;
+    for (const std::string &name :
+         ListCloudFiles(opts, opts.cloud_store_path, tbl.ToString()))
+    {
+        if (name.rfind("value_", 0) == 0 && name.size() > 2 &&
+            name.compare(name.size() - 2, 2, "_5") == 0)
+        {
+            value_of_term_5 = true;
+        }
+    }
+    REQUIRE(value_of_term_5);
+    store->Stop();
+    CleanupLocalStore(opts);
+
+    REQUIRE(store->Start(eloqstore::MainBranchName, 7) ==
+            eloqstore::KvError::NoError);
+    tester.Validate();
+    tester.Scan(0, 1500, 200);
+    tester.Clean();
+    store->Stop();
+    CleanupStore(opts);
+}
+
+TEST_CASE("cloud kv separation: file GC deletes dead value files in the cloud",
+          "[cloud][kv_separation][gc]")
+{
+    eloqstore::KvOptions opts = SeparatedCloudOpts();
+    opts.num_threads = 1;
+    opts.file_amplify_factor = 2;
+    opts.value_pages_per_file_shift = 6;  // 256 KiB
+    eloqstore::EloqStore *store = InitStore(opts);
+    const eloqstore::TableIdent tbl{"sepgc", 0};
+    MapVerifier tester(tbl, store, false);
+    tester.SetAutoClean(false);
+    tester.SetValueSize(1000);
+
+    tester.Upsert(0, 2000);
+    const size_t loaded = CountCloudFiles(opts, tbl, "value_");
+    REQUIRE(loaded >= 8);
+    // Every key rewritten six times over: without GC the cloud would hold
+    // about seven times the files of the load.
+    for (int round = 0; round < 6; round++)
+    {
+        for (uint64_t first = 0; first < 2000; first += 500)
+        {
+            tester.Upsert(first, first + 500);
+        }
+    }
+    tester.Validate();
+    REQUIRE(WaitForCondition(
+        30s,
+        200ms,
+        [&]() { return CountCloudFiles(opts, tbl, "value_") < loaded * 4; }));
+
+    // What is left in the cloud is enough to read every value.
+    store->Stop();
+    CleanupLocalStore(opts);
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) ==
+            eloqstore::KvError::NoError);
+    tester.Validate();
+
+    // With the whole partition truncated no entry is live: only the active
+    // tail of the data stream may remain, in the cloud and in the cache.
+    tester.Truncate(0, true);
+    REQUIRE(WaitForCondition(
+        30s,
+        200ms,
+        [&]() { return CountCloudFiles(opts, tbl, "value_") <= 1; }));
+    const std::filesystem::path partition_path =
+        std::filesystem::path(opts.store_path[0]) / tbl.ToString();
+    REQUIRE(WaitForCondition(30s,
+                             200ms,
+                             [&]()
+                             {
+                                 size_t cached = 0;
+                                 for (const std::string &name :
+                                      ListLocalPartitionFiles(partition_path))
+                                 {
+                                     cached +=
+                                         name.rfind("value_", 0) == 0 ? 1 : 0;
+                                 }
+                                 return cached <= 1;
+                             }));
+    // The partition is empty and still usable.
+    tester.Upsert(0, 300);
+    tester.Validate();
+    store->Stop();
+    CleanupStore(opts);
+}
+
+TEST_CASE("cloud kv separation: write tasks share a small cloud buffer pool",
+          "[cloud][kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedCloudOpts();
+    opts.num_threads = 1;
+    // Two buffers for upload states and one in reserve: one task at a time
+    // holds its pair, and a sealed file's upload borrows the reserve.
+    opts.direct_io_buffer_pool_size = 3;
+    opts.value_pages_per_file_shift = 6;
+    eloqstore::EloqStore *store = InitStore(opts);
+
+    constexpr uint32_t kPartitions = 6;
+    std::vector<std::unique_ptr<MapVerifier>> parts;
+    for (uint32_t i = 0; i < kPartitions; i++)
+    {
+        auto part = std::make_unique<MapVerifier>(
+            eloqstore::TableIdent{"seppool", i}, store, false);
+        part->SetAutoClean(false);
+        part->SetValueSize(1000);
+        parts.push_back(std::move(part));
+    }
+    std::vector<std::thread> writers;
+    for (uint32_t i = 0; i < kPartitions; i++)
+    {
+        writers.emplace_back(
+            [&parts, i]()
+            {
+                parts[i]->Upsert(0, 1200);
+                parts[i]->Upsert(600, 1800);
+            });
+    }
+    for (std::thread &writer : writers)
+    {
+        writer.join();
+    }
+
+    store->Stop();
+    CleanupLocalStore(opts);
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) ==
+            eloqstore::KvError::NoError);
+    for (auto &part : parts)
+    {
+        part->Validate();
+        part->Clean();
+    }
+    store->Stop();
+    CleanupStore(opts);
+
+    // A pool too small for a task's two upload buffers and a reserve is not
+    // a valid configuration; no limit at all is.
+    eloqstore::KvOptions checked = opts;
+    REQUIRE(eloqstore::EloqStore::ValidateOptions(checked));
+    checked.direct_io_buffer_pool_size = 2;
+    REQUIRE_FALSE(eloqstore::EloqStore::ValidateOptions(checked));
+    checked.direct_io_buffer_pool_size = 0;
+    REQUIRE(eloqstore::EloqStore::ValidateOptions(checked));
+}
+
+TEST_CASE("cloud kv separation: prewarm downloads value files",
+          "[cloud][kv_separation][prewarm]")
+{
+    eloqstore::KvOptions opts = SeparatedCloudOpts();
+    opts.prewarm_cloud_cache = true;
+    eloqstore::EloqStore *store = InitStore(opts);
+    const eloqstore::TableIdent tbl{"sepwarm", 0};
+    MapVerifier tester(tbl, store, false);
+    tester.SetAutoClean(false);
+    tester.SetValueSize(1000);
+    tester.Upsert(0, 3000);
+    tester.Validate();
+    const size_t in_cloud = CountCloudFiles(opts, tbl, "value_");
+    REQUIRE(in_cloud >= 6);
+
+    store->Stop();
+    CleanupLocalStore(opts);
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) ==
+            eloqstore::KvError::NoError);
+    // No request touches the partition: its value files arrive by prewarm
+    // alone.
+    const std::filesystem::path partition_path =
+        std::filesystem::path(opts.store_path[0]) / tbl.ToString();
+    REQUIRE(WaitForCondition(30s,
+                             50ms,
+                             [&]()
+                             {
+                                 size_t cached = 0;
+                                 for (const std::string &name :
+                                      ListLocalPartitionFiles(partition_path))
+                                 {
+                                     cached +=
+                                         name.rfind("value_", 0) == 0 ? 1 : 0;
+                                 }
+                                 return cached + 1 >= in_cloud;
+                             }));
+    tester.Validate();
+    tester.Clean();
+    store->Stop();
+    CleanupStore(opts);
+}
+
+TEST_CASE("cloud kv separation: reopen of a loaded partition",
+          "[cloud][kv_separation][reopen]")
+{
+    const eloqstore::KvOptions opts = SeparatedCloudOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    const eloqstore::TableIdent tbl{"sepreopen", 0};
+    MapVerifier tester(tbl, store, false);
+    tester.SetAutoClean(false);
+    tester.SetValueSize(1000);
+    tester.Upsert(0, 2000);
+    // The partition is loaded and its key pages are cached.
+    tester.Validate();
+
+    // The manifest in the cloud replaces the partition's state in memory:
+    // the data stream's head and live table come from it, and the cached key
+    // pages stay valid.
+    eloqstore::ReopenRequest reopen;
+    reopen.SetArgs(tbl);
+    store->ExecSync(&reopen);
+    REQUIRE(reopen.Error() == eloqstore::KvError::NoError);
+    tester.Validate();
+    tester.Scan(0, 2000, 100);
+
+    // Appends continue where the manifest says the stream ends.
+    tester.Upsert(1000, 3000);
+    tester.WriteRnd(0, 3000);
+    tester.Validate();
+    store->Stop();
+    CleanupLocalStore(opts);
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) ==
+            eloqstore::KvError::NoError);
+    tester.Validate();
+    tester.Clean();
+    store->Stop();
+    CleanupStore(opts);
+}

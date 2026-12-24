@@ -92,9 +92,9 @@ term. `ReadValuePages` reads consecutive pages of the value files into one
 buffer, one request per run inside a file; `ReadValueRanges` reads several
 such runs with all requests in flight together (scans read data pages ahead
 with it); `WriteValuePage` and `SubmitMergedWrite` with a `ValueFileKey`
-write them. Cloud uploads and
-standby replication of value files are not implemented yet, and
-`kv_separation` is refused in those modes.
+write them. In cloud mode they are uploaded, downloaded, cached and collected
+like data files (doc 11, "Cloud mode"). Standby replication of value files is
+not implemented yet, and `kv_separation` is refused with a standby.
 
 ## CloudStoreMgr (cloud overlay)
 
@@ -169,3 +169,5 @@ may rsync.
 `include/direct_io_buffer.h`: page-aligned, size-reserved buffers used for
 non-page I/O (uploads, downloads, manifest snapshots, GC file reads), pooled
 per shard (`direct_io_buffer_pool_size`, `non_page_io_batch_size` batching).
+With `kv_separation` on, the upload states of write tasks leave a reserve of
+the pool to downloads and uploads in flight (doc 11, "Cloud mode").

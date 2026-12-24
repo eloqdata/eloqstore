@@ -162,7 +162,10 @@ void WriteTask::AddInflightUploadTask()
 DirectIoBuffer WriteTask::AcquireUploadStateBuffer()
 {
     CHECK(IoMgr()->HasCloudBufferPool());
-    return IoMgr()->AcquireCloudBuffer(this);
+    DirectIoBuffer buffer;
+    IoMgr()->AcquireUploadStateBuffers(this,
+                                       std::span<DirectIoBuffer>(&buffer, 1));
+    return buffer;
 }
 
 void WriteTask::ReleaseUploadStateBuffer(DirectIoBuffer buffer)
@@ -172,16 +175,49 @@ void WriteTask::ReleaseUploadStateBuffer(DirectIoBuffer buffer)
         return;
     }
     CHECK(IoMgr()->HasCloudBufferPool());
-    IoMgr()->ReleaseCloudBuffer(std::move(buffer));
+    IoMgr()->ReleaseUploadStateBuffer(std::move(buffer));
 }
 
-void WriteTask::EnsureUploadStateBuffer()
+void WriteTask::EnsureUploadStateBuffer(bool value_stream)
 {
-    if (upload_state_.buffer.capacity() != 0)
+    UploadState &state = MutableUploadState(value_stream);
+    if (state.buffer.capacity() != 0)
     {
         return;
     }
-    upload_state_.buffer = AcquireUploadStateBuffer();
+    state.buffer = AcquireUploadStateBuffer();
+}
+
+void WriteTask::EnsureUploadBuffersBeforeWrite(bool value_stream)
+{
+    if (cow_meta_.data_stream_ == nullptr || !IoMgr()->HasCloudBufferPool())
+    {
+        return;
+    }
+    const bool need_mapped = upload_state_.buffer.capacity() == 0;
+    const bool need_value = value_upload_state_.buffer.capacity() == 0;
+    if (!need_mapped && !need_value)
+    {
+        return;
+    }
+    // The stream about to take a write buffer holds none; the other one may
+    // hold a partly filled one.
+    FlushAppendStream(!value_stream);
+    if (write_err_ != KvError::NoError)
+    {
+        return;
+    }
+    if (need_mapped && need_value)
+    {
+        std::array<DirectIoBuffer, 2> buffers;
+        IoMgr()->AcquireUploadStateBuffers(this, buffers);
+        upload_state_.buffer = std::move(buffers[0]);
+        value_upload_state_.buffer = std::move(buffers[1]);
+    }
+    else
+    {
+        EnsureUploadStateBuffer(need_value);
+    }
 }
 
 void WriteTask::CompletePendingUploadTask(ObjectStore::UploadTask *task)
@@ -203,8 +239,20 @@ void WriteTask::CompletePendingUploadTask(ObjectStore::UploadTask *task)
 
 void WriteTask::ResetUploadState()
 {
-    ReleaseUploadStateBuffer(std::move(upload_state_.buffer));
-    upload_state_.ResetMetadata();
+    ResetUploadState(false);
+    ResetUploadState(true);
+}
+
+void WriteTask::ResetUploadState(bool value_stream)
+{
+    UploadState &state = MutableUploadState(value_stream);
+    // The data stream's state is used by separated partitions in cloud mode
+    // only; elsewhere it never holds a buffer.
+    if (!value_stream || state.buffer.capacity() != 0)
+    {
+        ReleaseUploadStateBuffer(std::move(state.buffer));
+    }
+    state.ResetMetadata();
 }
 
 void WriteTask::ReleaseDirBusy()
@@ -424,6 +472,16 @@ KvError WriteTask::AppendWritePage(VarPage page,
                 value_stream ? ValueFileKey(sealed_file_id)
                              : DataFileKey(sealed_file_id));
             CHECK_KV_ERR(err);
+        }
+        // Cloud buffers before write buffers; see
+        // EnsureUploadBuffersBeforeWrite.
+        if (cloud_append_mode)
+        {
+            EnsureUploadBuffersBeforeWrite(value_stream);
+            if (write_err_ != KvError::NoError)
+            {
+                return write_err_;
+            }
         }
         // A task never waits for a write buffer while it holds one it has not
         // submitted: with two streams, tasks that each hold the buffer of one
