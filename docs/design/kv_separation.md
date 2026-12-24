@@ -618,6 +618,44 @@ data page are sorted. Reading the pages of a run together does not lower that
 count; it takes the wait out of it, since the reads no longer queue behind
 each other.
 
+Measured on 2026-12-24 with the benchmark tree (`interference_bench
+--scan_len=100`; 128 partitions of 300,000 keys on eight NVMe disks, 16
+shards, scans of 100 consecutive keys, single runs). "Scattered" is the
+store after every key was rewritten about 1.6 times, 1 key in 50 per pass.
+"Before" is the separated layout with one read per entry, which this scan
+path replaced. Latencies are p50 / p99 in microseconds at 2,000 scans per
+second; the rate is the highest reached with 64 scans in flight.
+
+| 1 KiB values | Classic | Separated | Before |
+| --- | --- | --- | --- |
+| Read requests per scan, fresh | 30 | 1.3 | 106 |
+| Latency, fresh | 469 / 746 | 163 / 425 | 3,394 / 5,807 |
+| Scans per second, fresh | 63,700 | 79,200 | 12,400 |
+| Read requests per scan, scattered | 30 | 60 | 106 |
+| Latency, scattered | 577 / 867 | 488 / 962 | 7,539 / 9,286 |
+| Scans per second, scattered | 62,100 | 27,800 | 7,700 |
+| Latency during the scattered updates | 730 / 2,508 | 452 / 1,903 | not run |
+
+| 200 B values | Classic | Separated | Before |
+| --- | --- | --- | --- |
+| Read requests per scan, fresh | 7.6 | 1.2 | 106 |
+| Latency, fresh | 129 / 381 | 151 / 401 | 2,973 / 5,953 |
+| Scans per second, fresh | 257,000 | 213,200 | 13,700 |
+| Read requests per scan, scattered | 7.6 | 57 | 106 |
+| Latency, scattered | 143 / 396 | 398 / 804 | 7,223 / 9,231 |
+| Scans per second, scattered | 256,700 | 33,000 | 7,700 |
+| Latency during the scattered updates | 166 / 676 | 315 / 926 | not run |
+
+So a scan over freshly loaded data costs no more than in the classic layout.
+Over scattered data it costs the device about twice the reads with 1 KiB
+values and seven to eight times with 200 B values: at a moderate rate the
+latency is about the same for 1 KiB values and two to three times higher for
+200 B values, and the highest scan rate is 2.2 times and 7.8 times lower. A
+workload that mostly scans small, randomly updated values is the one the
+separated layout serves worst. The scattered runs at 2,000 scans per second
+started with no key page cached: three quarters of their key page lookups
+were misses, each a read of its own before the data pages.
+
 Very large values end a scan with `LargeValueUnsupported`, as today.
 
 ## TTL
