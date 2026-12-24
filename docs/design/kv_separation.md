@@ -1800,6 +1800,9 @@ stores:
 - Cloud mode: one upload state per stream, the cloud buffer rules, uploads of
   sealed value files and of both tails before the manifest, downloads, the
   cache restore, prewarm, cloud file GC and branch deletion of value files.
+- The options in the bindings: `kv_separation`, `value_pages_per_file_shift`
+  and `max_compact_concurrency` in the C API, the Rust SDK and the Python
+  SDK.
 
 Not in the code yet:
 
@@ -1810,9 +1813,6 @@ Not in the code yet:
 - The metrics under [Observability](#observability). The benchmark tree
   (`eloqstore_qos_kvsep`) has counters for device I/O by issuer, GC work and
   scheduling, written for the benchmark and not ported.
-- The options in the bindings: the C API, and with it the Rust and Python
-  SDKs, have no setter for `kv_separation`, the value file size or
-  `max_compact_concurrency`.
 - The separated layout in `db_stress`.
 
 ## Alternatives considered

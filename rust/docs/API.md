@@ -110,6 +110,16 @@ impl Options {
     
     /// Enable data append mode
     pub fn set_data_append_mode(&mut self, enable: bool);
+
+    /// Use the separated layout (keys in key pages, values in value files)
+    /// for partitions created from now on; needs data append mode
+    pub fn set_kv_separation(&mut self, enable: bool);
+
+    /// Set the value file size as 1 << shift pages (default 11)
+    pub fn set_value_pages_per_file_shift(&mut self, shift: u8);
+
+    /// Set the compaction rounds one shard runs at a time (default 1, 0 = no limit)
+    pub fn set_max_compact_concurrency(&mut self, rounds: u32);
     
     /// Enable compression
     pub fn set_enable_compression(&mut self, enable: bool);

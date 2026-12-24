@@ -68,6 +68,27 @@ impl Options {
         unsafe { eloqstore_sys::CEloqStore_Options_SetDataAppendMode(self.ptr, enable) }
     }
 
+    /// Store the partitions created from now on in the separated layout:
+    /// keys in key pages, values in value files. Needs data append mode;
+    /// works for local and cloud stores, not with a standby. `EloqStore::new`
+    /// fails otherwise.
+    pub fn set_kv_separation(&mut self, enable: bool) {
+        unsafe { eloqstore_sys::CEloqStore_Options_SetKvSeparation(self.ptr, enable) }
+    }
+
+    /// Set the size of value files as a number of pages, `1 << shift`
+    /// (11 by default: 8 MiB with 4 KiB pages). It must not change for an
+    /// existing store.
+    pub fn set_value_pages_per_file_shift(&mut self, shift: u8) {
+        unsafe { eloqstore_sys::CEloqStore_Options_SetValuePagesPerFileShift(self.ptr, shift) }
+    }
+
+    /// Set how many compaction rounds one shard runs at a time (1 by
+    /// default, 0 for no limit).
+    pub fn set_max_compact_concurrency(&mut self, rounds: u32) {
+        unsafe { eloqstore_sys::CEloqStore_Options_SetMaxCompactConcurrency(self.ptr, rounds) }
+    }
+
     pub fn set_enable_compression(&mut self, enable: bool) {
         unsafe { eloqstore_sys::CEloqStore_Options_SetEnableCompression(self.ptr, enable) }
     }

@@ -256,6 +256,28 @@ extern "C"
             reinterpret_cast<KvOptions *>(opts)->data_append_mode = enable;
     }
 
+    void CEloqStore_Options_SetKvSeparation(CEloqStoreHandle opts, bool enable)
+    {
+        if (opts)
+            reinterpret_cast<KvOptions *>(opts)->kv_separation = enable;
+    }
+
+    void CEloqStore_Options_SetValuePagesPerFileShift(CEloqStoreHandle opts,
+                                                      uint8_t shift)
+    {
+        if (opts)
+            reinterpret_cast<KvOptions *>(opts)->value_pages_per_file_shift =
+                shift;
+    }
+
+    void CEloqStore_Options_SetMaxCompactConcurrency(CEloqStoreHandle opts,
+                                                     uint32_t rounds)
+    {
+        if (opts)
+            reinterpret_cast<KvOptions *>(opts)->max_compact_concurrency =
+                rounds;
+    }
+
     void CEloqStore_Options_SetEnableCompression(CEloqStoreHandle opts,
                                                  bool enable)
     {
