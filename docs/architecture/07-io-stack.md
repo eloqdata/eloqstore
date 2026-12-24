@@ -36,7 +36,9 @@ Responsibilities:
 
 - **Page I/O** — `ReadPage`/`ReadPages` (batched, into pool buffers, fixed
   reads when the buffer is registered), `WritePage`. `ConvFilePageId` splits a
-  `FilePageId` into `(file_id, offset)` by `pages_per_file_shift`.
+  `FilePageId` into `(file_id, offset)` by `pages_per_file_shift`, or by
+  `value_pages_per_file_shift` when told the position belongs to the data
+  stream of a separated partition (value files have their own size).
 - **FD cache** — `LruFD` per (partition, `TypedFileId`), doubly-linked LRU
   bounded by the shard's fd budget; `EvictFD` closes idle descriptors.
   Open/close exclusion per FD via a coroutine `Mutex`. Data files open with
@@ -59,6 +61,18 @@ Responsibilities:
   private GC pool, and the pinned-write tail-scratch pool (doc 09).
 - `ReadSegments`/`WriteSegments` — batched fixed I/O on segment files
   (doc 09).
+
+**Value files.** A partition in the separated layout (doc 11) has a third
+file class next to data and segment files: value files,
+`value_<id>_<branch>_<term>`, with their own id sequence. `TypedFileId`
+carries the class in its two low bits (`DataFileKey`, `SegmentFileKey`,
+`ValueFileKey`), `TypedFileName` turns a typed id into the on-disk name, and
+`BranchFileRange::max_value_file_id_` resolves a value file to its branch and
+term. `ReadValuePages` reads consecutive pages of the value files into one
+buffer, one request per run inside a file; `WriteValuePage` and
+`SubmitMergedWrite` with a `ValueFileKey` write them. Cloud uploads and
+standby replication of value files are not implemented yet, and
+`kv_separation` is refused in those modes.
 
 ## CloudStoreMgr (cloud overlay)
 

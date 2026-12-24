@@ -125,6 +125,57 @@ public:
                               VarPage page,
                               FilePageId file_page_id) = 0;
 
+    /**
+     * @brief Read consecutive pages of a partition's data stream into one
+     * buffer (separated layout).
+     *
+     * The data stream is the sequence of pages of the partition's value
+     * files. One request is issued for the run of pages inside one value
+     * file; a range that crosses a file boundary is split there. Each page
+     * is verified by its checksum.
+     *
+     * @param tbl_id The partition.
+     * @param position Position in the data stream of the first page.
+     * @param page_cnt Number of pages to read.
+     * @param[out] dst Buffer for @p page_cnt pages, aligned for direct I/O.
+     * @param verify_checksum Whether to verify each page's checksum. Data-page
+     * GC passes false when it scans a file whose unwritten pages it must tell
+     * from data pages by itself.
+     * @return KvError::NoError; KvError::Corrupted if a page fails its
+     * checksum; otherwise the error of the read.
+     */
+    virtual KvError ReadValuePages(const TableIdent &tbl_id,
+                                   FilePageId position,
+                                   uint32_t page_cnt,
+                                   char *dst,
+                                   bool verify_checksum = true)
+    {
+        (void) tbl_id;
+        (void) position;
+        (void) page_cnt;
+        (void) dst;
+        (void) verify_checksum;
+        return KvError::InvalidArgs;
+    }
+
+    /**
+     * @brief Write one page of a partition's data stream (separated layout)
+     * without aggregation. The write is asynchronous, like WritePage.
+     * @param tbl_id The partition.
+     * @param page The page to write; kept alive until the write completes.
+     * @param position Position of the page in the data stream.
+     * @return KvError::NoError if the write was submitted.
+     */
+    virtual KvError WriteValuePage(const TableIdent &tbl_id,
+                                   VarPage page,
+                                   FilePageId position)
+    {
+        (void) tbl_id;
+        (void) page;
+        (void) position;
+        return KvError::InvalidArgs;
+    }
+
     virtual GlobalRegisteredMemory *GetGlobalRegisteredMemory() const
     {
         return nullptr;
@@ -300,6 +351,17 @@ public:
     virtual bool HasWriteBufferPool() const
     {
         return false;
+    }
+    /**
+     * @brief Whether AcquireWriteBuffer would return without waiting.
+     *
+     * A write task that appends to two streams checks this before it asks
+     * for a buffer: it must not wait for one while it holds a buffer it has
+     * not submitted.
+     */
+    virtual bool HasFreeWriteBuffer() const
+    {
+        return true;
     }
     virtual bool WriteBufferUseFixed() const
     {
@@ -504,12 +566,14 @@ public:
     virtual void RollbackBranchFileTail(const TableIdent &tbl_id,
                                         size_t pre_size,
                                         FileId pre_max_file_id,
-                                        FileId pre_max_segment_file_id)
+                                        FileId pre_max_segment_file_id,
+                                        FileId pre_max_value_file_id)
     {
         (void) tbl_id;
         (void) pre_size;
         (void) pre_max_file_id;
         (void) pre_max_segment_file_id;
+        (void) pre_max_value_file_id;
     }
 
     /**
@@ -585,6 +649,18 @@ public:
     KvError WritePage(const TableIdent &tbl_id,
                       VarPage page,
                       FilePageId file_page_id) override;
+    KvError ReadValuePages(const TableIdent &tbl_id,
+                           FilePageId position,
+                           uint32_t page_cnt,
+                           char *dst,
+                           bool verify_checksum = true) override;
+    KvError WriteValuePage(const TableIdent &tbl_id,
+                           VarPage page,
+                           FilePageId position) override;
+    bool HasFreeWriteBuffer() const override
+    {
+        return write_buf_free_ != nullptr;
+    }
 
     KvError ReadSegments(const TableIdent &tbl_id,
                          std::span<const FilePageId> segment_ids,
@@ -652,7 +728,8 @@ public:
     void RollbackBranchFileTail(const TableIdent &tbl_id,
                                 size_t pre_size,
                                 FileId pre_max_file_id,
-                                FileId pre_max_segment_file_id) override;
+                                FileId pre_max_segment_file_id,
+                                FileId pre_max_value_file_id) override;
 
     void SetActiveBranch(std::string_view branch) override
     {
@@ -751,14 +828,13 @@ public:
         static constexpr TypedFileId kDirectory{MaxFileId};
         static constexpr TypedFileId kManifest{MaxFileId - 1};
         // Largest raw FileId that can encode to a non-sentinel TypedFileId.
-        // DataFileKey/SegmentFileKey shift left by 1 (SegmentFileKey also sets
-        // the LSB), so both encodings of any FileId <= kMaxDataFile stay
-        // strictly below kManifest (MaxFileId - 1):
-        //   DataFileKey(kMaxDataFile)    = MaxFileId - 3
-        //   SegmentFileKey(kMaxDataFile) = MaxFileId - 2
-        // SegmentFileKey is the binding constraint (it's the larger of the two
-        // by 1), so this is the largest value for which both hold.
-        static constexpr FileId kMaxDataFile = (MaxFileId >> 1) - 1;
+        // DataFileKey/SegmentFileKey/ValueFileKey shift left by
+        // TypedFileId::kClassBits and put the file class (0, 1 or 2) in the
+        // low bits, so every encoding of any FileId <= kMaxDataFile stays
+        // strictly below kManifest (MaxFileId - 1): the largest is
+        //   (kMaxDataFile << kClassBits) | 3 = MaxFileId - 4.
+        static constexpr FileId kMaxDataFile =
+            (MaxFileId >> TypedFileId::kClassBits) - 1;
 
         static constexpr int FdEmpty = -1;
 
@@ -854,8 +930,27 @@ public:
                                UserDataType type);
     /**
      * @brief Convert file page id to <file_id, file_offset>
+     * @param file_page_id A position of the mapped stream (data files) or of
+     * the data stream (value files).
+     * @param value_file true when the position is of the data stream: value
+     * files have their own size (KvOptions::value_pages_per_file_shift).
+     * @return The file id and the byte offset in that file.
      */
-    std::pair<FileId, uint32_t> ConvFilePageId(FilePageId file_page_id) const;
+    std::pair<FileId, uint32_t> ConvFilePageId(FilePageId file_page_id,
+                                               bool value_file = false) const;
+    /**
+     * @brief Submit the write of one page at an offset of a data or value
+     * file, opening or creating the file under the active branch and term.
+     * @param tbl_id The partition.
+     * @param file_key Typed id of the file.
+     * @param offset Byte offset of the page in the file.
+     * @param page The page to write; kept alive until the write completes.
+     * @return KvError::NoError if the write was submitted.
+     */
+    KvError WritePageTo(const TableIdent &tbl_id,
+                        TypedFileId file_key,
+                        uint32_t offset,
+                        VarPage page);
     std::pair<FileId, uint32_t> ConvFileSegmentId(
         FilePageId file_segment_id) const;
 

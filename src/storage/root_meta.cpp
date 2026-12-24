@@ -81,6 +81,11 @@ void ManifestBuilder::AppendSegmentMapping(std::string_view segment_mapping)
     buff_.append(segment_mapping);
 }
 
+void ManifestBuilder::AppendSeparatedSection(std::string_view section)
+{
+    buff_.append(section);
+}
+
 std::string_view ManifestBuilder::Snapshot(
     PageId root_id,
     PageId ttl_root,
@@ -89,7 +94,8 @@ std::string_view ManifestBuilder::Snapshot(
     std::string_view dict_bytes,
     const BranchManifestMetadata &branch_metadata,
     const MappingSnapshot *segment_mapping,
-    FilePageId max_segment_fp_id)
+    FilePageId max_segment_fp_id,
+    std::string_view separated_section)
 {
     std::string branch_metadata_str =
         SerializeBranchManifestMetadata(branch_metadata);
@@ -127,6 +133,19 @@ std::string_view ManifestBuilder::Snapshot(
             buff_.size() - seg_mapping_bytes_len_offset - 4);
         EncodeFixed32(buff_.data() + seg_mapping_bytes_len_offset,
                       seg_mapping_bytes_len);
+    }
+    else if (!separated_section.empty())
+    {
+        // The replayer finds the sections that follow by the bytes that
+        // remain, so an empty segment mapping section holds their place.
+        buff_.AppendVarint64(0);
+        const size_t len_offset = buff_.size();
+        buff_.resize(buff_.size() + 4);
+        EncodeFixed32(buff_.data() + len_offset, 0);
+    }
+    if (!separated_section.empty())
+    {
+        buff_.append(separated_section);
     }
     return Finalize(root_id, ttl_root);
 }

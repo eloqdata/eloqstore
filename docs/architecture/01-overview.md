@@ -25,6 +25,7 @@ Design goals, in priority order:
 | **Page** | 4 KiB (configurable `data_page_size`) aligned buffer; the B+-tree node unit. Types: non-leaf index, leaf index, data (leaf), overflow (`include/storage/page.h`). |
 | **PageId / FilePageId** | `PageId` is a partition-local *logical* page number; `FilePageId` is the *physical* location (file id × pages-per-file + offset). The indirection table between them is the page mapping (doc 06). |
 | **Segment** | Large (default 256 KiB) append-only allocation unit for very-large values, stored in dedicated *segment files* (doc 09). |
+| **Separated layout** | Per-partition layout chosen at creation by `KvOptions::kv_separation`: the leaves (*key pages*) hold a pointer per value, and the entries are appended to *value files* in write order, so a batch write reads no leaf it has cached (doc 11). |
 | **Manifest** | Per-partition redo log of metadata: tree roots + page mapping snapshot + appended deltas. Replayed on open (doc 06). |
 | **Term** | Monotonic ownership epoch supplied by the embedding system (e.g. raft term). File names embed the term that wrote them; in cloud mode a `CURRENT_TERM_<branch>_<pg_id>` object fences stale writers (doc 06). |
 | **Branch** | A named fork of a partition's data (`MainBranchName = "main"`). Branches share immutable files with their parent via `BranchFileMapping` file-range bookkeeping; used for instant data forks (doc 06). |

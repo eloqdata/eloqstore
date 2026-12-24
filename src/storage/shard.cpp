@@ -426,6 +426,12 @@ void Shard::AddPendingCompact(const TableIdent &tbl_id)
     pending_q.PushBack(&req);
 }
 
+bool Shard::HasWaitingWrite(const TableIdent &tbl_id) const
+{
+    auto it = pending_queues_.find(tbl_id);
+    return it != pending_queues_.end() && !it->second.Empty();
+}
+
 bool Shard::HasPendingCompact(const TableIdent &tbl_id)
 {
     auto it = pending_queues_.find(tbl_id);

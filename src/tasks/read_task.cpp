@@ -50,6 +50,9 @@ KvError LocateAndProcess(const TableIdent &tbl_id,
     // reference the read would decode this snapshot's data with the wrong
     // (or freed) dictionary.
     auto compression = meta->compression_;
+    // Read once, before any yield: the root's data stream is replaced as a
+    // whole when a write task commits. The layout itself never changes.
+    const bool separated = meta->data_stream_ != nullptr;
     MappingSnapshot::Ref seg_mapping_ref{nullptr};
     if (meta->segment_mapper_ != nullptr)
     {
@@ -60,7 +63,8 @@ KvError LocateAndProcess(const TableIdent &tbl_id,
     err = shard->IndexManager()->SeekIndex(
         mapping.Get(), meta->root_id_, search_key, page_id);
     CHECK_KV_ERR(err);
-    auto [page, err_load] = LoadDataPage(mapping.Get(), page_id);
+    auto [page, err_load] =
+        LoadDataPage(mapping.Get(), page_id, UseLeafCache(separated));
     CHECK_KV_ERR(err_load);
 
     DataPageIter iter{&page, Options()};
@@ -70,8 +74,11 @@ KvError LocateAndProcess(const TableIdent &tbl_id,
         return KvError::NotFound;
     }
 
-    KvError fetch_err =
-        handler(compression.get(), mapping.Get(), seg_mapping_ref.Get(), iter);
+    KvError fetch_err = handler(compression.get(),
+                                mapping.Get(),
+                                seg_mapping_ref.Get(),
+                                iter,
+                                separated);
     if (fetch_err != KvError::NoError)
     {
         return fetch_err;
@@ -98,15 +105,21 @@ KvError ReadTask::Read(const TableIdent &tbl_id,
         [&](compression::DictCompression *compression,
             MappingSnapshot *mapping,
             MappingSnapshot *seg_mapping,
-            DataPageIter &iter) -> KvError
+            DataPageIter &iter,
+            bool separated) -> KvError
         {
-            KvError err = ResolveValueOrMetadata(
-                tbl_id, mapping, iter, value, compression, extract_metadata);
+            KvError err = ResolveValueOrMetadata(tbl_id,
+                                                 mapping,
+                                                 iter,
+                                                 value,
+                                                 compression,
+                                                 extract_metadata,
+                                                 separated);
             if (err != KvError::NoError)
             {
                 return err;
             }
-            if (iter.IsLargeValue() && large_value != nullptr)
+            if (iter.Kind() == ValueKind::VeryLarge && large_value != nullptr)
             {
                 auto yield_fn = [this]() { Yield(); };
                 return GetLargeValue(tbl_id,
@@ -137,15 +150,21 @@ KvError ReadTask::Read(const TableIdent &tbl_id,
         [&](compression::DictCompression *compression,
             MappingSnapshot *mapping,
             MappingSnapshot *seg_mapping,
-            DataPageIter &iter) -> KvError
+            DataPageIter &iter,
+            bool separated) -> KvError
         {
-            KvError err = ResolveValueOrMetadata(
-                tbl_id, mapping, iter, value, compression);
+            KvError err = ResolveValueOrMetadata(tbl_id,
+                                                 mapping,
+                                                 iter,
+                                                 value,
+                                                 compression,
+                                                 /*extract_metadata=*/true,
+                                                 separated);
             if (err != KvError::NoError)
             {
                 return err;
             }
-            if (iter.IsLargeValue() && large_value != nullptr)
+            if (iter.Kind() == ValueKind::VeryLarge && large_value != nullptr)
             {
                 return GetLargeValueContiguous(tbl_id,
                                                seg_mapping,
@@ -173,9 +192,10 @@ KvError ReadTask::Read(const TableIdent &tbl_id,
         [&](compression::DictCompression * /*compression*/,
             MappingSnapshot * /*mapping*/,
             MappingSnapshot *seg_mapping,
-            DataPageIter &iter) -> KvError
+            DataPageIter &iter,
+            bool /*separated*/) -> KvError
         {
-            if (!iter.IsLargeValue() || large_value == nullptr)
+            if (iter.Kind() != ValueKind::VeryLarge || large_value == nullptr)
             {
                 // Caller asserted a large value with a non-null sink; refuse
                 // when either contract bit is violated.
@@ -210,6 +230,9 @@ KvError ReadTask::Floor(const TableIdent &tbl_id,
     // read so a concurrent reopen replacing meta->compression_ cannot make us
     // decode with the wrong dictionary.
     auto compression = meta->compression_;
+    // See LocateAndProcess: read the layout once, before any yield.
+    const bool separated = meta->data_stream_ != nullptr;
+    const bool use_cache = UseLeafCache(separated);
     MappingSnapshot::Ref seg_mapping_ref{nullptr};
     if (meta->segment_mapper_ != nullptr)
     {
@@ -220,7 +243,7 @@ KvError ReadTask::Floor(const TableIdent &tbl_id,
     err = shard->IndexManager()->SeekIndex(
         mapping.Get(), meta->root_id_, search_key, page_id);
     CHECK_KV_ERR(err);
-    auto [page, err_load] = LoadDataPage(mapping.Get(), page_id);
+    auto [page, err_load] = LoadDataPage(mapping.Get(), page_id, use_cache);
     CHECK_KV_ERR(err_load);
 
     DataPageIter iter{&page, Options()};
@@ -231,7 +254,7 @@ KvError ReadTask::Floor(const TableIdent &tbl_id,
         {
             return KvError::NotFound;
         }
-        auto [prev_page, err] = LoadDataPage(mapping.Get(), page_id);
+        auto [prev_page, err] = LoadDataPage(mapping.Get(), page_id, use_cache);
         CHECK_KV_ERR(err);
         page = std::move(prev_page);
         iter.Reset(&page, Options()->data_page_size);
@@ -239,10 +262,15 @@ KvError ReadTask::Floor(const TableIdent &tbl_id,
         CHECK(found);
     }
     floor_key = iter.Key();
-    KvError fetch_err = ResolveValueOrMetadata(
-        tbl_id, mapping.Get(), iter, value, compression.get());
+    KvError fetch_err = ResolveValueOrMetadata(tbl_id,
+                                               mapping.Get(),
+                                               iter,
+                                               value,
+                                               compression.get(),
+                                               /*extract_metadata=*/true,
+                                               separated);
     CHECK_KV_ERR(fetch_err);
-    if (iter.IsLargeValue() && large_value != nullptr)
+    if (iter.Kind() == ValueKind::VeryLarge && large_value != nullptr)
     {
         auto yield_fn = [this]() { Yield(); };
         KvError large_err = GetLargeValue(tbl_id,

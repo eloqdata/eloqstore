@@ -52,19 +52,30 @@ struct BranchGuard
     uint64_t newest_term_{0};
     FileId least_unflushed_file_id_{0};
     FileId least_unflushed_seg_file_id_{0};
+    /// Lowest value file id not yet fully captured by a flushed manifest
+    /// (separated layout): the file the data stream's head is in.
+    FileId least_unflushed_value_file_id_{0};
 };
 using BranchGuardMap = absl::flat_hash_map<std::string, BranchGuard>;
 
 // Local mode method (direct execution)
+/**
+ * @param retained_value_files Value files (separated layout) that a live
+ * mapping snapshot lists; augmented here from the live tables of the branch
+ * and archive manifests on disk. A value file that is in neither and is not
+ * protected by the in-flight guard is closed and deleted.
+ */
 KvError ExecuteLocalGC(const TableIdent &tbl_id,
                        RetainedFiles &retained_files,
                        RetainedFiles &retained_segment_files,
+                       RetainedFiles &retained_value_files,
                        IouringMgr *io_mgr);
 
 // Cloud mode method (coroutine-based)
 KvError ExecuteCloudGC(const TableIdent &tbl_id,
                        RetainedFiles &retained_files,
                        RetainedFiles &retained_segment_files,
+                       RetainedFiles &retained_value_files,
                        CloudStoreMgr *cloud_mgr);
 
 // Local mode implementation
@@ -102,6 +113,29 @@ KvError DeleteUnreferencedLocalSegmentFiles(
     const BranchGuardMap &branch_guards,
     IouringMgr *io_mgr);
 
+/**
+ * @brief Delete unreferenced value files on local disk (separated layout).
+ *
+ * A value file is deleted only when no live table lists it, neither that of
+ * a live mapping snapshot nor that of a branch or archive manifest on disk
+ * (@p retained_value_files), and the in-flight write guard does not protect
+ * it. The guard rules match DeleteUnreferencedLocalSegmentFiles, with
+ * least_unflushed_value_file_id_. The files are closed before they are
+ * deleted.
+ *
+ * @param tbl_id The partition.
+ * @param value_files Names of the value files in the partition directory.
+ * @param retained_value_files Value files that must be kept.
+ * @param branch_guards In-flight write guard per branch.
+ * @param io_mgr The I/O manager of the shard.
+ */
+KvError DeleteUnreferencedLocalValueFiles(
+    const TableIdent &tbl_id,
+    const std::vector<std::string> &value_files,
+    const RetainedFiles &retained_value_files,
+    const BranchGuardMap &branch_guards,
+    IouringMgr *io_mgr);
+
 // Cloud mode implementation
 KvError ListCloudFiles(const TableIdent &tbl_id,
                        std::vector<std::string> &cloud_files,
@@ -114,7 +148,8 @@ void ClassifyFiles(const std::vector<std::string> &files,
                    std::vector<std::string> &data_files,
                    std::vector<uint64_t> &manifest_terms,
                    std::vector<std::string> &manifest_branch_names,
-                   std::vector<std::string> *segment_files = nullptr);
+                   std::vector<std::string> *segment_files = nullptr,
+                   std::vector<std::string> *value_files = nullptr);
 
 KvError ReadCloudFile(const TableIdent &tbl_id,
                       const std::string &cloud_file,
@@ -160,6 +195,7 @@ KvError AugmentRetainedFilesFromBranchManifests(
     const std::vector<std::string> &archive_branch_names,
     absl::flat_hash_set<RetainedFileKey> &retained_files,
     absl::flat_hash_set<RetainedFileKey> &retained_segment_files,
+    absl::flat_hash_set<RetainedFileKey> &retained_value_files,
     BranchGuardMap &branch_guards,
     uint8_t pages_per_file_shift,
     uint8_t segments_per_file_shift,

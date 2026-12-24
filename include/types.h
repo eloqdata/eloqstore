@@ -52,6 +52,9 @@ constexpr DsShardId kUnsetDsShard = UINT32_MAX;
 constexpr char FileNameSeparator = '_';
 static constexpr char FileNameData[] = "data";
 static constexpr char FileNameSegment[] = "segment";
+/// Prefix of a value file: a file of the data stream of a partition in the
+/// separated layout (key-value separation).
+static constexpr char FileNameValue[] = "value";
 static constexpr char FileNameManifest[] = "manifest";
 static constexpr char CurrentTermFileName[] = "CURRENT_TERM";
 static constexpr char TmpSuffix[] = ".tmp";
@@ -72,6 +75,15 @@ struct BranchFileRange
     uint64_t term_{};
     FileId max_file_id_{};          // highest data file_id reached so far
     FileId max_segment_file_id_{};  // highest segment file_id reached so far
+    /**
+     * @brief Highest value file id reached so far (separated layout only).
+     *
+     * A running maximum like the two above. It is not part of the serialized
+     * BranchFileMapping, whose encoding every partition shares: a separated
+     * partition stores it in its own manifest section, so the manifest of a
+     * classic partition stays as it is.
+     */
+    FileId max_value_file_id_{};
 
     // Natural order on the data file space (used for sorting / sanity).
     bool operator<(const BranchFileRange &other) const
@@ -242,10 +254,11 @@ struct WriteDataEntry
  * file-class-tagged input to BranchFileMapping lookups
  * (GetBranchNameAndTerm / SetBranchFileIdTerm / FindBranchRange).
  *
- * Data files and segment files share the same PartitionFiles collection.
- * To distinguish them, file IDs are encoded: shifted left by 1 bit with
- * LSB=0 for data files and LSB=1 for segment files. On-disk file IDs are
- * unshifted and differentiated by file extension ("data" vs "segment").
+ * Data files, segment files and value files share the same PartitionFiles
+ * collection. To distinguish them, file IDs are encoded: shifted left by
+ * kClassBits with the file class in the low bits (0 data, 1 segment, 2
+ * value). On-disk file IDs are unshifted and differentiated by the file name
+ * prefix ("data", "segment", "value"). The encoding exists in memory only.
  *
  * Sentinel values (Directory, Manifest) use reserved high values that
  * cannot collide with encoded data/segment file IDs.
@@ -253,12 +266,19 @@ struct WriteDataEntry
  * The single uint64_t constructor is explicit so a raw FileId / uint64_t
  * can never silently turn into a TypedFileId via implicit conversion or
  * brace-init at a call site. Callers must go through DataFileKey() /
- * SegmentFileKey() / ManifestFileId() (or write TypedFileId{value} when
- * working with an already-encoded value).
+ * SegmentFileKey() / ValueFileKey() / ManifestFileId() (or write
+ * TypedFileId{value} when working with an already-encoded value).
  */
 struct TypedFileId
 {
     uint64_t value_;
+
+    /// Number of low bits that hold the file class.
+    static constexpr uint8_t kClassBits = 2;
+    static constexpr uint64_t kClassMask = (uint64_t{1} << kClassBits) - 1;
+    static constexpr uint64_t kClassData = 0;     ///< Class of a data file.
+    static constexpr uint64_t kClassSegment = 1;  ///< Class of a segment file.
+    static constexpr uint64_t kClassValue = 2;    ///< Class of a value file.
 
     constexpr TypedFileId() noexcept : value_(0)
     {
@@ -274,12 +294,21 @@ struct TypedFileId
 
     bool IsSegmentFile() const
     {
-        return value_ < kMinReserved && (value_ & 1) != 0;
+        return value_ < kMinReserved && (value_ & kClassMask) == kClassSegment;
     }
 
     bool IsDataFile() const
     {
-        return value_ < kMinReserved && (value_ & 1) == 0;
+        return value_ < kMinReserved && (value_ & kClassMask) == kClassData;
+    }
+
+    /**
+     * @brief Whether this names a value file, a file of the data stream of a
+     * partition in the separated layout.
+     */
+    bool IsValueFile() const
+    {
+        return value_ < kMinReserved && (value_ & kClassMask) == kClassValue;
     }
 
     /**
@@ -287,7 +316,7 @@ struct TypedFileId
      */
     FileId ToFileId() const
     {
-        return value_ >> 1;
+        return value_ >> kClassBits;
     }
 
     std::string ToString() const
@@ -307,6 +336,10 @@ struct TypedFileId
         else if (IsSegmentFile())
         {
             return std::format("{}(type: {})", ToFileId(), "segment");
+        }
+        else if (IsValueFile())
+        {
+            return std::format("{}(type: {})", ToFileId(), "value");
         }
         else
         {
@@ -328,18 +361,39 @@ struct TypedFileId
 // max_*_file_id field. ADL finds this via BranchFileRange's namespace.
 inline bool operator<(const BranchFileRange &r, TypedFileId fid)
 {
-    return fid.IsSegmentFile() ? r.max_segment_file_id_ < fid.ToFileId()
-                               : r.max_file_id_ < fid.ToFileId();
+    if (fid.IsSegmentFile())
+    {
+        return r.max_segment_file_id_ < fid.ToFileId();
+    }
+    if (fid.IsValueFile())
+    {
+        return r.max_value_file_id_ < fid.ToFileId();
+    }
+    return r.max_file_id_ < fid.ToFileId();
 }
 
 inline TypedFileId DataFileKey(FileId file_id)
 {
-    return TypedFileId{file_id << 1};
+    return TypedFileId{(file_id << TypedFileId::kClassBits) |
+                       TypedFileId::kClassData};
 }
 
 inline TypedFileId SegmentFileKey(FileId file_id)
 {
-    return TypedFileId{(file_id << 1) | 1};
+    return TypedFileId{(file_id << TypedFileId::kClassBits) |
+                       TypedFileId::kClassSegment};
+}
+
+/**
+ * @brief Build the TypedFileId of a value file.
+ * @param file_id On-disk id of the value file, from the data stream's own
+ * file-id sequence.
+ * @return The id tagged with the value-file class.
+ */
+inline TypedFileId ValueFileKey(FileId file_id)
+{
+    return TypedFileId{(file_id << TypedFileId::kClassBits) |
+                       TypedFileId::kClassValue};
 }
 
 /// Helper to create a TypedFileId for the manifest sentinel.

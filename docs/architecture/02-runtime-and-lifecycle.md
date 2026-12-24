@@ -210,8 +210,10 @@ state:
 
 - **Persisted-after-first-use options** (the struct marks them explicitly):
   `store_path`, `cloud_store_path`, `data_page_size`, `pages_per_file_shift`,
-  `overflow_pointers`, `data_append_mode`, `enable_compression`, etc. Changing
-  them on an existing store is invalid.
+  `value_pages_per_file_shift` (value files of the separated layout, 8 MiB by
+  default; see `11-kv-separation.md`), `overflow_pointers`,
+  `data_append_mode`, `enable_compression`, etc. Changing them on an existing
+  store is invalid.
 - **Topology**: `num_threads` (shards), `fd_limit`, `io_queue_size`,
   `buffer_pool_size` (index-page cache per shard; data pages share it only if
   `enable_data_page_cache`), `root_meta_cache_size` (global RootMeta LRU).

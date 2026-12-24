@@ -973,10 +973,117 @@ KvError IouringMgr::WritePage(const TableIdent &tbl_id,
                               FilePageId file_page_id)
 {
     auto [file_id, offset] = ConvFilePageId(file_page_id);
+    return WritePageTo(tbl_id, DataFileKey(file_id), offset, std::move(page));
+}
+
+KvError IouringMgr::WriteValuePage(const TableIdent &tbl_id,
+                                   VarPage page,
+                                   FilePageId position)
+{
+    auto [file_id, offset] = ConvFilePageId(position, /*value_file=*/true);
+    return WritePageTo(tbl_id, ValueFileKey(file_id), offset, std::move(page));
+}
+
+KvError IouringMgr::ReadValuePages(const TableIdent &tbl_id,
+                                   FilePageId position,
+                                   uint32_t page_cnt,
+                                   char *dst,
+                                   bool verify_checksum)
+{
+    const uint32_t page_size = options_->data_page_size;
+    const uint32_t pages_per_file = uint32_t{1}
+                                    << options_->value_pages_per_file_shift;
+    while (page_cnt > 0)
+    {
+        auto [file_id, offset] = ConvFilePageId(position, /*value_file=*/true);
+        const uint32_t page_in_file =
+            static_cast<uint32_t>(position & (pages_per_file - 1));
+        const uint32_t run = std::min(page_cnt, pages_per_file - page_in_file);
+
+        std::string branch_name;
+        uint64_t term;
+        if (!GetBranchNameAndTerm(
+                tbl_id, ValueFileKey(file_id), branch_name, term))
+        {
+            LOG(WARNING) << "ReadValuePages missing branch/term for position "
+                         << position << ", value file " << file_id
+                         << " in table " << tbl_id;
+            return KvError::ResourceMissing;
+        }
+        auto [fd_ref, err] =
+            OpenFD(tbl_id, ValueFileKey(file_id), true, branch_name, term);
+        if (err == KvError::NotFound)
+        {
+            err = KvError::ResourceMissing;
+        }
+        CHECK_KV_ERR(err);
+
+        // One request for the run of pages inside this file; a short read is
+        // continued where it stopped.
+        const size_t len = static_cast<size_t>(run) * page_size;
+        size_t done = 0;
+        while (done < len)
+        {
+            auto [fd, registered] = fd_ref.FdPair();
+            io_uring_sqe *sqe = GetSQE(UserDataType::KvTask, ThdTask());
+            if (registered)
+            {
+                sqe->flags |= IOSQE_FIXED_FILE;
+            }
+            io_uring_prep_read(sqe,
+                               fd,
+                               dst + done,
+                               static_cast<unsigned>(len - done),
+                               static_cast<uint64_t>(offset) + done);
+            int res = ThdTask()->WaitIoResult();
+            if (res == 0)
+            {
+                LOG(ERROR) << "read value pages failed, reach end of file, "
+                           << "value file " << file_id << ", offset "
+                           << static_cast<uint64_t>(offset) + done;
+                return KvError::EndOfFile;
+            }
+            if (res < 0)
+            {
+                KvError read_err = ToKvError(res);
+                if (read_err == KvError::TryAgain)
+                {
+                    continue;
+                }
+                return read_err;
+            }
+            done += static_cast<size_t>(res);
+        }
+
+        if (verify_checksum && !options_->skip_verify_checksum)
+        {
+            for (uint32_t i = 0; i < run; ++i)
+            {
+                if (!ValidateChecksum(
+                        {dst + static_cast<size_t>(i) * page_size, page_size}))
+                {
+                    LOG(ERROR) << "corrupted " << tbl_id << " data stream page "
+                               << position + i;
+                    return KvError::Corrupted;
+                }
+            }
+        }
+        dst += len;
+        position += run;
+        page_cnt -= run;
+    }
+    return KvError::NoError;
+}
+
+KvError IouringMgr::WritePageTo(const TableIdent &tbl_id,
+                                TypedFileId file_key,
+                                uint32_t offset,
+                                VarPage page)
+{
     uint64_t term = ProcessTerm();
     std::string_view branch = GetActiveBranch();
     auto [fd_ref, err] =
-        OpenOrCreateFD(tbl_id, DataFileKey(file_id), true, true, branch, term);
+        OpenOrCreateFD(tbl_id, file_key, true, true, branch, term);
     CHECK_KV_ERR(err);
     fd_ref.Get()->dirty_ = true;
     TEST_KILL_POINT_WEIGHT("WritePage", 1000)
@@ -1820,6 +1927,7 @@ void IouringMgr::SetBranchFileIdTerm(const TableIdent &tbl_id,
     auto &mapping = branch_file_mapping_[tbl_id];
     const FileId raw_id = file_id.ToFileId();
     const bool is_segment = file_id.IsSegmentFile();
+    const bool is_value = file_id.IsValueFile();
 
     if (!mapping.empty() && mapping.back().branch_name_ == branch_name &&
         mapping.back().term_ == term)
@@ -1834,6 +1942,13 @@ void IouringMgr::SetBranchFileIdTerm(const TableIdent &tbl_id,
                    "for the same branch and term";
             back.max_segment_file_id_ = raw_id;
         }
+        else if (is_value)
+        {
+            CHECK(raw_id >= back.max_value_file_id_)
+                << "value file_id must be allocated in ascending order for "
+                   "the same branch and term";
+            back.max_value_file_id_ = raw_id;
+        }
         else
         {
             CHECK(raw_id >= back.max_file_id_)
@@ -1844,7 +1959,7 @@ void IouringMgr::SetBranchFileIdTerm(const TableIdent &tbl_id,
         return;
     }
 
-    // New (branch, term) — inherit the *other* class's running max from
+    // New (branch, term) — inherit the *other* classes' running maxima from
     // the previous entry so the per-field non-decreasing invariants hold.
     BranchFileRange entry;
     entry.branch_name_ = std::string(branch_name);
@@ -1853,10 +1968,15 @@ void IouringMgr::SetBranchFileIdTerm(const TableIdent &tbl_id,
     {
         entry.max_file_id_ = mapping.back().max_file_id_;
         entry.max_segment_file_id_ = mapping.back().max_segment_file_id_;
+        entry.max_value_file_id_ = mapping.back().max_value_file_id_;
     }
     if (is_segment)
     {
         entry.max_segment_file_id_ = raw_id;
+    }
+    else if (is_value)
+    {
+        entry.max_value_file_id_ = raw_id;
     }
     else
     {
@@ -1874,7 +1994,8 @@ void IouringMgr::SetBranchFileMapping(const TableIdent &tbl_id,
 void IouringMgr::RollbackBranchFileTail(const TableIdent &tbl_id,
                                         size_t pre_size,
                                         FileId pre_max_file_id,
-                                        FileId pre_max_segment_file_id)
+                                        FileId pre_max_segment_file_id,
+                                        FileId pre_max_value_file_id)
 {
     auto it = branch_file_mapping_.find(tbl_id);
     if (it == branch_file_mapping_.end())
@@ -1895,6 +2016,7 @@ void IouringMgr::RollbackBranchFileTail(const TableIdent &tbl_id,
     {
         mapping.back().max_file_id_ = pre_max_file_id;
         mapping.back().max_segment_file_id_ = pre_max_segment_file_id;
+        mapping.back().max_value_file_id_ = pre_max_value_file_id;
     }
 }
 
@@ -1943,13 +2065,13 @@ inline uint16_t IouringMgr::LookupRegisteredBufferIndex(const char *ptr) const
     return static_cast<uint16_t>(idx);
 }
 
-std::pair<FileId, uint32_t> IouringMgr::ConvFilePageId(
-    FilePageId file_page_id) const
+std::pair<FileId, uint32_t> IouringMgr::ConvFilePageId(FilePageId file_page_id,
+                                                       bool value_file) const
 {
-    FileId file_id = file_page_id >> options_->pages_per_file_shift;
-    uint32_t offset =
-        (file_page_id & ((1 << options_->pages_per_file_shift) - 1)) *
-        options_->data_page_size;
+    const uint8_t shift = options_->PagesPerFileShift(value_file);
+    FileId file_id = file_page_id >> shift;
+    uint32_t offset = (file_page_id & ((uint64_t{1} << shift) - 1)) *
+                      options_->data_page_size;
     assert(!(offset & (page_align - 1)));
     return {file_id, offset};
 }
@@ -2152,10 +2274,7 @@ int IouringMgr::CreateFile(LruFD::Ref dir_fd,
 {
     assert(file_id.value_ < TypedFileId::kMinReserved);
     uint64_t flags = O_CREAT | O_RDWR | O_DIRECT;
-    FileId real_id = file_id.ToFileId();
-    std::string filename = file_id.IsSegmentFile()
-                               ? SegmentFileName(real_id, branch_name, term)
-                               : BranchDataFileName(real_id, branch_name, term);
+    std::string filename = TypedFileName(file_id, branch_name, term);
     int fd = OpenAt(dir_fd.FdPair(), filename.c_str(), flags, 0644);
     if (fd >= 0)
     {
@@ -2174,7 +2293,9 @@ int IouringMgr::CreateFile(LruFD::Ref dir_fd,
         {
             // Avoid update metadata (file size) of file frequently in append
             // write mode.
-            Fallocate({fd, true}, options_->DataFileSize());
+            Fallocate({fd, true},
+                      file_id.IsValueFile() ? options_->ValueFileSize()
+                                            : options_->DataFileSize());
         }
     }
     return fd;
@@ -2199,15 +2320,7 @@ int IouringMgr::OpenFile(const TableIdent &tbl_id,
         // Data/segment file is always opened with O_DIRECT.
         assert((flags & O_DIRECT) == O_DIRECT);
         assert(file_id.value_ < TypedFileId::kMinReserved);
-        FileId real_id = file_id.ToFileId();
-        if (file_id.IsSegmentFile())
-        {
-            path.append(SegmentFileName(real_id, branch_name, term));
-        }
-        else
-        {
-            path.append(BranchDataFileName(real_id, branch_name, term));
-        }
+        path.append(TypedFileName(file_id, branch_name, term));
     }
     FdIdx root_fd = GetRootFD(tbl_id);
     return OpenAt(root_fd, path.c_str(), flags, mode);
@@ -3656,13 +3769,9 @@ void CloudStoreMgr::OnFileRangeWritePrepared(const TableIdent &tbl_id,
     {
         filename = BranchManifestFileName(branch_name, term);
     }
-    else if (file_id.IsSegmentFile())
-    {
-        filename = SegmentFileName(file_id.ToFileId(), branch_name, term);
-    }
     else
     {
-        filename = BranchDataFileName(file_id.ToFileId(), branch_name, term);
+        filename = TypedFileName(file_id, branch_name, term);
     }
     WriteTask::UploadState &state = owner->MutableUploadState();
     if (state.invalid)
@@ -3733,10 +3842,7 @@ KvError CloudStoreMgr::OnDataFileSealed(const TableIdent &tbl_id,
     WriteTask *owner = CurrentWriteTask();
     const uint64_t term = ProcessTerm();
     const std::string_view branch = GetActiveBranch();
-    const std::string filename =
-        file_id.IsSegmentFile()
-            ? SegmentFileName(file_id.ToFileId(), branch, term)
-            : BranchDataFileName(file_id.ToFileId(), branch, term);
+    const std::string filename = TypedFileName(file_id, branch, term);
     KvError err = UploadFile(
         tbl_id, filename, owner, {}, owner == nullptr, fd_ref.FdPair());
     if (err != KvError::NoError)
@@ -5681,13 +5787,9 @@ int CloudStoreMgr::OpenFile(const TableIdent &tbl_id,
     {
         filename = BranchManifestFileName(branch_name, term);
     }
-    else if (file_id.IsSegmentFile())
-    {
-        filename = SegmentFileName(file_id.ToFileId(), branch_name, term);
-    }
     else
     {
-        filename = BranchDataFileName(file_id.ToFileId(), branch_name, term);
+        filename = TypedFileName(file_id, branch_name, term);
     }
     FileKey key{tbl_id, filename};
     pending_gc_cleanup_.erase(key);
@@ -5761,14 +5863,7 @@ KvError CloudStoreMgr::SyncFile(LruFD::Ref fd)
         else
         {
             std::string_view branch = fd.Get()->branch_name_;
-            if (file_id.IsSegmentFile())
-            {
-                filename = SegmentFileName(file_id.ToFileId(), branch, term);
-            }
-            else
-            {
-                filename = BranchDataFileName(file_id.ToFileId(), branch, term);
-            }
+            filename = TypedFileName(file_id, branch, term);
             DLOG(INFO) << "SyncFile data, tbl=" << tbl_id
                        << " file_id=" << file_id.ToString()
                        << " fd_branch=" << branch << " fd_term=" << term
@@ -5865,16 +5960,7 @@ KvError CloudStoreMgr::SyncFiles(const TableIdent &tbl_id,
             else
             {
                 std::string_view branch = fd.Get()->branch_name_;
-                if (file_id.IsSegmentFile())
-                {
-                    filename =
-                        SegmentFileName(file_id.ToFileId(), branch, term);
-                }
-                else
-                {
-                    filename =
-                        BranchDataFileName(file_id.ToFileId(), branch, term);
-                }
+                filename = TypedFileName(file_id, branch, term);
             }
             files.emplace_back(std::move(filename), fd.FdPair());
         }
@@ -5922,15 +6008,9 @@ FileKey CloudStoreMgr::BuildFileKey(const LruFD &fd) const
     {
         filename = BranchManifestFileName(fd.branch_name_, fd.term_);
     }
-    else if (fd.file_id_.IsSegmentFile())
-    {
-        filename =
-            SegmentFileName(fd.file_id_.ToFileId(), fd.branch_name_, fd.term_);
-    }
     else
     {
-        filename = BranchDataFileName(
-            fd.file_id_.ToFileId(), fd.branch_name_, fd.term_);
+        filename = TypedFileName(fd.file_id_, fd.branch_name_, fd.term_);
     }
     return FileKey(*fd.tbl_->tbl_id_, std::move(filename));
 }
@@ -5991,13 +6071,7 @@ FileKey CloudStoreMgr::EvictingPathKey(const TableIdent &tbl_id,
     {
         return FileKey(tbl_id, BranchManifestFileName(branch_name, term));
     }
-    if (file_id.IsSegmentFile())
-    {
-        return FileKey(tbl_id,
-                       SegmentFileName(file_id.ToFileId(), branch_name, term));
-    }
-    return FileKey(tbl_id,
-                   BranchDataFileName(file_id.ToFileId(), branch_name, term));
+    return FileKey(tbl_id, TypedFileName(file_id, branch_name, term));
 }
 
 void CloudStoreMgr::WaitForEvictingPath(const TableIdent &tbl_id,
@@ -6202,13 +6276,9 @@ KvError CloudStoreMgr::DownloadFile(const TableIdent &tbl_id,
     {
         filename = BranchManifestFileName(branch_name, term);
     }
-    else if (file_id.IsSegmentFile())
-    {
-        filename = SegmentFileName(file_id.ToFileId(), branch_name, term);
-    }
     else
     {
-        filename = BranchDataFileName(file_id.ToFileId(), branch_name, term);
+        filename = TypedFileName(file_id, branch_name, term);
     }
 
     ObjectStore::DownloadTask download_task(&tbl_id, filename);

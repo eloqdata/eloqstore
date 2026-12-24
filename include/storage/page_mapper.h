@@ -171,6 +171,16 @@ struct MappingSnapshot
      */
     Ref next_snapshot_{nullptr};
     MappingTbl mapping_tbl_;
+    /**
+     * @brief Ids of the value files that held live entries when this snapshot
+     * was committed (separated layout); null for a classic partition.
+     *
+     * The key pages a snapshot maps can point into any of these files, so a
+     * reader that holds the snapshot may still read them, also after a later
+     * commit has emptied a file and dropped it from the live table. File GC
+     * keeps a value file for as long as a live snapshot lists it.
+     */
+    std::shared_ptr<const std::vector<FileId>> value_files_;
 
     void AddRef();
     void Release();

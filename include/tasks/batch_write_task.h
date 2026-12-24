@@ -32,7 +32,9 @@ public:
 
     KvError Drop();
 
-private:
+protected:
+    // The leaf merge below is also what data-page GC (BackgroundWrite) uses
+    // to rewrite the key pages of the entries it relocates.
     KvError ApplyBatch(PageId &root_id, bool update_ttl, uint64_t now_ts = 0);
     KvError ApplyTTLBatch();
     KvError ApplyOnePage(size_t &cidx, uint64_t now_ms);
@@ -101,6 +103,28 @@ private:
     std::vector<std::unique_ptr<IndexStackEntry>> stack_;
     IndexPageBuilder idx_page_builder_;
     DataPageBuilder data_page_builder_;
+    /// Builder of the open data page of the value files (separated layout).
+    DataPageBuilder value_page_builder_;
+    /// Position of the open data page of the value files; valid while
+    /// value_page_open_ is set.
+    FilePageId value_page_pos_{0};
+    /// Whether a data page of the value files is being filled.
+    bool value_page_open_{false};
+    /// The encoded pointer to the entry AppendValueEntry last appended.
+    std::string value_pointer_;
+    /**
+     * @brief Whether the batch being applied is a relocation batch of
+     * data-page GC (separated layout).
+     *
+     * Each entry of such a batch names a key whose entry GC copied to a new
+     * place: `val_` is the encoded pointer to the copy and `timestamp_` holds
+     * the position of the data page the entry was copied from. The merge
+     * condition is identity, not timestamp: the key entry is re-pointed only
+     * if it still points at that position, and it keeps its own timestamp
+     * and expire time. A key that is missing or points elsewhere is left as
+     * it is.
+     */
+    bool relocating_{false};
     std::string overflow_ptrs_;
 
     /**
@@ -157,6 +181,61 @@ private:
      * @param encoded_ptrs The encoded overflow pointers.
      */
     KvError DelOverflowValue(std::string_view encoded_ptrs);
+
+    /**
+     * @brief Release whatever a leaf entry's value holds outside the leaf,
+     * when the entry is replaced, deleted, expired or truncated.
+     *
+     * A normal value holds nothing. An overflow value frees its overflow
+     * pages and a very large value frees its segments. A pointer (separated
+     * layout) stops counting its entry as live in the file live table; that
+     * is arithmetic on the pointer and reads nothing.
+     *
+     * @param kind Kind of the value being retired.
+     * @param value The entry's value bytes, in the form @p kind names.
+     * @return KvError::Corrupted for a pointer in a classic partition or a
+     * malformed pointer. Otherwise the error of the release, or
+     * KvError::NoError.
+     */
+    KvError RetireValue(ValueKind kind, std::string_view value);
+
+    /// Whether the partition being written is in the separated layout.
+    bool Separated() const
+    {
+        return cow_meta_.data_stream_ != nullptr;
+    }
+
+    /**
+     * @brief Append the entry of a new value to the partition's data stream
+     * (separated layout) and leave the pointer to it in value_pointer_.
+     *
+     * The entry goes into the open data page of the value files. When the
+     * page is full it is written and a new one is started. A value that does
+     * not fit in an empty page becomes an overflow entry: the last entry of
+     * its page, continued in the continuation pages written right after it.
+     * The entry is counted as live in the file live table.
+     *
+     * Entries must be appended in key order within one batch, which is the
+     * order the leaf merge produces them in.
+     *
+     * @param key Key of the entry.
+     * @param value The value as it is to be stored (after compression). Must
+     * not be empty: an empty value stays in the key page.
+     * @param ts Timestamp of the entry.
+     * @param expire_ts Expire timestamp, or 0 for none.
+     * @param compression_kind Compression of @p value.
+     */
+    KvError AppendValueEntry(std::string_view key,
+                             std::string_view value,
+                             uint64_t ts,
+                             uint64_t expire_ts,
+                             compression::CompressionType compression_kind);
+
+    /**
+     * @brief Write the open data page of the value files, if it holds any
+     * entry, and close it. The last page of a batch is written partly filled.
+     */
+    KvError FinishValuePage();
 
     /**
      * @brief Write a very large value to segment files.

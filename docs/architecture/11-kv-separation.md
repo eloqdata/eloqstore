@@ -1,0 +1,292 @@
+# 11. Key-value separation (the separated layout)
+
+Source: `include/storage/data_stream.h`, `src/storage/data_stream.cpp`,
+`include/storage/data_page.h` (`ValueKind`), `src/tasks/batch_write_task.cpp`
+(`AppendValueEntry`, `RetireValue`), `src/tasks/task.cpp`
+(`ReadPointedValue`), `src/tasks/background_write.cpp`
+(`DoCompactValueFiles`), `src/file_gc.cpp`, `tests/kv_separation.cpp`.
+
+This doc describes what the code does. The design, its reasons and the parts
+not built yet are in `docs/design/kv_separation.md` (see "Implementation
+status" there).
+
+## What it is
+
+`KvOptions::kv_separation` (default off, requires `data_append_mode`, local
+stores only for now) makes every partition **created while it is on** use the
+separated layout. The layout is fixed for the life of the partition and is
+recorded in its manifest. Classic and separated partitions coexist in one
+store.
+
+| | Classic | Separated |
+| --- | --- | --- |
+| Leaf of the tree | data page: key and value | **key page**: key and a pointer to the value |
+| Where values are | in the leaves, in key order | in **data pages of value files**, in write order |
+| A batch update of a key | reads its leaf, rewrites it | reads nothing when the key page is cached; appends the entry and rewrites the key page |
+| Leaf cache | optional (`enable_data_page_cache`) | key pages are always cached |
+
+A key page is an ordinary data page of the tree (`PageType::Data`, logical
+`PageId`, mapped, linked to its siblings). Only the kind of its values
+differs.
+
+## Terms
+
+- **Key page**: a leaf of a separated partition's tree.
+- **Data page** (of a value file): a page in `DataPage` format that holds
+  entries with their values. No logical id, not mapped, not linked, not
+  cached.
+- **Continuation page**: `PageType::Continuation`. Holds the rest of a value
+  that does not fit in its data page.
+- **Mapped stream**: index pages and key pages, appended to the **data files**
+  (`data_<id>_<branch>_<term>`) through the page mapper, as in a classic
+  partition.
+- **Data stream**: data pages and continuation pages, appended to the **value
+  files** (`value_<id>_<branch>_<term>`).
+- **Position**: `value_file_id * pages_per_file + page_in_file`. The data
+  stream has its own file-id sequence, so positions are consecutive across
+  files. Has type `FilePageId` but is unrelated to mapped positions.
+- **Value file size**: `pages_per_file` here is
+  `1 << KvOptions::value_pages_per_file_shift`, not the data files'
+  `pages_per_file_shift`. The default is 8 MiB (shift 11 with 4 KiB pages);
+  the `value_file_size` key of the `[permanent]` section sets it from a size.
+  It is small because the value file is the unit of data-page GC (space
+  comes back one whole file at a time, and the partition's writes wait while
+  a file is collected) and, once cloud mode is supported, the unit of upload.
+  It is permanent: every stored position encodes it. Code that splits a
+  position must say which stream it belongs to
+  (`ConvFilePageId(position, /*value_file=*/true)`,
+  `KvOptions::PagesPerFileShift`); `DataStream` carries its own shift.
+- **Live table**: value file id to the bytes of its entries that a key page
+  still points to.
+- **Sealed** file: a value file whose id is below the id of the file the
+  head is in. The file the head is in is the **active tail**.
+
+## Value kinds
+
+`ValueKind` (doc 05) has four mutually exclusive kinds. A key page holds:
+
+- `Pointer` for every value that is neither empty nor very large. The value
+  bytes are a `ValuePointer`: `position(varint64) | entry_size(varint64)`.
+- `Normal` with length zero for an empty value. Nothing goes to a value file.
+- `VeryLarge`, exactly as a classic leaf holds it (doc 09).
+
+`entry_size` is the number of bytes the entry occupies in the data stream:
+its exact size inside its data page, or `h + n * page_size` for an overflow
+entry with `n` continuation pages. `h` is less than a page, so both come back
+by division. Timestamp and expire time are the key-page entry's own fields
+and are authoritative; the data-page entry repeats them.
+
+A pointer in a classic partition is reported as `KvError::Corrupted`.
+
+## Values larger than a page
+
+A value that does not fit in an empty data page (`IsOverflowKV`) becomes an
+overflow entry of a data page, always the **last** entry of that page:
+
+```text
+position   p                                p+1             p+2
+           data page                        continuation    continuation
+           [ entries ... | overflow entry ] [ value bytes ] [ value bytes ]
+```
+
+- The entry's value field is `value_len(varint64)` followed by as many of the
+  value's first bytes as the page has room for
+  (`DataPageBuilder::AddOverflowHead`).
+- Continuation pages follow at the next positions, possibly in the next
+  value file(s): `checksum(8B) | type(1B) | head_fp(8B) | value bytes |
+  padding`. `head_fp` is the position of the data page that holds the entry.
+  A reader checks it on every continuation page.
+- `overflow_pointers` and `OverflowPage` are not used.
+
+## The data stream object
+
+`DataStream` holds the head (next position) and the live table of one
+partition. It is to the data stream what the page mapper is to the mapped
+stream:
+
+- `RootMeta::data_stream_` is the committed one; null means the partition is
+  classic. A reader checks it once and keeps only a bool, because the object
+  is replaced as a whole at commit.
+- `MakeCowRoot` copies it into `CowRootMeta::data_stream_`; `UpdateRoot`
+  installs the copy. A new partition gets one when the option is on.
+- `AddLive` / `RetireLive` split an entry's bytes by file: the bytes inside
+  the data page to that page's file, each continuation page in full to the
+  file it is in. `RetireLive` CHECK-fails on underflow: the accounting is
+  exact.
+- A file leaves the table when its live bytes reach zero.
+- `MappingSnapshot::value_files_` lists the files in the table at commit, so
+  that file GC keeps them while a reader holds the snapshot.
+
+## Write path
+
+`BatchWriteTask::ApplyOnePage` runs on key pages as on classic leaves. What
+differs:
+
+- A new non-empty value is appended with `AppendValueEntry` to the open data
+  page (`value_page_builder_`), whose position was allocated when the page
+  was started, and the leaf gets the pointer. When the page is full it is
+  written and the next one is started. The last page of a batch is written
+  partly filled (`FinishValuePage`, at the end of `ApplyBatch`).
+- An overflow entry closes its page; its continuation pages are written right
+  after, so the stream is written strictly in order.
+- `RetireValue` is the one place that releases what a leaf entry's value
+  holds outside the leaf. For a pointer that is `DataStream::RetireLive`:
+  arithmetic, no read. It is called for replaced, deleted, expired and
+  truncated entries.
+- Truncating the whole partition calls `DataStream::RetireAll`.
+- `WriteTask` has a second append aggregator for the data stream
+  (`AppendWritePage(..., value_stream)`), and one rule: it never waits for a
+  write buffer while it holds one it has not submitted (it submits the other
+  stream's buffer first when the pool is empty). Without it, tasks each
+  holding one buffer and waiting for another would deadlock.
+- Value files get their branch and term from the branch file ranges, through
+  `BranchFileRange::max_value_file_id_` (`AllocateValuePage`).
+- A key page the task rewrote or freed keeps its cached copy until the task
+  commits. The old mapping snapshot is the live root until then, so every read
+  in between resolves the page through it; `WriteTask` only records the page
+  (`superseded_pages_`) and reclaims the cache slots right after `UpdateRoot`
+  (`RecycleSupersededPages`). Reclaiming at the moment of the rewrite, as the
+  classic leaf cache used to, turned every key page a batch touched into a
+  leaf miss on the read path for the rest of the batch (measured: about 20% of
+  point reads under a write storm). The rule applies to classic partitions
+  with `enable_data_page_cache` as well. A partition without a committed root
+  is the exception: `MakeCowRoot` gives the task one snapshot as both mappings
+  and no reader is on it, so `SupersedeCachedPage` reclaims right away.
+
+## Read path
+
+`ResolveValueOrMetadata` gets `separated` from the caller. For a pointer it
+calls `ReadPointedValue`: read the data page at the position
+(`AsyncIoManager::ReadValuePages`), seek the key in it, and for an overflow
+entry read the continuation pages in ranges of at most
+`non_page_io_batch_size`, checking type and `head_fp` of each. Compression is
+that of the data-page entry.
+
+`ReadValuePages` reads consecutive positions into one buffer with one request
+per run inside a file, split at file boundaries.
+
+Expiry semantics are the classic ones: reads do not filter by expire time;
+the write path and `CleanExpiredKeys` remove expired entries.
+
+Scans resolve each pointer by itself for now (one read per entry).
+
+## Manifest
+
+A separated partition appends one section to the snapshot payload and one to
+each log payload, after the segment sections (layouts in
+`include/storage/root_meta.h`). The presence of the snapshot section is what
+marks the partition as separated, so it always writes the segment section,
+even when empty.
+
+- Snapshot: layout version, head, the value-file maximum of each branch
+  range, the whole live table.
+- Log: head, the maxima, and the absolute live bytes of each file changed
+  since the last record (zero removes the file). Replay is idempotent.
+- `max_value_file_id_` is not part of the serialized `BranchFileMapping`,
+  so a classic partition's manifest is byte-identical to before.
+- `Replayer::GetDataStream` applies the term-change rule: in cloud and
+  standby modes a process with another term leaves the tail file
+  (`LeaveTailFile`). A branch starts its stream at the next value file id.
+- Archives carry the section, which pins the files in their live table.
+
+## Garbage collection
+
+Two collectors, both inside `BackgroundWrite::Compact`, then file GC:
+
+| | Mapped-page GC | Data-page GC |
+| --- | --- | --- |
+| Collects | index and key pages, in data files | data and continuation pages, in value files |
+| Knows what is live from | the page mapping | the key pages, file by file via the live table |
+| Moves | whole pages | live entries, then rewrites their key pages |
+| Code | `DoCompactDataFile` | `DoCompactValueFiles` |
+
+Data-page GC (`DoCompactValueFiles`):
+
+1. `DataStream::SelectVictims`: sealed files with
+   `live * file_amplify_factor < file size`, if the sealed files together
+   exceed the factor. A sealed file counts by its full size even when it was
+   sealed before it was full (term change, branch creation). The victims come
+   least live first and are collected in that order.
+2. Each victim is read front to back with unverified range reads of
+   `kValueGcReadBytes` (128 KB); checksums are checked per page. A page that
+   is not a valid data page is skipped.
+3. An entry is live when its key page holds a pointer to this page's position
+   (`FindLivePointer`). Live normal entries are packed into new data pages
+   (`PackRelocatedEntries`), sorted page by page: the format wants order
+   inside a page and there is none across the pages GC writes. A live
+   overflow value is copied to a page run of its own, one read batch at a
+   time (`RelocateOverflowValue`), also when it runs into other files or
+   enters the victim from an earlier file (found through `head_fp`).
+4. Reconciliation: the live bytes found in a victim must equal its live
+   bytes in the table. Reading stops early once they do. A victim that falls
+   short holds live entries the round could not read: it is not emptied and
+   is reported.
+5. The location records are applied through the leaf merge as a relocation
+   batch (`BatchWriteTask::relocating_`): the merge condition is identity,
+   and the entry keeps its timestamp and expire time.
+
+`BackgroundWrite` derives from `BatchWriteTask` for step 5.
+
+**The round hands the partition to a waiting write.** A round is a write
+task: the partition's writes wait behind it. Taking every victim in one round
+made them wait for the whole backlog (measured with 8 MiB value files: 37
+files a round, and write stretches of 6 to 19 seconds with nothing completed,
+followed by a catch-up burst that hurt reads). So after each victim the round
+checks two things and ends there when both hold:
+
+- the sealed files, without the victims done so far, are back at or under
+  the trigger threshold (`DataStream::AmplificationExcess` minus the
+  `GcGain` of each victim done is zero or less);
+- a write is waiting for the partition (`Shard::HasWaitingWrite`).
+
+The first condition is what keeps GC from falling behind: under a steady
+write load a write is always waiting, and a round that yielded after every
+file collected less than the writes added (measured: the store ended 53%
+larger). Least-live-first order gets under the threshold in the fewest
+files. With no write waiting the round collects every victim, as before. The
+victims left over stay in the live table and need no re-queue: the partition
+is under the threshold, and the commit trigger queues the next round when
+writes take it over again. The value file is the unit here, which is one
+reason it is small (see Terms).
+
+Because a round can end before it reaches a victim, the rule for a victim
+that begins in the middle of a value does not ask whether the file holding
+the value's entry is a victim but whether it was already scanned in this
+round; if not, the value is relocated from here and its entry is skipped
+should the round reach that file later (`relocated_heads`).
+
+**The round must give the thread back by itself.** With the key pages cached,
+nothing in steps 2 to 5 waits for I/O except the victim reads and the page
+writes, and what happens between two of them is CPU work in proportion to the
+entries read: one tree lookup per entry, about 0.7 microseconds each. Measured
+on 1 KB values, a 1 MiB read batch was 1,021 lookups and about 0.76 ms in one
+stretch (89% lookups, 8% checksums), and sorting a round's relocation records
+before step 5 was another 4 ms; every foreground request of the shard waits
+that long. So:
+
+- the read batch is 128 KB, not `non_page_io_batch_size`;
+- the scan polls `MaybeYield()` per page and per entry (at both points
+  nothing is borrowed from the cache: the pages are in the task's buffer);
+- `PackRelocatedEntries` sorts only the entries that can share the next page;
+- the relocation records are sorted with `HeapSortWithYield`;
+- their list grows and is emptied a few records at a time (`GrowRelocations`,
+  `ClearRelocations`): a vector doubling by itself moved a hundred thousand
+  records in one stretch of about 1.4 ms, four times a round.
+
+Either the smaller batch or the polls remove the scan stretches (38,118
+stretches of 256 microseconds or more became 151 and 222 in the same run;
+both together, 95); only the yielding sort removes the 4 ms one.
+
+Mapped-page GC then runs in the same task. Two rules keep it from moving a
+stale key page: it takes a cached copy only through the task's own mapping
+and only if the copy is at the selected position, and the task waits for the
+key-page writes of data-page GC (`WaitWrite`) before it starts.
+
+The commit trigger is in `WriteTask::UpdateMeta`: the partition is flagged
+for compaction when `SelectVictims` is not empty.
+
+File GC treats value files as a third class: `BuildRetainedValueFiles` (live
+snapshots), the live tables of branch and archive manifests on disk
+(`ProcessOneManifest`), the in-flight guard
+(`BranchGuard::least_unflushed_value_file_id_`, the head's file), and
+`DeleteUnreferencedLocalValueFiles`.

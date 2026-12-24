@@ -52,6 +52,7 @@ KvError ScanIterator::Seek(std::string_view key, bool ttl)
         return KvError::EndOfFile;
     }
     compression_ = meta->compression_.get();
+    separated_ = meta->data_stream_ != nullptr;
     mapping_ = meta->mapper_->GetMappingSnapshot();
 
     err = BuildIndexStack(key);
@@ -263,14 +264,24 @@ std::string_view ScanIterator::Key() const
     return iter_.Key();
 }
 
+ValueKind ScanIterator::Kind() const
+{
+    return iter_.Kind();
+}
+
 KvError ScanIterator::ResolveValue(std::string &value)
 {
-    if (iter_.IsLargeValue())
+    if (iter_.Kind() == ValueKind::VeryLarge)
     {
         return KvError::LargeValueUnsupported;
     }
-    return eloqstore::ResolveValueOrMetadata(
-        tbl_id_, mapping_.Get(), iter_, value, compression_);
+    return eloqstore::ResolveValueOrMetadata(tbl_id_,
+                                             mapping_.Get(),
+                                             iter_,
+                                             value,
+                                             compression_,
+                                             /*extract_metadata=*/true,
+                                             separated_);
 }
 
 uint64_t ScanIterator::ExpireTs() const

@@ -64,6 +64,7 @@ KvError Replayer::Replay(ManifestFile *file)
     max_fp_id_ = MaxFilePageId;
     max_segment_fp_id_ = 0;
     dict_bytes_.clear();
+    data_stream_.reset();
 
     KvError err = ParseNextRecord(file);
     CHECK_KV_ERR(err);
@@ -270,7 +271,55 @@ KvError Replayer::DeserializeSnapshot(std::string_view snapshot)
         }
         remaining = section.substr(size_t{4} + seg_mapping_len);
     }
-    return RejectUnknownContent(remaining, "snapshot");
+
+    // Separated layout section (if present): whatever follows the segment
+    // mapping section. Its presence marks the partition as separated.
+    // A section this binary cannot decode (another version, or bytes after
+    // it) was written in a newer format: the partition is refused, like any
+    // other content the replayer does not know.
+    if (!remaining.empty())
+    {
+        data_stream_ = std::make_unique<DataStream>(
+            opts_->value_pages_per_file_shift, opts_->data_page_size);
+        std::vector<FileId> value_maxima;
+        if (!DataStream::ReplaySnapshotSection(
+                remaining, *data_stream_, value_maxima))
+        {
+            data_stream_.reset();
+            return RejectUnknownContent(remaining, "snapshot");
+        }
+        ApplyValueMaxima(value_maxima);
+    }
+    return KvError::NoError;
+}
+
+void Replayer::ApplyValueMaxima(const std::vector<FileId> &value_maxima)
+{
+    auto &ranges = branch_metadata_.file_ranges;
+    CHECK(value_maxima.size() == ranges.size())
+        << "separated layout section carries " << value_maxima.size()
+        << " value-file maxima for " << ranges.size() << " branch ranges";
+    for (size_t i = 0; i < ranges.size(); ++i)
+    {
+        ranges[i].max_value_file_id_ = value_maxima[i];
+    }
+}
+
+std::unique_ptr<DataStream> Replayer::GetDataStream(uint64_t expect_term)
+{
+    if (data_stream_ == nullptr)
+    {
+        return nullptr;
+    }
+    // As for the page allocators: when a process with another term takes the
+    // partition over in cloud or standby mode, it leaves the tail file, so
+    // that no file is written across terms.
+    if (DeriveStoreMode(*opts_) != StoreMode::Local && expect_term != 0 &&
+        branch_metadata_.term != expect_term)
+    {
+        data_stream_->LeaveTailFile();
+    }
+    return std::move(data_stream_);
 }
 
 KvError Replayer::ReplayLog()
@@ -350,7 +399,32 @@ KvError Replayer::ReplayLog()
         }
         remaining = remaining.substr(size_t{4} + seg_delta_len);
     }
-    return RejectUnknownContent(remaining, "log record");
+
+    // Separated layout section (if present): whatever follows the segment
+    // mapping deltas. Content there that is not a section this binary can
+    // apply was written in a newer format, and the partition is refused:
+    // a record of a classic partition with more sections, or a section this
+    // binary cannot decode.
+    if (!remaining.empty())
+    {
+        std::vector<FileId> value_maxima;
+        if (data_stream_ == nullptr ||
+            !DataStream::ReplayLogSection(
+                remaining, *data_stream_, value_maxima))
+        {
+            return RejectUnknownContent(remaining, "log record");
+        }
+        ApplyValueMaxima(value_maxima);
+    }
+    else if (data_stream_ != nullptr)
+    {
+        // A record without the section leaves the stream as it was, but the
+        // branch ranges were replaced by this record's: keep their value-file
+        // maxima.
+        LOG(WARNING) << "manifest log record of a separated partition "
+                        "carries no separated layout section";
+    }
+    return KvError::NoError;
 }
 
 std::unique_ptr<PageMapper> Replayer::GetMapper(PageManager *idx_mgr,

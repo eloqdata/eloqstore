@@ -1,0 +1,875 @@
+/**
+ * @file kv_separation.cpp
+ * @brief Tests of the separated layout (KvOptions::kv_separation): leaves
+ * that hold a pointer for each value (key pages), entries appended to value
+ * files in write order, values larger than a page continued in the pages
+ * that follow their entry, and the manifest section that records the data
+ * stream.
+ *
+ * MapVerifier checks every read, floor and scan against an in-memory map, so
+ * a test that drives it over a separated partition is a differential test
+ * against the expected contents.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "common.h"
+#include "test_utils.h"
+
+using eloqstore::KvError;
+using test_util::MapVerifier;
+
+namespace
+{
+/**
+ * @brief Options of a local store whose new partitions use the separated
+ * layout. Value files hold 256 pages (1 MiB), so a modest workload spans
+ * several of them. Data files hold 512 pages: the two sizes differ on
+ * purpose, so that a position split by the size of the wrong kind of file
+ * lands in the wrong place and fails the test.
+ * @return The options.
+ */
+eloqstore::KvOptions SeparatedOpts()
+{
+    eloqstore::KvOptions opts = append_opts;
+    opts.kv_separation = true;
+    opts.pages_per_file_shift = 9;
+    opts.value_pages_per_file_shift = 8;
+    return opts;
+}
+
+/**
+ * @brief Check the size of every data file and value file of a store: none
+ * is larger than its kind's file size. A position split by the size of the
+ * other kind writes past that limit when the other kind's files are larger.
+ * @param opts Options of the store.
+ * @param[out] data_files Number of data files seen.
+ * @param[out] value_files Number of value files seen.
+ */
+void RequireFileSizes(const eloqstore::KvOptions &opts,
+                      size_t &data_files,
+                      size_t &value_files)
+{
+    data_files = 0;
+    value_files = 0;
+    for (const std::string &store_path : opts.store_path)
+    {
+        for (const auto &entry :
+             std::filesystem::recursive_directory_iterator(store_path))
+        {
+            if (!entry.is_regular_file())
+            {
+                continue;
+            }
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("value_", 0) == 0)
+            {
+                REQUIRE(entry.file_size() <= opts.ValueFileSize());
+                ++value_files;
+            }
+            else if (name.rfind("data_", 0) == 0)
+            {
+                REQUIRE(entry.file_size() <= opts.DataFileSize());
+                ++data_files;
+            }
+        }
+    }
+}
+
+/**
+ * @brief Count the files of a store whose name starts with a prefix.
+ * @param opts Options of the store.
+ * @param prefix File name prefix, for example "value_".
+ * @param dir_name When not empty, count only files whose directory has this
+ * name (a partition directory).
+ * @return Number of matching regular files.
+ */
+size_t CountFiles(const eloqstore::KvOptions &opts,
+                  const std::string &prefix,
+                  const std::string &dir_name = {})
+{
+    size_t cnt = 0;
+    for (const std::string &store_path : opts.store_path)
+    {
+        if (!std::filesystem::exists(store_path))
+        {
+            continue;
+        }
+        for (const auto &entry :
+             std::filesystem::recursive_directory_iterator(store_path))
+        {
+            if (!entry.is_regular_file())
+            {
+                continue;
+            }
+            if (!dir_name.empty() &&
+                entry.path().parent_path().filename().string() != dir_name)
+            {
+                continue;
+            }
+            if (entry.path().filename().string().rfind(prefix, 0) == 0)
+            {
+                ++cnt;
+            }
+        }
+    }
+    return cnt;
+}
+
+/**
+ * @brief Run file GC on a partition and wait for it.
+ * @param store The store.
+ * @param tbl_id The partition.
+ */
+void RunFileGc(eloqstore::EloqStore *store, const eloqstore::TableIdent &tbl_id)
+{
+    eloqstore::FileGcRequest req;
+    req.SetTableId(tbl_id);
+    store->ExecSync(&req);
+    REQUIRE(req.Error() == KvError::NoError);
+}
+
+/**
+ * @brief Run a compaction task on a partition and wait for it. For a
+ * partition in the separated layout that is data-page GC, then the pass over
+ * the data files, then file GC.
+ * @param store The store.
+ * @param tbl_id The partition.
+ */
+void RunCompact(eloqstore::EloqStore *store,
+                const eloqstore::TableIdent &tbl_id)
+{
+    eloqstore::CompactRequest req;
+    req.SetTableId(tbl_id);
+    store->ExecSync(&req);
+    REQUIRE(req.Error() == KvError::NoError);
+}
+
+/**
+ * @brief Stop and start a store on the same files.
+ * @param store The store to restart.
+ */
+void Restart(eloqstore::EloqStore *store)
+{
+    store->Stop();
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+}
+}  // namespace
+
+TEST_CASE("kv separation: writes, reads, floors and scans", "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+
+    verify.Upsert(0, 2000);
+    // The entries are in value files; the data files hold the tree.
+    REQUIRE(CountFiles(opts, "value_") > 0);
+    REQUIRE(CountFiles(opts, "data_") > 0);
+
+    for (uint64_t key : {0, 1, 999, 1998, 1999})
+    {
+        verify.Read(key);
+        verify.Floor(key);
+    }
+    verify.Scan(0, 2000);
+    verify.Scan(500, 700, 37);
+
+    // Updates and deletes spread over the key space, then a mixed batch.
+    verify.Upsert(300, 900);
+    verify.Delete(100, 400);
+    verify.WriteRnd(0, 3000);
+    verify.WriteRnd(1000, 5000, 40, 60);
+    verify.Validate();
+    for (uint64_t key = 0; key < 5000; key += 97)
+    {
+        verify.Read(key);
+        verify.Floor(key);
+    }
+}
+
+TEST_CASE("kv separation: contents survive a restart", "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+
+    verify.Upsert(0, 3000);
+    verify.WriteRnd(0, 3000);
+    Restart(store);
+    verify.Validate();
+
+    // The data stream continues where the manifest says it ended, and the
+    // live table still matches the pointers: retiring entries written before
+    // the restart must not underflow it.
+    verify.WriteRnd(0, 4000, 50, 80);
+    verify.Upsert(0, 4000);
+    verify.Delete(0, 4000);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+    verify.Upsert(0, 100);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: many manifest records and a snapshot rewrite",
+          "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    // A small manifest limit forces the manifest to be rewritten as a
+    // snapshot several times, so both the log and the snapshot section are
+    // replayed.
+    opts.manifest_limit = 16 << 10;
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+
+    for (int round = 0; round < 40; ++round)
+    {
+        verify.WriteRnd(0, 2000, 30, 20);
+        if (round % 10 == 9)
+        {
+            Restart(store);
+            verify.Validate();
+        }
+    }
+    Restart(store);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: values larger than a page", "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+
+    // From one byte over what fits in a page to several files long: a file
+    // holds 256 pages here, so a 3 MiB value covers three files, and one of
+    // more than 128 pages is longer than a batched page read can take.
+    const uint32_t sizes[] = {
+        4000, 4096, 4100, 8192, 20000, 100000, 600000, 3u << 20};
+    uint64_t key = 0;
+    for (uint32_t size : sizes)
+    {
+        verify.SetValueSize(size);
+        verify.Upsert(key, key + 3);
+        key += 3;
+    }
+    for (uint64_t k = 0; k < key; ++k)
+    {
+        verify.Read(k);
+        verify.Floor(k);
+    }
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+
+    // Small entries packed around large ones: an overflow entry is the last
+    // entry of a page that already holds others.
+    verify.SetValueSize(100);
+    verify.Upsert(100, 200);
+    verify.SetValueSize(9000);
+    verify.Upsert(150, 160);
+    verify.SetValueSize(50);
+    verify.Upsert(155, 300);
+    verify.Validate();
+
+    // Replacing and deleting large values needs no read of their pages; the
+    // live table must stay exact through it.
+    verify.SetValueSize(30);
+    verify.Upsert(0, key);
+    verify.Delete(100, 300);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: empty values stay in the key page", "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+
+    eloqstore::BatchWriteRequest write;
+    std::vector<eloqstore::WriteDataEntry> batch;
+    batch.emplace_back("a", "", 1, eloqstore::WriteOp::Upsert);
+    batch.emplace_back("b", "", 1, eloqstore::WriteOp::Upsert);
+    write.SetArgs(test_tbl_id, std::move(batch));
+    store->ExecSync(&write);
+    REQUIRE(write.Error() == KvError::NoError);
+    // Nothing was appended to the data stream.
+    REQUIRE(CountFiles(opts, "value_") == 0);
+
+    eloqstore::ReadRequest read;
+    read.SetArgs(test_tbl_id, "a");
+    store->ExecSync(&read);
+    REQUIRE(read.Error() == KvError::NoError);
+    REQUIRE(read.value_.empty());
+
+    // An empty value replaced by a value, and the other way round.
+    std::vector<eloqstore::WriteDataEntry> batch2;
+    batch2.emplace_back("a", "now-a-value", 2, eloqstore::WriteOp::Upsert);
+    write.SetArgs(test_tbl_id, std::move(batch2));
+    store->ExecSync(&write);
+    REQUIRE(write.Error() == KvError::NoError);
+    REQUIRE(CountFiles(opts, "value_") == 1);
+    store->ExecSync(&read);
+    REQUIRE(read.Error() == KvError::NoError);
+    REQUIRE(read.value_ == "now-a-value");
+
+    std::vector<eloqstore::WriteDataEntry> batch3;
+    batch3.emplace_back("a", "", 3, eloqstore::WriteOp::Upsert);
+    write.SetArgs(test_tbl_id, std::move(batch3));
+    store->ExecSync(&write);
+    REQUIRE(write.Error() == KvError::NoError);
+    store->ExecSync(&read);
+    REQUIRE(read.Error() == KvError::NoError);
+    REQUIRE(read.value_.empty());
+}
+
+TEST_CASE("kv separation: an update of a cached key page reads no leaf",
+          "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    // The option is off: key pages are cached regardless.
+    REQUIRE_FALSE(opts.enable_data_page_cache);
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoValidate(false);
+
+    verify.Upsert(0, 2000);
+    // Every key page was cached when it was written. Rewriting them all
+    // finds each one in the cache.
+    store->ResetDataCacheCounters();
+    verify.Upsert(0, 2000);
+    REQUIRE(store->DataCacheMisses() == 0);
+    REQUIRE(store->DataCacheHits() > 0);
+
+    store->ResetDataCacheCounters();
+    verify.Delete(500, 1500);
+    verify.WriteRnd(0, 2000);
+    REQUIRE(store->DataCacheMisses() == 0);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: compressed values", "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    opts.enable_compression = true;
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+
+    verify.SetValueSize(200);
+    verify.Upsert(0, 1500);
+    verify.SetValueSize(20000);
+    verify.Upsert(1500, 1520);
+    verify.WriteRnd(0, 1500);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: truncate", "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+
+    verify.Upsert(0, 3000);
+    verify.SetValueSize(12000);
+    verify.Upsert(2000, 2020);
+    verify.Truncate(1500);
+    verify.Validate();
+    verify.SetValueSize(40);
+    verify.Upsert(1000, 2500);
+    verify.Validate();
+    verify.Truncate(0, true);
+    verify.Validate();
+    // The partition is empty and still usable.
+    verify.Upsert(0, 500);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: entries with a TTL", "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    // Long TTLs: nothing expires during the test, so the comparison with the
+    // expected contents is exact. The TTL tree is written alongside.
+    verify.SetMaxTTL(3600 * 1000);
+
+    verify.WriteRnd(0, 3000, 10, 80);
+    verify.WriteRnd(0, 3000, 30, 50);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+    verify.WriteRnd(0, 3000, 60, 90);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: value files with no live entry are deleted",
+          "[kv_separation]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+
+    // About 4 MiB of entries: four value files of 1 MiB, the last one the
+    // active tail.
+    verify.SetValueSize(2000);
+    verify.Upsert(0, 2000);
+    const size_t first_round = CountFiles(opts, "value_");
+    REQUIRE(first_round >= 3);
+
+    // Replace every value. The files written first hold nothing live any
+    // more and have left the live table; file GC deletes them. (File GC may
+    // also have been requested in the background already, since so many
+    // files died at once; the explicit pass makes the outcome certain.)
+    verify.Upsert(0, 2000);
+    RunFileGc(store, test_tbl_id);
+    const size_t after_gc = CountFiles(opts, "value_");
+    // Without the deletion there would be about twice first_round files.
+    REQUIRE(after_gc <= first_round + 1);
+    verify.Validate();
+
+    // The live table and the files agree after a restart, and file GC then
+    // deletes nothing that is still needed.
+    Restart(store);
+    RunFileGc(store, test_tbl_id);
+    REQUIRE(CountFiles(opts, "value_") == after_gc);
+    verify.Validate();
+
+    // With the whole partition truncated no entry is live. Only the active
+    // tail of the data stream may remain.
+    verify.Truncate(0, true);
+    RunFileGc(store, test_tbl_id);
+    REQUIRE(CountFiles(opts, "value_") <= 1);
+    verify.Validate();
+
+    verify.SetValueSize(500);
+    verify.Upsert(0, 1000);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: dead value files are deleted without a compaction",
+          "[kv_separation][gc]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+
+    verify.SetValueSize(2000);
+    verify.Upsert(0, 4000);
+    const size_t loaded = CountFiles(opts, "value_");
+    REQUIRE(loaded >= 7);
+
+    // Replace every value in one batch. Every file of the load dies at once:
+    // none is ever a victim of data-page GC, and the commit asks for file GC
+    // by itself, because far more than one eighth of the files are dead.
+    verify.Upsert(0, 4000);
+    size_t files = CountFiles(opts, "value_");
+    for (int i = 0; i < 100 && files > loaded + 2; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        files = CountFiles(opts, "value_");
+    }
+    REQUIRE(files <= loaded + 2);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: data-page GC collects half-dead value files",
+          "[kv_separation][gc]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    REQUIRE(opts.file_amplify_factor == 2);
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+
+    // About 8 MiB of entries in 1 MiB value files.
+    verify.SetValueSize(2000);
+    verify.Upsert(0, 4000);
+    const size_t loaded = CountFiles(opts, "value_");
+    REQUIRE(loaded >= 7);
+
+    // Replace about 70 percent of the values, spread over the key space.
+    // Every file written by the load is then about 30 percent live: under
+    // one half, so a victim.
+    verify.WriteRnd(0, 4000, 0, 70);
+    verify.Validate();
+
+    // That commit flags the partition for compaction, which may already have
+    // run in the background; the explicit round makes the outcome certain.
+    RunCompact(store, test_tbl_id);
+    // The victims were emptied and deleted; their live entries, about 30
+    // percent of the load, were packed into new files. The partition holds
+    // as many live bytes as after the load, so about as many files. Without
+    // GC it would hold the load's files plus 70 percent as many again.
+    const size_t after_gc = CountFiles(opts, "value_");
+    REQUIRE(after_gc <= loaded + 2);
+    verify.Validate();
+    for (uint64_t key = 0; key < 4000; key += 61)
+    {
+        verify.Read(key);
+        verify.Floor(key);
+    }
+
+    // A second round finds nothing left to collect.
+    RunCompact(store, test_tbl_id);
+    REQUIRE(CountFiles(opts, "value_") == after_gc);
+    verify.Validate();
+
+    // The relocated entries and the live table survive a restart, and the
+    // partition keeps working after it.
+    Restart(store);
+    verify.Validate();
+    verify.WriteRnd(0, 4000, 30, 50);
+    RunCompact(store, test_tbl_id);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: data-page GC relocates values larger than a page",
+          "[kv_separation][gc]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+
+    // Large values between small ones. A file holds 256 pages, so the
+    // 600 KB values cross file boundaries and the 3 MiB ones cover whole
+    // files: victims begin in the middle of a value, and values run past the
+    // end of a victim.
+    verify.SetValueSize(1500);
+    verify.Upsert(0, 1500);
+    verify.SetValueSize(20000);
+    verify.Upsert(2000, 2040);
+    verify.SetValueSize(1500);
+    verify.Upsert(3000, 3600);
+    verify.SetValueSize(600000);
+    verify.Upsert(4000, 4006);
+    verify.SetValueSize(1500);
+    verify.Upsert(5000, 5600);
+    verify.SetValueSize(3u << 20);
+    verify.Upsert(6000, 6002);
+    verify.SetValueSize(1500);
+    verify.Upsert(7000, 7400);
+    verify.Validate();
+    const size_t loaded = CountFiles(opts, "value_");
+
+    // Kill most of the small entries and some of the large ones, so the files
+    // around the surviving large values become victims.
+    verify.Delete(0, 1400);
+    verify.Delete(3000, 3550);
+    verify.Delete(5000, 5550);
+    verify.Delete(7000, 7350);
+    verify.Delete(2000, 2030);
+    verify.Delete(4000, 4003);
+    verify.Delete(6000, 6001);
+    verify.Validate();
+
+    RunCompact(store, test_tbl_id);
+    verify.Validate();
+    REQUIRE(CountFiles(opts, "value_") < loaded);
+    for (uint64_t key : {2030, 2039, 4003, 4005, 6001})
+    {
+        verify.Read(key);
+        verify.Floor(key);
+    }
+    Restart(store);
+    verify.Validate();
+
+    // Relocated large values can be replaced and collected again.
+    verify.SetValueSize(100);
+    verify.Upsert(4003, 4006);
+    verify.Upsert(6001, 6002);
+    RunCompact(store, test_tbl_id);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: writes, GC rounds and restarts interleaved",
+          "[kv_separation][gc]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    // A small manifest limit makes the manifest switch to a new snapshot
+    // between rounds, so the live table is replayed from both forms.
+    opts.manifest_limit = 64 << 10;
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+
+    const uint32_t sizes[] = {40, 900, 2500, 7000, 30};
+    for (int round = 0; round < 30; ++round)
+    {
+        verify.SetValueSize(sizes[round % 5]);
+        // Compaction is also triggered in the background by these commits;
+        // the explicit rounds below run in the same write queue.
+        verify.WriteRnd(0, 3000, 25, 40);
+        if (round % 3 == 2)
+        {
+            RunCompact(store, test_tbl_id);
+            verify.Validate();
+        }
+        if (round % 10 == 9)
+        {
+            Restart(store);
+            verify.Validate();
+        }
+    }
+    RunCompact(store, test_tbl_id);
+    RunFileGc(store, test_tbl_id);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: a GC round hands the partition to a waiting write",
+          "[kv_separation][gc]")
+{
+    const eloqstore::TableIdent tbl{"gcyield", 0};
+    // Value files left after the round, without and with a write waiting.
+    size_t files_after[2] = {0, 0};
+    for (int write_waiting = 0; write_waiting < 2; ++write_waiting)
+    {
+        eloqstore::KvOptions opts = SeparatedOpts();
+        // No GC while the garbage is made: the round under test is the first.
+        opts.file_amplify_factor = 100;
+        CleanupLocalStore(opts);
+        MapVerifier verify(tbl, nullptr);
+        verify.SetAutoClean(false);
+        verify.SetAutoValidate(false);
+        // One 3000-byte value per page, so 256 per 1 MiB value file and a
+        // full file is about three quarters live bytes.
+        verify.SetValueSize(3000);
+        {
+            eloqstore::EloqStore store(opts);
+            REQUIRE(store.Start(eloqstore::MainBranchName, 0) ==
+                    KvError::NoError);
+            verify.SetStore(&store);
+            // Twelve files. Then four of every five keys of the first ten
+            // are replaced: those ten files are left one fifth live, and the
+            // replacements fill eight more files.
+            verify.Upsert(0, 3072);
+            for (uint64_t key = 0; key < 2560; key += 5)
+            {
+                verify.Upsert(key + 1, key + 5);
+            }
+            verify.Validate();
+            store.Stop();
+        }
+
+        // With the factor back at 2 the ten files are victims and the sealed
+        // files are over the threshold, by the gain of about three of them.
+        opts.file_amplify_factor = 2;
+        eloqstore::EloqStore store(opts);
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        verify.SetStore(&store);
+        const size_t before = CountFiles(opts, "value_", "gcyield.0");
+        REQUIRE(before >= 18);
+
+        eloqstore::CompactRequest compact;
+        compact.SetTableId(tbl);
+        REQUIRE(store.ExecAsyn(&compact));
+        if (write_waiting != 0)
+        {
+            // Queued behind the round while it scans its first victims. One
+            // page in the tail file: it seals nothing, so its own commit
+            // does not take the partition over the threshold again.
+            verify.Upsert(9000, 9001);
+        }
+        compact.Wait();
+        REQUIRE(compact.Error() == KvError::NoError);
+        files_after[write_waiting] = CountFiles(opts, "value_", "gcyield.0");
+        REQUIRE(files_after[write_waiting] < before);
+
+        verify.Validate();
+        for (uint64_t key : {0, 1, 5, 2559, 2560, 3071})
+        {
+            verify.Read(key);
+            verify.Floor(key);
+        }
+        // What the round left is still readable after a restart, and the
+        // partition keeps working: later rounds collect the rest.
+        store.Stop();
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        verify.Validate();
+        for (uint64_t key = 0; key < 2560; key += 5)
+        {
+            verify.Upsert(key + 1, key + 5);
+        }
+        RunCompact(&store, tbl);
+        verify.Validate();
+        store.Stop();
+    }
+    // Alone, the round collects all ten victims. With a write waiting it
+    // stops once the sealed files are back under the threshold, after about
+    // four of them, so at least three more files are left.
+    REQUIRE(files_after[1] >= files_after[0] + 3);
+}
+
+TEST_CASE("kv separation: value files have their own size", "[kv_separation]")
+{
+    // The default is 8 MiB value files, whatever the data file size is.
+    {
+        const eloqstore::KvOptions defaults;
+        REQUIRE(defaults.value_pages_per_file_shift == 11);
+        REQUIRE(defaults.ValueFileSize() == size_t{8} << 20);
+        REQUIRE(defaults.ValueFileSize() != defaults.DataFileSize());
+    }
+
+    // 1 MiB data files and 128 KiB value files: 32 pages, so even this small
+    // load fills many value files, and a 600 KB value covers several.
+    eloqstore::KvOptions opts = SeparatedOpts();
+    opts.pages_per_file_shift = 8;
+    opts.value_pages_per_file_shift = 5;
+    REQUIRE(opts.ValueFileSize() == size_t{128} << 10);
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+
+    verify.SetValueSize(1000);
+    verify.Upsert(0, 3000);
+    verify.SetValueSize(20000);
+    verify.Upsert(4000, 4020);
+    verify.SetValueSize(600000);
+    verify.Upsert(5000, 5003);
+    verify.SetValueSize(1000);
+    verify.Upsert(6000, 6500);
+    verify.Validate();
+    for (uint64_t key : {0, 1499, 2999, 4000, 4019, 5000, 5002, 6000, 6499})
+    {
+        verify.Read(key);
+        verify.Floor(key);
+    }
+
+    // About 5.5 MiB of values in 128 KiB files, none larger than that on
+    // disk: with value positions split by the data file size there would be
+    // a handful of files of up to 1 MiB.
+    size_t data_files = 0;
+    size_t value_files = 0;
+    RequireFileSizes(opts, data_files, value_files);
+    REQUIRE(data_files > 0);
+    REQUIRE(value_files >= 40);
+
+    Restart(store);
+    verify.Validate();
+
+    // Data-page GC reads the victims by the value file size too: kill most
+    // of the small values, so their files become victims around the large
+    // ones.
+    verify.Delete(0, 2700);
+    verify.Delete(6000, 6450);
+    verify.Delete(5000, 5001);
+    verify.Validate();
+    RunCompact(store, test_tbl_id);
+    verify.Validate();
+    size_t value_files_after = 0;
+    RequireFileSizes(opts, data_files, value_files_after);
+    REQUIRE(value_files_after < value_files);
+    for (uint64_t key : {2700, 2999, 4000, 4019, 5001, 5002, 6450, 6499})
+    {
+        verify.Read(key);
+        verify.Floor(key);
+    }
+
+    Restart(store);
+    verify.Validate();
+    verify.SetValueSize(1000);
+    verify.Upsert(0, 1000);
+    verify.Validate();
+    RequireFileSizes(opts, data_files, value_files_after);
+}
+
+TEST_CASE("kv separation: the layout is fixed when a partition is created",
+          "[kv_separation]")
+{
+    const eloqstore::TableIdent classic_tbl{"classic", 0};
+    const eloqstore::TableIdent separated_tbl{"separated", 0};
+
+    // A store with the option off creates a classic partition.
+    eloqstore::KvOptions opts = append_opts;
+    // 1 MiB value files, as in the other tests, once the option is on.
+    opts.value_pages_per_file_shift = 8;
+    CleanupLocalStore(opts);
+    {
+        eloqstore::EloqStore store(opts);
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        MapVerifier verify(classic_tbl, &store);
+        verify.SetAutoClean(false);
+        verify.Upsert(0, 500);
+        store.Stop();
+    }
+    REQUIRE(CountFiles(opts, "value_") == 0);
+
+    // Turned on later, the option affects only partitions created afterwards.
+    opts.kv_separation = true;
+    {
+        eloqstore::EloqStore store(opts);
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        MapVerifier classic(classic_tbl, &store);
+        classic.SetAutoClean(false);
+        classic.SetAutoValidate(false);
+        // A new verifier starts its timestamps at zero; move past the ones
+        // already stored so its writes are not ignored as stale.
+        classic.SetTimestamp(1000);
+        classic.Upsert(0, 500);
+        classic.Upsert(200, 800);
+        classic.Validate();
+        REQUIRE(CountFiles(opts, "value_", "classic.0") == 0);
+
+        MapVerifier separated(separated_tbl, &store);
+        separated.SetAutoClean(false);
+        separated.Upsert(0, 500);
+        REQUIRE(CountFiles(opts, "value_", "separated.0") > 0);
+        store.Stop();
+    }
+
+    // Turned off again, the separated partition keeps its layout.
+    opts.kv_separation = false;
+    {
+        eloqstore::EloqStore store(opts);
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        MapVerifier separated(separated_tbl, &store);
+        separated.SetAutoClean(false);
+        separated.SetAutoValidate(false);
+        separated.SetTimestamp(1000);
+        separated.Upsert(0, 500);
+        separated.Validate();
+        const size_t value_files = CountFiles(opts, "value_", "separated.0");
+        // Enough bytes to run past the end of the current value file.
+        separated.SetValueSize(2000);
+        separated.Upsert(500, 4000);
+        separated.Validate();
+        REQUIRE(CountFiles(opts, "value_", "separated.0") > value_files);
+        store.Stop();
+    }
+    CleanupLocalStore(opts);
+}

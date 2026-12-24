@@ -31,6 +31,11 @@ public:
     KvError Next();
 
     std::string_view Key() const;
+    /**
+     * @brief Kind of the current entry's value.
+     * @return The kind decoded from the entry.
+     */
+    ValueKind Kind() const;
     KvError ResolveValue(std::string &value);
     uint64_t ExpireTs() const;
     uint64_t Timestamp() const;
@@ -63,6 +68,8 @@ private:
     size_t prefetched_offset_{0};
     size_t prefetched_count_{0};
     const compression::DictCompression *compression_{nullptr};
+    /// Whether the partition is in the separated layout; set by Seek.
+    bool separated_{false};
     std::vector<IndexFrame> index_stack_;
 
     void ResetPrefetchState();

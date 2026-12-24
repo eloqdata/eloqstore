@@ -51,6 +51,14 @@ when the file exceeds `manifest_limit`, the writer instead writes a fresh
 snapshot to a temp file and atomically renames it (`SwitchManifest`). In
 cloud mode each append also uploads the manifest object (doc 07).
 
+A partition in the separated layout (doc 11) appends one more section to the
+snapshot payload and to each log payload, after the segment sections: the
+head of its data stream, the value-file maximum of each branch range, and the
+file live table (whole in a snapshot, changed files in a log record). The
+presence of the snapshot section is what marks the partition as separated;
+`Replayer::GetDataStream` hands the rebuilt `DataStream` to the root. A
+classic partition's manifest carries no such bytes.
+
 ## Replay
 
 `Replayer::Replay(ManifestFile*)` parses the snapshot, then applies log
@@ -106,7 +114,8 @@ Store-root level (cloud bucket root in cloud mode):
 `CURRENT_TERM_<branch>_<pg_id>` — content is the current term number.
 
 Data/segment files are sized by `pages_per_file_shift` /
-`segments_per_file_shift`. `TypedFileId` (`include/types.h`) encodes
+`segments_per_file_shift`; value files of the separated layout by
+`value_pages_per_file_shift` (see `11-kv-separation.md`). `TypedFileId` (`include/types.h`) encodes
 data-vs-segment in the LSB (`file_id << 1 | is_segment`) so both kinds share
 one FD table and one branch-range lookup; sentinels near `MaxFileId` denote
 the manifest and directory FDs.

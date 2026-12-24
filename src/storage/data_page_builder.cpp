@@ -2,6 +2,7 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -156,11 +157,10 @@ std::string_view DataPageBuilder::Finish()
 
 bool DataPageBuilder::Add(std::string_view key,
                           std::string_view value,
-                          bool overflow,
+                          ValueKind kind,
                           uint64_t ts,
                           uint64_t expire_ts,
-                          compression::CompressionType compression_kind,
-                          bool large_value)
+                          compression::CompressionType compression_kind)
 {
 #ifndef NDEBUG
     size_t buf_prev_size = buffer_.size();
@@ -172,24 +172,8 @@ bool DataPageBuilder::Add(std::string_view key,
     assert(buffer_.empty() ||
            options_->comparator_->Compare(key, last_key_) > 0);
 
-    size_t stored_val_len = value.size() << uint8_t(ValLenBit::BitsCount);
-    stored_val_len |= (overflow << uint8_t(ValLenBit::Overflow));
-    if (large_value)
-    {
-        // Large value: set bits 2-3 to 0b11.
-        assert(!overflow);
-        stored_val_len |= 0b11 << uint8_t(ValLenBit::DictionaryCompressed);
-    }
-    else
-    {
-        auto comp_bits = static_cast<uint8_t>(compression_kind);
-        assert(comp_bits < 0b11);
-        stored_val_len |= comp_bits << uint8_t(ValLenBit::DictionaryCompressed);
-    }
-    if (expire_ts != 0)
-    {
-        stored_val_len |= (1 << uint8_t(ValLenBit::Expire));
-    }
+    const size_t stored_val_len = EncodeStoredValueLength(
+        value.size(), kind, compression_kind, expire_ts != 0);
     auto [size_delta, shared, non_shared, ts_delta] =
         CalculateDelta(key,
                        stored_val_len,
@@ -243,6 +227,73 @@ bool DataPageBuilder::Add(std::string_view key,
     ++cnt_;
 
     return true;
+}
+
+size_t DataPageBuilder::AddOverflowHead(
+    std::string_view key,
+    uint64_t value_len,
+    std::string_view first_bytes,
+    uint64_t ts,
+    uint64_t expire_ts,
+    compression::CompressionType compression_kind,
+    size_t &entry_size)
+{
+    assert(!finished_);
+    const size_t used = CurrentSizeEstimate();
+    if (used >= options_->data_page_size)
+    {
+        return 0;
+    }
+    const size_t room = options_->data_page_size - used;
+    assert(first_bytes.size() == value_len ||
+           first_bytes.size() >= options_->data_page_size);
+    const size_t len_field = Varint64Size(value_len);
+    const bool restart = NeedRestart();
+
+    // Size of the entry when its value field holds the length and `chunk`
+    // value bytes.
+    auto size_with = [&](size_t chunk) -> size_t
+    {
+        const size_t stored_val_len =
+            EncodeStoredValueLength(len_field + chunk,
+                                    ValueKind::Overflow,
+                                    compression_kind,
+                                    expire_ts != 0);
+        return std::get<0>(CalculateDelta(key,
+                                          stored_val_len,
+                                          ts,
+                                          expire_ts,
+                                          last_key_,
+                                          last_timestamp_,
+                                          restart));
+    };
+
+    if (size_with(1) > room)
+    {
+        return 0;
+    }
+    // The entry grows by one byte per value byte, plus a step whenever the
+    // varint of the stored length gains a byte. Start from the chunk that
+    // would fit without those steps and step down past them.
+    const size_t fixed = size_with(1) - 1;
+    size_t chunk = std::min(first_bytes.size(), room - fixed);
+    while (size_with(chunk) > room)
+    {
+        --chunk;
+    }
+    assert(chunk >= 1);
+
+    std::string field;
+    field.reserve(len_field + chunk);
+    PutVarint64(&field, value_len);
+    field.append(first_bytes.data(), chunk);
+
+    const size_t before = CurrentSizeEstimate();
+    [[maybe_unused]] const bool added =
+        Add(key, field, ValueKind::Overflow, ts, expire_ts, compression_kind);
+    assert(added);
+    entry_size = CurrentSizeEstimate() - before;
+    return chunk;
 }
 
 FastPageBuilder::FastPageBuilder(const KvOptions *options) : options_(options)

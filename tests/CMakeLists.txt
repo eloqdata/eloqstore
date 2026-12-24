@@ -42,6 +42,8 @@ set(UTEST_SOURCES
     global_registered_memory.cpp
     io_string_buffer.cpp
     data_page_large_value.cpp
+    value_kind.cpp
+    kv_separation.cpp
     iouring_pinned_lookup.cpp
     iouring_tail_scratch.cpp
     segment_allocator.cpp

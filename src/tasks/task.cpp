@@ -3,14 +3,18 @@
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <string>
 #include <utility>
 
+#include "coding.h"
 #include "compression.h"
+#include "direct_io_buffer.h"
 #include "global_registered_memory.h"
 #include "io_string_buffer.h"
+#include "storage/data_stream.h"
 #include "storage/page_manager.h"
 #include "storage/page_mapper.h"
 #include "storage/shard.h"
@@ -113,10 +117,16 @@ std::pair<DataPage, KvError> LoadDataPageStorage(const TableIdent &tbl_id,
     return {DataPage(page_id, std::move(page)), KvError::NoError};
 }
 
-std::pair<DataPage, KvError> LoadDataPage(MappingSnapshot *mapping,
-                                          PageId page_id)
+bool UseLeafCache(bool separated)
 {
-    if (!Options()->enable_data_page_cache)
+    return separated || Options()->enable_data_page_cache;
+}
+
+std::pair<DataPage, KvError> LoadDataPage(MappingSnapshot *mapping,
+                                          PageId page_id,
+                                          bool use_cache)
+{
+    if (!use_cache)
     {
         return LoadDataPageStorage(
             *mapping->tbl_ident_, page_id, mapping->ToFilePage(page_id));
@@ -144,9 +154,10 @@ std::pair<DataPage, KvError> LoadDataPage(MappingSnapshot *mapping,
 }
 
 std::pair<DataPage, KvError> LoadDataPageForUpdate(MappingSnapshot *mapping,
-                                                   PageId page_id)
+                                                   PageId page_id,
+                                                   bool use_cache)
 {
-    if (Options()->enable_data_page_cache)
+    if (use_cache)
     {
         // Fast path: if the page is already cached and loaded, copy its
         // bytes into a fresh owned buffer. Bypass FindPage() so we don't
@@ -389,9 +400,22 @@ KvError ResolveValueOrMetadata(const TableIdent &tbl_id,
                                DataPageIter &iter,
                                std::string &value,
                                const compression::DictCompression *compression,
-                               bool extract_metadata)
+                               bool extract_metadata,
+                               bool separated)
 {
-    if (iter.IsLargeValue())
+    const ValueKind kind = iter.Kind();
+    if (kind == ValueKind::Pointer)
+    {
+        if (!separated)
+        {
+            // A classic partition never writes a pointer.
+            LOG(ERROR) << "pointer entry in classic partition " << tbl_id;
+            return KvError::Corrupted;
+        }
+        return ReadPointedValue(
+            tbl_id, iter.Key(), iter.Value(), value, compression);
+    }
+    if (kind == ValueKind::VeryLarge)
     {
         // Large entry: write the metadata trailer (or clear when absent).
         // The K segment IDs are parsed but discarded -- the caller fetches
@@ -423,7 +447,7 @@ KvError ResolveValueOrMetadata(const TableIdent &tbl_id,
     compression::CompressionType comp_type = iter.CompressionType();
     if (comp_type == compression::CompressionType::None)
     {
-        if (iter.IsOverflow())
+        if (kind == ValueKind::Overflow)
         {
             return GetOverflowValue(tbl_id, mapping, iter.Value(), value);
         }
@@ -434,7 +458,7 @@ KvError ResolveValueOrMetadata(const TableIdent &tbl_id,
     // Compressed case: obtain raw compressed bytes, then decompress into value.
     std::string_view raw_value;
     std::string overflow_storage;
-    if (iter.IsOverflow())
+    if (kind == ValueKind::Overflow)
     {
         KvError err =
             GetOverflowValue(tbl_id, mapping, iter.Value(), overflow_storage);
@@ -454,6 +478,144 @@ KvError ResolveValueOrMetadata(const TableIdent &tbl_id,
                   ? compression->Decompress(raw_value, value)
                   : compression::DecompressRaw(raw_value, value);
     return ok ? KvError::NoError : KvError::Corrupted;
+}
+
+KvError ReadPointedValue(const TableIdent &tbl_id,
+                         std::string_view key,
+                         std::string_view encoded_ptr,
+                         std::string &value,
+                         const compression::DictCompression *compression)
+{
+    ValuePointer ptr;
+    if (!ValuePointer::Decode(encoded_ptr, ptr))
+    {
+        LOG(ERROR) << "malformed value pointer in " << tbl_id;
+        return KvError::Corrupted;
+    }
+    const KvOptions *opts = Options();
+    const uint32_t page_size = opts->data_page_size;
+
+    // The data page that holds the entry. Data pages of a separated
+    // partition are not cached, so this is always a storage read.
+    Page page(true);
+    KvError err = IoMgr()->ReadValuePages(tbl_id, ptr.position_, 1, page.Ptr());
+    CHECK_KV_ERR(err);
+    if (TypeOfPage(page.Ptr()) != PageType::Data)
+    {
+        LOG(ERROR) << "value pointer of " << tbl_id << " names position "
+                   << ptr.position_ << ", which is not a data page";
+        return KvError::Corrupted;
+    }
+    DataPageIter iter(std::string_view(page.Ptr(), page_size), opts);
+    if (!iter.Seek(key) || Comp()->Compare(iter.Key(), key) != 0)
+    {
+        LOG(ERROR) << "data page at position " << ptr.position_ << " of "
+                   << tbl_id << " does not hold the key its pointer names";
+        return KvError::Corrupted;
+    }
+
+    std::string_view raw_value;
+    std::string overflow_storage;
+    const uint64_t continuation_pages = ptr.ContinuationPages(page_size);
+    if (iter.Kind() == ValueKind::Normal)
+    {
+        if (continuation_pages != 0)
+        {
+            return KvError::Corrupted;
+        }
+        raw_value = iter.Value();
+    }
+    else if (iter.Kind() == ValueKind::Overflow)
+    {
+        // The value field holds the length of the whole value, then its
+        // first bytes. The rest is in the continuation pages that follow.
+        std::string_view field = iter.Value();
+        uint64_t total_len = 0;
+        if (!GetVarint64(&field, &total_len) || field.size() > total_len)
+        {
+            return KvError::Corrupted;
+        }
+        const size_t payload_cap = page_size - continuation_payload_offset;
+        uint64_t remaining = total_len - field.size();
+        if ((remaining + payload_cap - 1) / payload_cap != continuation_pages)
+        {
+            LOG(ERROR) << "overflow entry at position " << ptr.position_
+                       << " of " << tbl_id << " needs "
+                       << (remaining + payload_cap - 1) / payload_cap
+                       << " continuation pages, its pointer covers "
+                       << continuation_pages;
+            return KvError::Corrupted;
+        }
+        overflow_storage.reserve(total_len);
+        overflow_storage.append(field.data(), field.size());
+
+        // Read the continuation pages as ranges of bounded size, so the
+        // buffer does not grow with the value.
+        const uint32_t batch_pages = std::max<uint32_t>(
+            1, static_cast<uint32_t>(opts->non_page_io_batch_size / page_size));
+        DirectIoBuffer buffer;
+        FilePageId position = ptr.position_ + 1;
+        uint64_t pages_left = continuation_pages;
+        while (pages_left > 0)
+        {
+            const uint32_t cnt = static_cast<uint32_t>(
+                std::min<uint64_t>(pages_left, batch_pages));
+            buffer.resize(static_cast<size_t>(cnt) * page_size);
+            err = IoMgr()->ReadValuePages(tbl_id, position, cnt, buffer.data());
+            CHECK_KV_ERR(err);
+            for (uint32_t i = 0; i < cnt; ++i)
+            {
+                const char *p =
+                    buffer.data() + static_cast<size_t>(i) * page_size;
+                // Each continuation page names the data page that holds its
+                // entry, so a wrong or stale position is never returned as
+                // value bytes.
+                if (TypeOfPage(p) != PageType::Continuation ||
+                    DecodeFixed64(p + continuation_head_fp_offset) !=
+                        ptr.position_)
+                {
+                    LOG(ERROR) << "page at position " << position + i << " of "
+                               << tbl_id
+                               << " is not a continuation page of the entry at "
+                               << ptr.position_;
+                    return KvError::Corrupted;
+                }
+                const size_t len = static_cast<size_t>(
+                    std::min<uint64_t>(remaining, payload_cap));
+                overflow_storage.append(p + continuation_payload_offset, len);
+                remaining -= len;
+            }
+            position += cnt;
+            pages_left -= cnt;
+        }
+        if (remaining != 0)
+        {
+            return KvError::Corrupted;
+        }
+        raw_value = overflow_storage;
+    }
+    else
+    {
+        // A data page of a value file holds normal and overflow entries only.
+        return KvError::Corrupted;
+    }
+
+    switch (iter.CompressionType())
+    {
+    case compression::CompressionType::None:
+        value.assign(raw_value.data(), raw_value.size());
+        return KvError::NoError;
+    case compression::CompressionType::Dictionary:
+        value.clear();
+        return compression->Decompress(raw_value, value) ? KvError::NoError
+                                                         : KvError::Corrupted;
+    case compression::CompressionType::Standalone:
+        value.clear();
+        return compression::DecompressRaw(raw_value, value)
+                   ? KvError::NoError
+                   : KvError::Corrupted;
+    }
+    return KvError::Corrupted;
 }
 
 uint8_t DecodeOverflowPointers(

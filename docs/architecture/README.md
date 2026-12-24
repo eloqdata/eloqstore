@@ -29,6 +29,7 @@ Do not record transient implementation trivia that the code states better.
 | [08-data-lifecycle.md](08-data-lifecycle.md) | Read/scan/write paths, compaction, TTL, file GC, archives, prewarm |
 | [09-large-values-zero-copy.md](09-large-values-zero-copy.md) | Segment files, `GlobalRegisteredMemory`, KV-cache pinned mode, metadata trailers |
 | [10-bindings-and-embedding.md](10-bindings-and-embedding.md) | C ABI, Rust/Python SDKs, EloqModule embedding mode |
+| [11-kv-separation.md](11-kv-separation.md) | The separated layout: key pages, value files, the data stream and its live table, data-page GC |
 
 If you are about to modify code and want the minimum context: read 01, then
 the doc matching the subsystem you are touching. 04 (execution model) is

@@ -42,6 +42,96 @@ inline bool IsLargeValueEncoding(uint32_t stored_val_len)
     return comp_bits == 0b11;
 }
 
+/**
+ * @brief How the value bytes of a data-page entry are to be read.
+ *
+ * The kind is encoded in three of the four flag bits of the stored value
+ * length (ValLenBit): the overflow bit and the two compression bits. The
+ * combinations are mutually exclusive, so exactly one kind applies to an
+ * entry. The expire bit is independent of the kind.
+ *
+ * | Overflow bit | Compression bits | Kind      |
+ * | ------------ | ---------------- | --------- |
+ * | 0            | 00, 01, 10       | Normal    |
+ * | 1            | 00, 01, 10       | Overflow  |
+ * | 0            | 11               | VeryLarge |
+ * | 1            | 11               | Pointer   |
+ *
+ * @note The last combination is written only in the leaves (key pages) of a
+ * partition in the separated layout. In a classic partition no code path
+ * writes it, and an entry that carries it there is reported as corrupted. It
+ * must never be decoded as one of the other kinds.
+ *
+ * @note The Overflow kind has two forms, by where the entry is. In a leaf of
+ * a classic partition the value bytes are encoded overflow page pointers. In
+ * a data page of a value file (separated layout) they are the length of the
+ * whole value followed by its first bytes, and the rest follows in
+ * continuation pages.
+ */
+enum class ValueKind : uint8_t
+{
+    Normal = 0,  ///< The value itself, possibly compressed.
+    Overflow,    ///< A value larger than a page; see the note above.
+    VeryLarge,   ///< Segment encoding of a very large value.
+    /// Position and size of the entry in the data stream that holds the
+    /// value (ValuePointer); separated layout only.
+    Pointer
+};
+
+/**
+ * @brief Decode the kind of a value from the flag bits of its stored length.
+ * @param stored_val_len The stored value length, flag bits included.
+ * @return The one kind the flag bits denote.
+ */
+inline ValueKind DecodeValueKind(uint32_t stored_val_len)
+{
+    const bool overflow =
+        (stored_val_len & (1u << uint8_t(ValLenBit::Overflow))) != 0;
+    if (IsLargeValueEncoding(stored_val_len))
+    {
+        return overflow ? ValueKind::Pointer : ValueKind::VeryLarge;
+    }
+    return overflow ? ValueKind::Overflow : ValueKind::Normal;
+}
+
+/**
+ * @brief Encode a value length together with the flag bits of its kind.
+ * @param val_size Byte length of the value as stored in the entry.
+ * @param kind Kind of the value.
+ * @param compression_kind Compression of the value bytes. Only meaningful
+ * for the Normal and Overflow kinds; ignored for VeryLarge and Pointer, whose
+ * flag bits occupy the compression bits.
+ * @param has_expire Whether the entry carries an expire timestamp.
+ * @return The stored value length, flag bits included.
+ */
+inline size_t EncodeStoredValueLength(
+    size_t val_size,
+    ValueKind kind,
+    compression::CompressionType compression_kind,
+    bool has_expire)
+{
+    size_t stored = val_size << uint8_t(ValLenBit::BitsCount);
+    if (kind == ValueKind::Overflow || kind == ValueKind::Pointer)
+    {
+        stored |= size_t{1} << uint8_t(ValLenBit::Overflow);
+    }
+    if (kind == ValueKind::VeryLarge || kind == ValueKind::Pointer)
+    {
+        stored |= size_t{0b11} << uint8_t(ValLenBit::DictionaryCompressed);
+    }
+    else
+    {
+        const auto comp_bits = static_cast<uint8_t>(compression_kind);
+        assert(comp_bits < 0b11);
+        stored |= size_t{comp_bits} << uint8_t(ValLenBit::DictionaryCompressed);
+    }
+    if (has_expire)
+    {
+        stored |= size_t{1} << uint8_t(ValLenBit::Expire);
+    }
+    return stored;
+}
+
 // Bit 31 of word0 in the large-value content flags whether a metadata trailer
 // is appended after the segment-id array. Bits 30..0 hold actual_length, which
 // caps very large values at 2 GiB - 1 bytes (well above the 10 MiB workload).
@@ -304,13 +394,30 @@ class DataPageIter
 public:
     DataPageIter() = delete;
     DataPageIter(const DataPage *data_page, const KvOptions *options);
+    /**
+     * @brief Iterate a data page that lives in a caller-owned buffer.
+     *
+     * For pages that are read several at a time into one buffer, and for
+     * tests: no DataPage, and so no page from the shard's pool, has to be
+     * built around the bytes.
+     *
+     * @param page The bytes of one data page, at least up to its content
+     * length. The buffer must outlive the iterator.
+     * @param options Store options; supplies the key comparator.
+     */
+    DataPageIter(std::string_view page, const KvOptions *options);
 
     void Reset(const DataPage *data_page, uint32_t size);
     void Reset();
     std::string_view Key() const;
     std::string_view Value() const;
-    bool IsOverflow() const;
-    bool IsLargeValue() const;
+    /**
+     * @brief Kind of the current entry's value.
+     * @return The kind decoded from the entry's flag bits. Callers must
+     * handle every kind: the value bytes of one kind must never be read as
+     * another.
+     */
+    ValueKind Kind() const;
     compression::CompressionType CompressionType() const;
     uint64_t ExpireTs() const;
     uint64_t Timestamp() const;
@@ -350,9 +457,8 @@ private:
         uint32_t *shared,
         uint32_t *non_shared,
         uint32_t *value_length,
-        bool *overflow,
+        ValueKind *kind,
         bool *expire,
-        bool *large_value,
         compression::CompressionType *compression_kind);
 
     const Comparator *const cmp_;
@@ -365,8 +471,7 @@ private:
 
     std::string key_;
     std::string_view value_;
-    bool overflow_;
-    bool large_value_{false};
+    ValueKind kind_{ValueKind::Normal};  ///< Kind of the current entry.
     compression::CompressionType compression_type_{
         compression::CompressionType::None};
     uint64_t timestamp_;

@@ -83,6 +83,49 @@ static uint64_t ParseSizeWithUnit(std::string_view s)
     return v * mul;
 }
 
+/**
+ * @brief Turn a file size from the configuration into a pages-per-file shift.
+ *
+ * The files hold a power-of-two number of pages, so a size that is not one is
+ * rounded down, and a size under one page becomes one page.
+ *
+ * @param key Name of the configuration key, for the warnings.
+ * @param value_str The configured size, with an optional unit.
+ * @param page_size Size of a page in bytes.
+ * @return log2 of the number of pages in a file; 8 MiB files when the size
+ * does not parse.
+ */
+static uint8_t FileSizeToShift(const char *key,
+                               const std::string &value_str,
+                               uint32_t page_size)
+{
+    uint64_t parsed_size = ParseSizeWithUnit(value_str);
+    uint32_t file_size = (parsed_size > 0) ? parsed_size : (8 * MB);
+    // file_size = page_size * (1 << shift), so
+    // shift = floor(log2(file_size / page_size)).
+    uint32_t pages_per_file = file_size / page_size;
+    if (pages_per_file == 0)
+    {
+        LOG(WARNING) << key << " " << file_size
+                     << " is smaller than data_page_size " << page_size
+                     << ", falling back to one page.";
+        return 0;
+    }
+    const uint8_t shift = std::numeric_limits<uint32_t>::digits -
+                          std::countl_zero(pages_per_file) - 1;
+    if ((pages_per_file & (pages_per_file - 1)) != 0)
+    {
+        uint32_t adjusted_pages = 1U << shift;
+        uint64_t adjusted_size =
+            static_cast<uint64_t>(adjusted_pages) * page_size;
+        LOG(WARNING) << key << " " << file_size
+                     << " is not a power-of-two multiple of page size "
+                     << page_size << ", rounded down to " << adjusted_size
+                     << " bytes.";
+    }
+    return shift;
+}
+
 int KvOptions::LoadFromIni(const char *path)
 {
     INIReader reader(path);
@@ -342,35 +385,15 @@ int KvOptions::LoadFromIni(const char *path)
     {
         std::string value_str =
             reader.Get(sec_permanent, "data_file_size", "8MB");
-        uint64_t parsed_size = ParseSizeWithUnit(value_str);
-        uint32_t data_file_size = (parsed_size > 0) ? parsed_size : (8 * MB);
-        // Calculate pages_per_file_shift from data_file_size
-        // data_file_size = data_page_size * (1 << pages_per_file_shift)
-        // So pages_per_file_shift = floor(log2(data_file_size /
-        // data_page_size))
-        uint32_t pages_per_file = data_file_size / data_page_size;
-        if (pages_per_file == 0)
-        {
-            LOG(WARNING) << "data_file_size " << data_file_size
-                         << " is smaller than data_page_size " << data_page_size
-                         << ", falling back to one page.";
-            pages_per_file_shift = 0;
-        }
-        else
-        {
-            pages_per_file_shift = std::numeric_limits<uint32_t>::digits -
-                                   std::countl_zero(pages_per_file) - 1;
-            if ((pages_per_file & (pages_per_file - 1)) != 0)
-            {
-                uint32_t adjusted_pages = 1U << pages_per_file_shift;
-                uint64_t adjusted_size =
-                    static_cast<uint64_t>(adjusted_pages) * data_page_size;
-                LOG(WARNING) << "data_file_size " << data_file_size
-                             << " is not a power-of-two multiple of page size "
-                             << data_page_size << ", rounded down to "
-                             << adjusted_size << " bytes.";
-            }
-        }
+        pages_per_file_shift =
+            FileSizeToShift("data_file_size", value_str, data_page_size);
+    }
+    if (reader.HasValue(sec_permanent, "value_file_size"))
+    {
+        std::string value_str =
+            reader.Get(sec_permanent, "value_file_size", "8MB");
+        value_pages_per_file_shift =
+            FileSizeToShift("value_file_size", value_str, data_page_size);
     }
     if (reader.HasValue(sec_permanent, "overflow_pointers"))
     {
@@ -381,6 +404,11 @@ int KvOptions::LoadFromIni(const char *path)
     {
         data_append_mode =
             reader.GetBoolean(sec_permanent, "data_append_mode", false);
+    }
+    if (reader.HasValue(sec_permanent, "kv_separation"))
+    {
+        kv_separation =
+            reader.GetBoolean(sec_permanent, "kv_separation", false);
     }
     return 0;
 }
@@ -436,8 +464,10 @@ bool KvOptions::operator==(const KvOptions &other) const
            cloud_verify_ssl == other.cloud_verify_ssl &&
            data_page_size == other.data_page_size &&
            pages_per_file_shift == other.pages_per_file_shift &&
+           value_pages_per_file_shift == other.value_pages_per_file_shift &&
            overflow_pointers == other.overflow_pointers &&
-           data_append_mode == other.data_append_mode;
+           data_append_mode == other.data_append_mode &&
+           kv_separation == other.kv_separation;
 }
 
 }  // namespace eloqstore

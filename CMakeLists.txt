@@ -143,6 +143,7 @@ set(ELOQ_STORE_SOURCES
         src/storage/page.cpp
         src/storage/page_mapper.cpp
         src/storage/root_meta.cpp
+        src/storage/data_stream.cpp
         src/storage/shard.cpp
         src/standby_service.cpp
         src/tasks/archive_crond.cpp

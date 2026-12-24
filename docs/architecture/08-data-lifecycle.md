@@ -93,7 +93,21 @@ ending at its detach (doc 02, "Data store shards"). Each archive is one
 `GlobalArchiveRequest` for the shard's partitions, bounded by
 `max_archive_tasks`.
 
+For a partition in the separated layout (doc 11), `Compact` first runs
+data-page GC (`DoCompactValueFiles`), which relocates the live entries of
+under-used value files and rewrites their key pages through the leaf merge
+(`BackgroundWrite` is a `BatchWriteTask` for that), then waits for those
+writes before the pass over the data files. That pass takes a cached page
+only through the task's own mapping and only at the selected position, so a
+key page rewritten earlier in the task is never moved in its old version.
+
 ## File garbage collection (`include/file_gc.h`, `src/file_gc.cpp`)
+
+Value files (doc 11) are a third class here: retained while a live mapping
+snapshot or a branch or archive manifest lists them in its live table,
+protected by the in-flight guard from the data stream head's file on, and
+otherwise closed and deleted (`DeleteUnreferencedLocalValueFiles`).
+
 
 Deletes data/segment files no longer referenced by any manifest, archive, or
 in-flight write. Two drivers, same rules:

@@ -74,6 +74,53 @@ KvError BuildRetainedFiles(const TableIdent &tbl_id,
     retained_files = std::move(file_keys);
     return KvError::NoError;
 }
+
+/**
+ * @brief Collect the value files (separated layout) that a live mapping
+ * snapshot of a partition lists.
+ *
+ * Each committed snapshot lists the value files that held live entries when
+ * it was committed. A reader that still holds an older snapshot may follow a
+ * pointer into a file that a later commit emptied, so every live snapshot's
+ * list is retained, not only the newest.
+ *
+ * @param tbl_id The partition.
+ * @param[out] retained_value_files The files to keep, by (id, branch, term).
+ */
+KvError BuildRetainedValueFiles(const TableIdent &tbl_id,
+                                RetainedFiles &retained_value_files)
+{
+    retained_value_files.clear();
+    auto [root_handle, err] = shard->IndexManager()->FindRoot(tbl_id);
+    if (err == KvError::NotFound)
+    {
+        return KvError::NoError;
+    }
+    CHECK_KV_ERR(err);
+    RootMeta *meta = root_handle.Get();
+    const BranchFileMapping &file_ranges =
+        IoMgr()->GetBranchFileMapping(tbl_id);
+    // No yield inside the loop: the snapshot set is not held by a reference.
+    for (MappingSnapshot *mapping : meta->mapping_snapshots_)
+    {
+        if (mapping->value_files_ == nullptr)
+        {
+            continue;
+        }
+        for (FileId file_id : *mapping->value_files_)
+        {
+            std::string branch_name;
+            uint64_t term = 0;
+            if (GetBranchNameAndTerm(
+                    file_ranges, ValueFileKey(file_id), branch_name, term))
+            {
+                retained_value_files.emplace(
+                    RetainedFileKey{file_id, std::move(branch_name), term});
+            }
+        }
+    }
+    return KvError::NoError;
+}
 }  // namespace
 std::string_view WriteTask::TaskTypeName() const
 {
@@ -180,9 +227,12 @@ void WriteTask::Reset(const TableIdent &tbl_id)
     need_wait_dir_eviction_ = IoMgr()->IsDirEvicting(tbl_ident_);
     write_err_ = KvError::NoError;
     wal_builder_.Reset();
+    superseded_pages_.clear();
     seg_mapping_deltas_.clear();
     last_append_file_id_.reset();
     last_seen_segment_file_id_.reset();
+    last_value_append_file_id_.reset();
+    last_seen_value_file_id_.reset();
     pre_branch_tail_.size_ = BranchTailSnapshot::kNotCaptured;
     cow_meta_ = CowRootMeta();
     size_t buf_size = Options()->write_buffer_size;
@@ -192,6 +242,8 @@ void WriteTask::Reset(const TableIdent &tbl_id)
     }
     append_aggregator_ = WriteBufferAggregator(buf_size);
     append_aggregator_.Reset();
+    value_aggregator_ = WriteBufferAggregator(buf_size);
+    value_aggregator_.Reset();
     CHECK_EQ(inflight_upload_tasks_, 0)
         << "WriteTask::Reset() called with async uploads still in flight";
     CHECK(pending_upload_tasks_.empty())
@@ -218,7 +270,8 @@ void WriteTask::Abort()
         IoMgr()->RollbackBranchFileTail(tbl_ident_,
                                         pre_branch_tail_.size_,
                                         pre_branch_tail_.max_file_id_,
-                                        pre_branch_tail_.max_segment_file_id_);
+                                        pre_branch_tail_.max_segment_file_id_,
+                                        pre_branch_tail_.max_value_file_id_);
         pre_branch_tail_.size_ = BranchTailSnapshot::kNotCaptured;
     }
 
@@ -227,9 +280,13 @@ void WriteTask::Abort()
         // Cancel all free file page operations.
         cow_meta_.old_mapping_->ClearFreeFilePage();
     }
+    // Nothing was superseded: the old snapshot stays the live one.
+    superseded_pages_.clear();
     cow_meta_ = CowRootMeta();
     last_append_file_id_.reset();
     last_seen_segment_file_id_.reset();
+    last_value_append_file_id_.reset();
+    last_seen_value_file_id_.reset();
     pending_upload_tasks_.clear();
     ResetUploadState();
     ReleaseDirBusy();
@@ -240,7 +297,9 @@ KvError WriteTask::WritePage(DataPage &&page)
     SetChecksum({page.PagePtr(), Options()->data_page_size});
     auto [pid, fp_id] = AllocatePage(page.GetPageId());
 
-    if (Options()->enable_data_page_cache)
+    // The leaves of a partition in the separated layout are key pages, which
+    // are always cached: a batch write decides everything from them.
+    if (UseLeafCache(cow_meta_.data_stream_ != nullptr))
     {
         // Promote the just-written data page into the cache by routing through
         // the same Handle-based path index-page writes use: a successful
@@ -315,35 +374,43 @@ KvError WriteTask::WritePage(VarPage page, FilePageId file_page_id)
     return KvError::NoError;
 }
 
-std::pair<FileId, uint32_t> WriteTask::ConvFilePageId(
-    FilePageId file_page_id) const
+std::pair<FileId, uint32_t> WriteTask::ConvFilePageId(FilePageId file_page_id,
+                                                      bool value_file) const
 {
-    FileId file_id = file_page_id >> Options()->pages_per_file_shift;
-    uint32_t offset = (file_page_id &
-                       ((uint32_t{1} << Options()->pages_per_file_shift) - 1)) *
+    const uint8_t shift = Options()->PagesPerFileShift(value_file);
+    FileId file_id = file_page_id >> shift;
+    uint32_t offset = (file_page_id & ((uint64_t{1} << shift) - 1)) *
                       Options()->data_page_size;
     return {file_id, offset};
 }
 
-KvError WriteTask::AppendWritePage(VarPage page, FilePageId file_page_id)
+KvError WriteTask::AppendWritePage(VarPage page,
+                                   FilePageId file_page_id,
+                                   bool value_stream)
 {
     const KvOptions *opts = Options();
     const size_t page_size = opts->data_page_size;
-    auto [file_id, offset] = ConvFilePageId(file_page_id);
+    // Value files have their own size, so a position splits into file id
+    // and offset by the size of its stream's files.
+    auto [file_id, offset] = ConvFilePageId(file_page_id, value_stream);
     const bool cloud_append_mode =
         opts->data_append_mode && !opts->cloud_store_path.empty();
+    WriteBufferAggregator &aggregator =
+        value_stream ? value_aggregator_ : append_aggregator_;
+    std::optional<FileId> &last_file_id =
+        value_stream ? last_value_append_file_id_ : last_append_file_id_;
 
     char *page_ptr = VarPagePtr(page);
-    if (!append_aggregator_.HasBuffer() ||
-        !append_aggregator_.CanAppend(file_id, offset, page_size))
+    if (!aggregator.HasBuffer() ||
+        !aggregator.CanAppend(file_id, offset, page_size))
     {
         const bool file_switched = cloud_append_mode &&
-                                   last_append_file_id_.has_value() &&
-                                   last_append_file_id_.value() != file_id;
+                                   last_file_id.has_value() &&
+                                   last_file_id.value() != file_id;
         const FileId sealed_file_id =
-            file_switched ? last_append_file_id_.value() : file_id;
+            file_switched ? last_file_id.value() : file_id;
         // Flush any pending writes in the aggregator
-        FlushAppendWrites();
+        FlushAppendStream(value_stream);
         if (write_err_ != KvError::NoError)
         {
             return write_err_;
@@ -353,8 +420,24 @@ KvError WriteTask::AppendWritePage(VarPage page, FilePageId file_page_id)
         if (file_switched)
         {
             KvError err = IoMgr()->OnDataFileSealed(
-                tbl_ident_, DataFileKey(sealed_file_id));
+                tbl_ident_,
+                value_stream ? ValueFileKey(sealed_file_id)
+                             : DataFileKey(sealed_file_id));
             CHECK_KV_ERR(err);
+        }
+        // A task never waits for a write buffer while it holds one it has not
+        // submitted: with two streams, tasks that each hold the buffer of one
+        // stream and wait for the buffer of the other would never be woken.
+        // When the pool is empty, submit the other stream's buffer first; a
+        // partly filled buffer can always be submitted early, because the
+        // stream's next buffer continues at the next offset.
+        if (!IoMgr()->HasFreeWriteBuffer())
+        {
+            FlushAppendStream(!value_stream);
+            if (write_err_ != KvError::NoError)
+            {
+                return write_err_;
+            }
         }
         uint16_t buf_index = 0;
         char *buf = IoMgr()->AcquireWriteBuffer(buf_index);
@@ -363,23 +446,22 @@ KvError WriteTask::AppendWritePage(VarPage page, FilePageId file_page_id)
             return KvError::OutOfMem;
         }
         bool use_fixed = IoMgr()->WriteBufferUseFixed();
-        append_aggregator_.SetBuffer(
-            buf, buf_index, file_id, offset, use_fixed);
+        aggregator.SetBuffer(buf, buf_index, file_id, offset, use_fixed);
     }
 
-    char *dst = append_aggregator_.TryReserve(file_id, offset, page_size);
+    char *dst = aggregator.TryReserve(file_id, offset, page_size);
     if (dst == nullptr)
     {
         return KvError::OutOfMem;
     }
     std::memcpy(dst, page_ptr, page_size);
 
-    append_aggregator_.AddPage(std::move(page), nullptr, 0);
-    last_append_file_id_ = file_id;
+    aggregator.AddPage(std::move(page), nullptr, 0);
+    last_file_id = file_id;
 
-    if (append_aggregator_.ShouldFlush(page_size))
+    if (aggregator.ShouldFlush(page_size))
     {
-        FlushAppendWrites();
+        FlushAppendStream(value_stream);
     }
 
     YieldToLowPQ();
@@ -388,11 +470,19 @@ KvError WriteTask::AppendWritePage(VarPage page, FilePageId file_page_id)
 
 void WriteTask::FlushAppendWrites()
 {
-    if (!append_aggregator_.HasData())
+    FlushAppendStream(false);
+    FlushAppendStream(true);
+}
+
+void WriteTask::FlushAppendStream(bool value_stream)
+{
+    WriteBufferAggregator &aggregator =
+        value_stream ? value_aggregator_ : append_aggregator_;
+    if (!aggregator.HasData())
     {
         return;
     }
-    WriteBufferBatch batch = append_aggregator_.TakeBatch();
+    WriteBufferBatch batch = aggregator.TakeBatch();
     if (batch.bytes == 0)
     {
         if (batch.buffer != nullptr)
@@ -402,16 +492,17 @@ void WriteTask::FlushAppendWrites()
         return;
     }
 
-    KvError err = IoMgr()->SubmitMergedWrite(tbl_ident_,
-                                             DataFileKey(batch.file_id),
-                                             batch.start_offset,
-                                             batch.buffer,
-                                             batch.bytes,
-                                             batch.buffer_index,
-                                             batch.pages,
-                                             batch.release_ptrs,
-                                             batch.release_indices,
-                                             batch.use_fixed);
+    KvError err = IoMgr()->SubmitMergedWrite(
+        tbl_ident_,
+        value_stream ? ValueFileKey(batch.file_id) : DataFileKey(batch.file_id),
+        batch.start_offset,
+        batch.buffer,
+        batch.bytes,
+        batch.buffer_index,
+        batch.pages,
+        batch.release_ptrs,
+        batch.release_indices,
+        batch.use_fixed);
     if (err != KvError::NoError)
     {
         for (VarPage &page : batch.pages)
@@ -545,6 +636,7 @@ void WriteTask::SnapshotBranchTail()
     {
         pre_branch_tail_.max_file_id_ = m.back().max_file_id_;
         pre_branch_tail_.max_segment_file_id_ = m.back().max_segment_file_id_;
+        pre_branch_tail_.max_value_file_id_ = m.back().max_value_file_id_;
     }
 }
 
@@ -568,21 +660,14 @@ std::pair<PageId, FilePageId> WriteTask::AllocatePage(PageId page_id)
         // snapshot, leaving the cached page referenced only by the old
         // snapshot. This happens in both CoW and append modes -- the mapping
         // entry is rewritten regardless of how the file page is allocated.
-        // If no reader is pinning it, reclaim its slot now rather than wait
-        // for LRU to notice it. The size guard skips PageIds that were
-        // allocated by this writer (extending the new mapping past the old
-        // mapping's table size).
+        // Its slot is reclaimed when this task commits rather than left for
+        // the LRU to notice; see RecycleSupersededPages() for why not now.
+        // The size guard skips PageIds that were allocated by this writer
+        // (extending the new mapping past the old mapping's table size).
         if (cow_meta_.old_mapping_ != nullptr &&
             page_id < cow_meta_.old_mapping_->mapping_tbl_.size())
         {
-            MemCachedPage::Handle h =
-                cow_meta_.old_mapping_->GetSwizzlingHandle(page_id);
-            if (h)
-            {
-                MemCachedPage *cached = h.Get();
-                h.Reset();
-                shard->IndexManager()->TryRecycleCachedPage(cached);
-            }
+            SupersedeCachedPage(page_id);
         }
     }
 
@@ -671,6 +756,60 @@ std::pair<PageId, FilePageId> WriteTask::AllocateSegment(PageId page_id)
     return {page_id, file_page_id};
 }
 
+FilePageId WriteTask::AllocateValuePage()
+{
+    DataStream *stream = cow_meta_.data_stream_.get();
+    CHECK(stream != nullptr);
+    const FilePageId position = stream->Allocate();
+    const FileId file_id = stream->FileOf(position);
+
+    // Record the branch and term of a value file the first time the task
+    // writes to it, as AllocateSegment does for segment files. After a
+    // restart with a new term the stream was moved to a fresh file whose
+    // (branch, term) is not recorded yet.
+    if (!last_seen_value_file_id_.has_value() ||
+        *last_seen_value_file_id_ != file_id)
+    {
+        std::string unused_branch;
+        uint64_t unused_term;
+        if (!IoMgr()->GetBranchNameAndTerm(
+                tbl_ident_, ValueFileKey(file_id), unused_branch, unused_term))
+        {
+            IoMgr()->SetBranchFileIdTerm(tbl_ident_,
+                                         ValueFileKey(file_id),
+                                         IoMgr()->GetActiveBranch(),
+                                         IoMgr()->ProcessTerm());
+        }
+        last_seen_value_file_id_ = file_id;
+    }
+    return position;
+}
+
+KvError WriteTask::WriteValuePage(Page page, FilePageId position)
+{
+    const KvOptions *opts = Options();
+    SetChecksum({page.Ptr(), opts->data_page_size});
+    if (opts->data_append_mode && IoMgr()->HasWriteBufferPool())
+    {
+        return AppendWritePage(VarPage(std::move(page)), position, true);
+    }
+
+    KvError err =
+        IoMgr()->WriteValuePage(tbl_ident_, VarPage(std::move(page)), position);
+    CHECK_KV_ERR(err);
+    if (inflight_io_ >= opts->max_write_batch_pages)
+    {
+        // Avoid long running WriteTask block ReadTask/ScanTask
+        err = WaitWrite();
+        CHECK_KV_ERR(err);
+    }
+    else
+    {
+        YieldToLowPQ();
+    }
+    return KvError::NoError;
+}
+
 void WriteTask::FreePage(PageId page_id)
 {
     if (!Options()->data_append_mode)
@@ -683,21 +822,57 @@ void WriteTask::FreePage(PageId page_id)
     // about to be orphaned by FreePage() below, which overwrites any
     // swizzling pointer in the new snapshot. The orphan situation is
     // independent of append mode -- only the file-page freeing above is.
+    // Its slot is reclaimed when this task commits (RecycleSupersededPages).
     // The size guard skips PageIds that aren't in the old mapping's table.
     if (cow_meta_.old_mapping_ != nullptr &&
         page_id < cow_meta_.old_mapping_->mapping_tbl_.size())
     {
-        MemCachedPage::Handle h =
-            cow_meta_.old_mapping_->GetSwizzlingHandle(page_id);
-        if (h)
-        {
-            MemCachedPage *cached = h.Get();
-            h.Reset();
-            shard->IndexManager()->TryRecycleCachedPage(cached);
-        }
+        SupersedeCachedPage(page_id);
     }
     cow_meta_.mapper_->FreePage(page_id);
     wal_builder_.DeleteMapping(page_id);
+}
+
+void WriteTask::SupersedeCachedPage(PageId page_id)
+{
+    MappingSnapshot *old_mapping = cow_meta_.old_mapping_.Get();
+    if (old_mapping != cow_meta_.mapper_->GetMapping())
+    {
+        superseded_pages_.push_back(page_id);
+        return;
+    }
+    // A partition without a committed root: MakeCowRoot hands the task one
+    // snapshot as both its mapping and the old one, and no reader is on it.
+    // What is cached under this PageId is the version this very task wrote
+    // earlier. Reclaim it now: a lookup at commit would find the version that
+    // replaces it.
+    MemCachedPage::Handle h = old_mapping->GetSwizzlingHandle(page_id);
+    if (h)
+    {
+        MemCachedPage *cached = h.Get();
+        h.Reset();
+        shard->IndexManager()->TryRecycleCachedPage(cached);
+    }
+}
+
+void WriteTask::RecycleSupersededPages(MappingSnapshot *old_mapping)
+{
+    if (old_mapping != nullptr)
+    {
+        for (PageId page_id : superseded_pages_)
+        {
+            // Looked up only now: a page superseded early in the task may have
+            // been evicted since, and its slot may hold another page.
+            MemCachedPage::Handle h = old_mapping->GetSwizzlingHandle(page_id);
+            if (h)
+            {
+                MemCachedPage *cached = h.Get();
+                h.Reset();
+                shard->IndexManager()->TryRecycleCachedPage(cached);
+            }
+        }
+    }
+    superseded_pages_.clear();
 }
 
 FilePageId WriteTask::ToFilePage(PageId page_id)
@@ -766,6 +941,21 @@ KvError WriteTask::FlushManifest()
     const size_t seg_delta_section_size =
         sizeof(uint32_t) + seg_mapping_deltas_.size();
 
+    // Separated layout: the data stream's head, the value-file maxima of the
+    // branch ranges and the file live table travel in the same record as the
+    // mapping changes. Empty for a classic partition, whose manifest stays
+    // as it is.
+    DataStream *data_stream = cow_meta_.data_stream_.get();
+    std::string separated_snapshot;
+    std::string separated_log;
+    if (data_stream != nullptr)
+    {
+        data_stream->AppendSnapshotSection(separated_snapshot,
+                                           branch_metadata.file_ranges);
+        data_stream->AppendLogSection(separated_log,
+                                      branch_metadata.file_ranges);
+    }
+
     if (need_empty_snapshot)
     {
         // Write a snapshot with empty roots and empty mapping
@@ -777,13 +967,18 @@ KvError WriteTask::FlushManifest()
                                   dict_bytes,
                                   branch_metadata,
                                   seg_mapping,
-                                  max_seg_fp_id);
+                                  max_seg_fp_id,
+                                  separated_snapshot);
         err = IoMgr()->SwitchManifest(tbl_ident_, snapshot);
         CHECK_KV_ERR(err);
         cow_meta_.manifest_size_ = snapshot.size();
         cow_meta_.first_unflushed_fp_id_ = max_fp_id;
         cow_meta_.first_unflushed_seg_fp_id_ = max_seg_fp_id;
         cow_meta_.compression_->ClearDirty();
+        if (data_stream != nullptr)
+        {
+            data_stream->ClearChanges();
+        }
         return KvError::NoError;
     }
 
@@ -800,7 +995,8 @@ KvError WriteTask::FlushManifest()
     // AppendBranchManifestMetadata, so account for those 4 extra bytes here.
     const uint64_t log_physical_size =
         (wal_builder_.CurrentSize() + sizeof(uint32_t) +
-         branch_metadata_str.size() + seg_delta_section_size + alignment - 1) &
+         branch_metadata_str.size() + seg_delta_section_size +
+         separated_log.size() + alignment - 1) &
         ~(alignment - 1);
 
     if (!dict_dirty && manifest_size > 0 &&
@@ -814,6 +1010,7 @@ KvError WriteTask::FlushManifest()
                       static_cast<uint32_t>(seg_mapping_deltas_.size()));
         wal_builder_.AppendSegmentMapping({seg_len_buf, sizeof(seg_len_buf)});
         wal_builder_.AppendSegmentMapping(seg_mapping_deltas_);
+        wal_builder_.AppendSeparatedSection(separated_log);
         std::string_view blob =
             wal_builder_.Finalize(cow_meta_.root_id_, cow_meta_.ttl_root_id_);
         err = IoMgr()->AppendManifest(tbl_ident_, blob, manifest_size);
@@ -834,13 +1031,18 @@ KvError WriteTask::FlushManifest()
                                   dict_bytes,
                                   branch_metadata,
                                   seg_mapping,
-                                  max_seg_fp_id);
+                                  max_seg_fp_id,
+                                  separated_snapshot);
         err = IoMgr()->SwitchManifest(tbl_ident_, snapshot);
         CHECK_KV_ERR(err);
         cow_meta_.manifest_size_ = snapshot.size();
         cow_meta_.first_unflushed_fp_id_ = max_fp_id;
         cow_meta_.first_unflushed_seg_fp_id_ = max_seg_fp_id;
         cow_meta_.compression_->ClearDirty();
+    }
+    if (data_stream != nullptr)
+    {
+        data_stream->ClearChanges();
     }
     return KvError::NoError;
 }
@@ -889,9 +1091,35 @@ KvError WriteTask::UpdateMeta(bool trigger_compact)
             CompactIfNeeded(cow_meta_.segment_mapper_.get(),
                             opts->segment_file_amplify_factor);
         }
+        // Separated layout: data-page GC is due when sealed value files have
+        // fallen under the live share the amplification factor allows.
+        if (cow_meta_.data_stream_ != nullptr &&
+            !shard->HasPendingCompact(tbl_ident_) &&
+            !cow_meta_.data_stream_->SelectVictims(opts->file_amplify_factor)
+                 .empty())
+        {
+            shard->AddPendingCompact(tbl_ident_);
+        }
     }
 
+    // Separated layout: value files that left the live table are deleted by
+    // file GC. It runs at the end of every compaction; ask for it on its own
+    // when enough of them have piled up, because neither compaction trigger
+    // counts them. Compaction itself (trigger_compact == false) runs file GC
+    // right after this.
+    const bool file_gc_due = trigger_compact &&
+                             cow_meta_.data_stream_ != nullptr &&
+                             cow_meta_.data_stream_->TakeFileGcDue();
+
+    // Keep the old snapshot past the move: it is where the pages this task
+    // superseded are still cached.
+    MappingSnapshot::Ref old_mapping = cow_meta_.old_mapping_;
     shard->IndexManager()->UpdateRoot(tbl_ident_, std::move(cow_meta_));
+    RecycleSupersededPages(old_mapping.Get());
+    if (file_gc_due)
+    {
+        shard->TryAddFileGc(tbl_ident_);
+    }
     return KvError::NoError;
 }
 
@@ -995,6 +1223,17 @@ KvError WriteTask::RunFileGc() const
         return build_err;
     }
 
+    // Value files (separated layout) that a live mapping snapshot lists.
+    RetainedFiles retained_value_files;
+    build_err = BuildRetainedValueFiles(tbl_ident_, retained_value_files);
+    if (build_err != KvError::NoError)
+    {
+        LOG(ERROR) << "BuildRetainedValueFiles failed for table "
+                   << tbl_ident_.ToString()
+                   << " err=" << static_cast<int>(build_err);
+        return build_err;
+    }
+
     // Check if we're in cloud mode or local mode
     if (eloq_store->Mode() == StoreMode::Cloud)
     {
@@ -1007,8 +1246,12 @@ KvError WriteTask::RunFileGc() const
             return KvError::InvalidArgs;
         }
 
-        KvError gc_err = FileGarbageCollector::ExecuteCloudGC(
-            tbl_ident_, retained_files, retained_segment_files, cloud_mgr);
+        KvError gc_err =
+            FileGarbageCollector::ExecuteCloudGC(tbl_ident_,
+                                                 retained_files,
+                                                 retained_segment_files,
+                                                 retained_value_files,
+                                                 cloud_mgr);
 
         if (gc_err != KvError::NoError)
         {
@@ -1021,8 +1264,12 @@ KvError WriteTask::RunFileGc() const
         // Local mode: execute GC directly
         DLOG(INFO) << "Begin GC in Local mode";
         IouringMgr *io_mgr = static_cast<IouringMgr *>(shard->IoManager());
-        KvError gc_err = FileGarbageCollector::ExecuteLocalGC(
-            tbl_ident_, retained_files, retained_segment_files, io_mgr);
+        KvError gc_err =
+            FileGarbageCollector::ExecuteLocalGC(tbl_ident_,
+                                                 retained_files,
+                                                 retained_segment_files,
+                                                 retained_value_files,
+                                                 io_mgr);
 
         if (gc_err != KvError::NoError)
         {
@@ -1051,9 +1298,17 @@ KvError WriteTask::RunLocalFileGc() const
                                    /*is_segment=*/true);
     CHECK_KV_ERR(build_err);
 
+    RetainedFiles retained_value_files;
+    build_err = BuildRetainedValueFiles(tbl_ident_, retained_value_files);
+    CHECK_KV_ERR(build_err);
+
     IouringMgr *io_mgr = static_cast<IouringMgr *>(shard->IoManager());
-    KvError gc_err = FileGarbageCollector::ExecuteLocalGC(
-        tbl_ident_, retained_files, retained_segment_files, io_mgr);
+    KvError gc_err =
+        FileGarbageCollector::ExecuteLocalGC(tbl_ident_,
+                                             retained_files,
+                                             retained_segment_files,
+                                             retained_value_files,
+                                             io_mgr);
     if (gc_err != KvError::NoError)
     {
         LOG(ERROR) << "Local GC failed for table " << tbl_ident_.ToString();
@@ -1063,13 +1318,18 @@ KvError WriteTask::RunLocalFileGc() const
 
 std::pair<DataPage, KvError> WriteTask::LoadDataPage(PageId page_id)
 {
-    return ::eloqstore::LoadDataPage(cow_meta_.mapper_->GetMapping(), page_id);
+    return ::eloqstore::LoadDataPage(
+        cow_meta_.mapper_->GetMapping(),
+        page_id,
+        UseLeafCache(cow_meta_.data_stream_ != nullptr));
 }
 
 std::pair<DataPage, KvError> WriteTask::LoadDataPageForUpdate(PageId page_id)
 {
-    return ::eloqstore::LoadDataPageForUpdate(cow_meta_.mapper_->GetMapping(),
-                                              page_id);
+    return ::eloqstore::LoadDataPageForUpdate(
+        cow_meta_.mapper_->GetMapping(),
+        page_id,
+        UseLeafCache(cow_meta_.data_stream_ != nullptr));
 }
 
 std::pair<OverflowPage, KvError> WriteTask::LoadOverflowPage(PageId page_id)

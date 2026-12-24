@@ -353,6 +353,54 @@ inline bool ParseSegmentFileSuffix(std::string_view suffix,
     return ParseDataFileSuffix(suffix, file_id, branch_name, term);
 }
 
+/**
+ * @brief Name of a value file: value_<id>_<branch>_<term>.
+ *
+ * A value file belongs to the data stream of a partition in the separated
+ * layout. Its id comes from the data stream's own file-id sequence.
+ *
+ * @param file_id On-disk id of the value file.
+ * @param branch_name Branch that wrote the file.
+ * @param term Term in which the file was written.
+ * @return The file name, or an empty string if @p branch_name is invalid.
+ */
+inline std::string ValueFileName(FileId file_id,
+                                 std::string_view branch_name,
+                                 uint64_t term)
+{
+    std::string normalized_branch = NormalizeBranchName(branch_name);
+    if (normalized_branch.empty())
+    {
+        return "";
+    }
+    std::string name;
+    name.reserve(std::size(FileNameValue) + normalized_branch.size() + 32);
+    name.append(FileNameValue);
+    name.push_back(FileNameSeparator);
+    name.append(std::to_string(file_id));
+    name.push_back(FileNameSeparator);
+    name.append(normalized_branch);
+    name.push_back(FileNameSeparator);
+    name.append(std::to_string(term));
+    return name;
+}
+
+/**
+ * @brief Parse the suffix of a value file name, "<file_id>_<branch>_<term>".
+ * @param suffix The part of the file name after the "value_" prefix.
+ * @param[out] file_id On-disk id of the value file.
+ * @param[out] branch_name Branch that wrote the file.
+ * @param[out] term Term in which the file was written.
+ * @return false if the suffix is malformed.
+ */
+inline bool ParseValueFileSuffix(std::string_view suffix,
+                                 FileId &file_id,
+                                 std::string_view &branch_name,
+                                 uint64_t &term)
+{
+    return ParseDataFileSuffix(suffix, file_id, branch_name, term);
+}
+
 // ManifestFileName - generates manifest filename with term suffix
 inline std::string ManifestFileName(uint64_t term)
 {
@@ -670,6 +718,30 @@ inline bool FileIdInBranch(const BranchFileMapping &mapping,
         return false;
     }
     return it->branch_name_ == branch_name;
+}
+
+/**
+ * @brief On-disk name of a data, segment or value file.
+ * @param file_id Typed id of the file. Must not be a sentinel (manifest or
+ * directory).
+ * @param branch_name Branch that wrote the file.
+ * @param term Term in which the file was written.
+ * @return The name the file's class gives it.
+ */
+inline std::string TypedFileName(TypedFileId file_id,
+                                 std::string_view branch_name,
+                                 uint64_t term)
+{
+    assert(file_id.value_ < TypedFileId::kMinReserved);
+    if (file_id.IsSegmentFile())
+    {
+        return SegmentFileName(file_id.ToFileId(), branch_name, term);
+    }
+    if (file_id.IsValueFile())
+    {
+        return ValueFileName(file_id.ToFileId(), branch_name, term);
+    }
+    return BranchDataFileName(file_id.ToFileId(), branch_name, term);
 }
 
 // Get branch_name and term for a TypedFileId in one lookup.

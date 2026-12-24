@@ -44,6 +44,15 @@ public:
 
     void AddPendingCompact(const TableIdent &tbl_id);
     bool HasPendingCompact(const TableIdent &tbl_id);
+    /**
+     * @brief Whether a write request of a partition is waiting for the write
+     * task now running on it. A long write task (a compaction round) polls
+     * this to hand the partition over.
+     * @param tbl_id The partition.
+     * @return true when its pending queue holds a request. The request that
+     * is running is not in the queue.
+     */
+    bool HasWaitingWrite(const TableIdent &tbl_id) const;
     bool TryAddFileGc(const TableIdent &tbl_id);
     void AddPendingTTL(const TableIdent &tbl_id);
     bool HasPendingTTL(const TableIdent &tbl_id);
