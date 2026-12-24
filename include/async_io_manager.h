@@ -134,6 +134,10 @@ public:
      * file; a range that crosses a file boundary is split there. Each page
      * is verified by its checksum.
      *
+     * A run whose destination lies in the registered page pool, as the page
+     * a point read reads its data page into does, is a fixed read. Any other
+     * destination is read with a plain request.
+     *
      * @param tbl_id The partition.
      * @param position Position in the data stream of the first page.
      * @param page_cnt Number of pages to read.
@@ -1359,6 +1363,34 @@ public:
         std::span<const std::pair<char *, size_t>> chunks,
         uint16_t base_index,
         const char *ptr);
+
+    /**
+     * @brief Index of the registered slice of the page pool that holds a
+     * range of memory, for a fixed read or write of that range.
+     *
+     * The page pool is registered as consecutive slices of
+     * `1 << slice_shift` bytes, the last one possibly shorter, and slice `i`
+     * is registered buffer `i`. A fixed request must stay inside one
+     * registered buffer, so a range that crosses two slices has no index.
+     * A pure function, so that the lookup can be unit-tested without
+     * standing up a full IouringMgr.
+     *
+     * @param base Start of the registered page pool, or nullptr when the
+     * pool is not registered.
+     * @param slice_shift log2 of the size of a slice.
+     * @param slice_cnt Number of slices.
+     * @param last_slice_size Size of the last slice, in bytes.
+     * @param ptr Start of the range.
+     * @param len Length of the range, in bytes.
+     * @return The buffer index, or UINT16_MAX if the range is empty or not
+     * wholly inside one slice.
+     */
+    static uint16_t LookupPoolBufIndex(const char *base,
+                                       uint8_t slice_shift,
+                                       uint16_t slice_cnt,
+                                       size_t last_slice_size,
+                                       const char *ptr,
+                                       size_t len);
 
     /**
      * @brief Locate the pinned chunk containing @p ptr and return its

@@ -203,7 +203,11 @@ entry read the continuation pages in ranges of at most
 that of the data-page entry.
 
 `ReadValuePages` reads consecutive positions into one buffer with one request
-per run inside a file, split at file boundaries.
+per run inside a file, split at file boundaries. A run whose destination lies
+in the registered page pool is a fixed read (`LookupPoolBufIndex` finds the
+registered slice): the data page of a point read goes into a pool page, so it
+is read the way a classic leaf is. Continuation pages, scan read-ahead and
+data-page GC read into buffers that are not registered, with plain requests.
 
 Expiry semantics are the classic ones: reads do not filter by expire time;
 the write path and `CleanExpiredKeys` remove expired entries.

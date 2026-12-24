@@ -1021,6 +1021,18 @@ KvError IouringMgr::ReadValuePages(const TableIdent &tbl_id,
         // One request for the run of pages inside this file; a short read is
         // continued where it stopped.
         const size_t len = static_cast<size_t>(run) * page_size;
+        // A destination in the registered page pool takes a fixed read, for
+        // which the kernel does not pin the buffer again. The page of a
+        // point read is such a destination.
+        const uint16_t buf_index =
+            LookupPoolBufIndex(registered_buf_base_,
+                               registered_buf_shift_,
+                               registered_buf_count_,
+                               registered_last_slice_size_,
+                               dst,
+                               len);
+        const bool fixed_buf =
+            buf_index != std::numeric_limits<uint16_t>::max();
         size_t done = 0;
         while (done < len)
         {
@@ -1030,11 +1042,23 @@ KvError IouringMgr::ReadValuePages(const TableIdent &tbl_id,
             {
                 sqe->flags |= IOSQE_FIXED_FILE;
             }
-            io_uring_prep_read(sqe,
-                               fd,
-                               dst + done,
-                               static_cast<unsigned>(len - done),
-                               static_cast<uint64_t>(offset) + done);
+            if (fixed_buf)
+            {
+                io_uring_prep_read_fixed(sqe,
+                                         fd,
+                                         dst + done,
+                                         static_cast<unsigned>(len - done),
+                                         static_cast<uint64_t>(offset) + done,
+                                         buf_index);
+            }
+            else
+            {
+                io_uring_prep_read(sqe,
+                                   fd,
+                                   dst + done,
+                                   static_cast<unsigned>(len - done),
+                                   static_cast<uint64_t>(offset) + done);
+            }
             int res = ThdTask()->WaitIoResult();
             if (res == 0)
             {
@@ -2219,6 +2243,40 @@ const BranchFileMapping &IouringMgr::GetBranchFileMapping(
         return empty;
     }
     return it->second;
+}
+
+uint16_t IouringMgr::LookupPoolBufIndex(const char *base,
+                                        uint8_t slice_shift,
+                                        uint16_t slice_cnt,
+                                        size_t last_slice_size,
+                                        const char *ptr,
+                                        size_t len)
+{
+    constexpr uint16_t not_found = std::numeric_limits<uint16_t>::max();
+    if (base == nullptr || slice_cnt == 0 || len == 0)
+    {
+        return not_found;
+    }
+    // Compared as integers: the range may be memory unrelated to the pool.
+    const uintptr_t pool_begin = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+    const size_t pool_bytes =
+        ((size_t{slice_cnt} - 1) << slice_shift) + last_slice_size;
+    if (begin < pool_begin)
+    {
+        return not_found;
+    }
+    const size_t diff = begin - pool_begin;
+    if (diff >= pool_bytes || len > pool_bytes - diff)
+    {
+        return not_found;
+    }
+    const size_t idx = diff >> slice_shift;
+    if (((diff + len - 1) >> slice_shift) != idx)
+    {
+        return not_found;
+    }
+    return static_cast<uint16_t>(idx);
 }
 
 inline uint16_t IouringMgr::LookupRegisteredBufferIndex(const char *ptr) const

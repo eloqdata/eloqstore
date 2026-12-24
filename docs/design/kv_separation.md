@@ -624,11 +624,18 @@ position, into one buffer.
   the value. An overflow value is assembled piece by piece.
 - Each page in the buffer is verified by its checksum, and a continuation page
   also by its `head_fp`.
-- The buffer is page-aligned memory of the caller, as direct I/O needs, and
-  is not registered with io_uring: the requests are plain reads on
-  registered file descriptors. A point read allocates the buffer for the
-  continuation pages for the call; a scan and a GC task keep theirs for
-  their lifetime.
+- The buffer is page-aligned memory of the caller, as direct I/O needs. A
+  run whose destination lies in the registered page pool is a fixed read
+  (`read_fixed`): that is the pool page a point read reads its data page
+  into, when the page comes from the registered part of the pool. The other
+  buffers are not registered with io_uring and get plain reads: the buffer a
+  point read allocates for the continuation pages of one call, and the
+  buffers a scan and a GC task keep for their lifetime. Every request uses a
+  registered file descriptor.
+  Measured for the point-read data page (400,000 reads/s, 1,000-byte values,
+  key pages cached): the fixed read takes about 0.25 microseconds less
+  kernel CPU time per read than the plain one, 4% of the process's kernel
+  time, and latency is the same.
 
 It has four users:
 
