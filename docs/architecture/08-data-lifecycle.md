@@ -65,7 +65,10 @@ relies on GC for files).
 All run through the same per-partition write queue, so they serialize with
 user writes. Scheduled via shard pending-sets
 (`AddPendingCompact/TTL/FileGc/LocalGc`) which enqueue the embedded singleton
-requests in each `PendingWriteQueue`.
+requests in each `PendingWriteQueue`. Compaction is limited further: a shard
+runs at most `max_compact_concurrency` internally triggered rounds at a time
+(default 1), and a partition that asks beyond that waits without its request
+being queued, so its writes go on (doc 04).
 
 - **Compaction** (`Compact()`, append mode only): one `MakeCowRoot`; rewrite
   pass over under-utilized data files (live pages re-written to the tail,

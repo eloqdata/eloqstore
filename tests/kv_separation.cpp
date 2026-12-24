@@ -11,10 +11,12 @@
  * against the expected contents.
  */
 
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -732,6 +734,145 @@ TEST_CASE("kv separation: a GC round hands the partition to a waiting write",
     // stops once the sealed files are back under the threshold, after about
     // four of them, so at least three more files are left.
     REQUIRE(files_after[1] >= files_after[0] + 3);
+}
+
+TEST_CASE("kv separation: one compaction round at a time per shard",
+          "[kv_separation][gc]")
+{
+    constexpr uint32_t kPartitions = 4;
+    // Value files each partition is left with, without and with the limit.
+    std::vector<size_t> files_after[2];
+    for (uint32_t limit = 0; limit < 2; ++limit)
+    {
+        eloqstore::KvOptions opts = SeparatedOpts();
+        // No GC while the garbage is made.
+        opts.file_amplify_factor = 100;
+        opts.max_compact_concurrency = limit;
+        CleanupLocalStore(opts);
+        std::vector<std::unique_ptr<MapVerifier>> verify;
+        for (uint32_t part = 0; part < kPartitions; ++part)
+        {
+            verify.push_back(std::make_unique<MapVerifier>(
+                eloqstore::TableIdent{"gclimit", part}, nullptr));
+            verify.back()->SetAutoClean(false);
+            verify.back()->SetAutoValidate(false);
+            verify.back()->SetValueSize(3000);
+        }
+        {
+            eloqstore::EloqStore store(opts);
+            REQUIRE(store.Start(eloqstore::MainBranchName, 0) ==
+                    KvError::NoError);
+            // In every partition: twelve value files, ten of them left one
+            // fifth live (see the test above).
+            for (auto &v : verify)
+            {
+                v->SetStore(&store);
+                v->Upsert(0, 3072);
+                for (uint64_t key = 0; key < 2560; key += 5)
+                {
+                    v->Upsert(key + 1, key + 5);
+                }
+            }
+            store.Stop();
+        }
+
+        // With the factor back at 2 every partition has ten victims and is
+        // over the threshold by the gain of about three of them.
+        opts.file_amplify_factor = 2;
+        eloqstore::EloqStore store(opts);
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        std::vector<size_t> before(kPartitions);
+        for (uint32_t part = 0; part < kPartitions; ++part)
+        {
+            verify[part]->SetStore(&store);
+            before[part] =
+                CountFiles(opts, "value_", "gclimit." + std::to_string(part));
+            REQUIRE(before[part] >= 18);
+        }
+
+        // One small write to every partition at the same time. Each commit
+        // finds its partition over the threshold and asks for a round, while
+        // the round of the first one has barely begun. Nothing is written
+        // after that: a partition that had to wait gets its round only
+        // because the shard starts it when another round ends.
+        {
+            std::vector<std::thread> writers;
+            for (auto &v : verify)
+            {
+                writers.emplace_back([&v] { v->Upsert(9000, 9001); });
+            }
+            for (std::thread &writer : writers)
+            {
+                writer.join();
+            }
+        }
+
+        // Wait until every partition has had its round and the file counts
+        // have stopped moving.
+        std::vector<size_t> after(kPartitions, 0);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        int stable = 0;
+        while (stable < 10 && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            bool all_collected = true;
+            bool moved = false;
+            for (uint32_t part = 0; part < kPartitions; ++part)
+            {
+                const size_t now = CountFiles(
+                    opts, "value_", "gclimit." + std::to_string(part));
+                moved = moved || now != after[part];
+                after[part] = now;
+                all_collected = all_collected && now < before[part];
+            }
+            stable = all_collected && !moved ? stable + 1 : 0;
+        }
+        for (uint32_t part = 0; part < kPartitions; ++part)
+        {
+            INFO("limit " << limit << ", partition " << part << ": "
+                          << before[part] << " -> " << after[part]);
+            REQUIRE(after[part] < before[part]);
+        }
+        files_after[limit] = after;
+
+        for (auto &v : verify)
+        {
+            v->Validate();
+            for (uint64_t key : {0, 1, 5, 2559, 2560, 3071, 9000})
+            {
+                v->Read(key);
+            }
+        }
+        // What the rounds left is readable after a restart, and every
+        // partition keeps working: an explicit round collects the rest.
+        store.Stop();
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        for (uint32_t part = 0; part < kPartitions; ++part)
+        {
+            verify[part]->Validate();
+            for (uint64_t key = 0; key < 2560; key += 5)
+            {
+                verify[part]->Upsert(key + 1, key + 5);
+            }
+            RunCompact(&store, eloqstore::TableIdent{"gclimit", part});
+            verify[part]->Validate();
+        }
+        store.Stop();
+    }
+
+    // Without a limit the four rounds run together and nobody waits: each
+    // collects all ten victims, so the partitions end alike.
+    const auto [min0, max0] =
+        std::minmax_element(files_after[0].begin(), files_after[0].end());
+    REQUIRE(*max0 - *min0 <= 1);
+    // With one round at a time, a round ends once its partition is back
+    // under the threshold, after about four victims, as long as another
+    // partition waits. The last one has nobody waiting and collects all ten.
+    const auto [min1, max1] =
+        std::minmax_element(files_after[1].begin(), files_after[1].end());
+    REQUIRE(*max1 >= *min1 + 3);
+    REQUIRE(*min1 <= *max0 + 1);
 }
 
 TEST_CASE("kv separation: value files have their own size", "[kv_separation]")

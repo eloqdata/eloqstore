@@ -4,8 +4,10 @@
 #include <boost/context/protected_fixedsize_stack.hpp>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>  // NOLINT(build/include_order)
 #include <variant>
 #include <vector>
@@ -42,8 +44,28 @@ public:
     void Stop();
     bool AddKvRequest(KvRequest *req);
 
+    /**
+     * @brief Ask for a compaction round of a partition. Called by a write
+     * task of that partition, for the data store shard the task runs for.
+     *
+     * The round is queued behind the partition's pending writes, unless the
+     * shard already runs KvOptions::max_compact_concurrency rounds: then the
+     * partition is put on a waiting list, keeps accepting writes, and its
+     * round is queued when another round ends.
+     * @param tbl_id The partition; it must have no round pending.
+     */
     void AddPendingCompact(const TableIdent &tbl_id);
     bool HasPendingCompact(const TableIdent &tbl_id);
+    /**
+     * @brief Whether a partition of this shard is waiting for a compaction
+     * round because the shard is at KvOptions::max_compact_concurrency. A
+     * running round polls this to make room once it may stop.
+     * @return true when the waiting list is not empty.
+     */
+    bool HasWaitingCompact() const
+    {
+        return !compact_waiting_.empty();
+    }
     /**
      * @brief Whether a write request of a partition is waiting for the write
      * task now running on it. A long write task (a compaction round) polls
@@ -340,6 +362,54 @@ private:
         WriteRequest *tail_{nullptr};
     };
     std::unordered_map<TableIdent, PendingWriteQueue> pending_queues_;
+
+    /** A partition waiting for one of the shard's compaction rounds. */
+    struct WaitingCompact
+    {
+        TableIdent tbl_id_;
+        /** The data store shard the round was asked for. */
+        DsShardId ds_shard_id_{kUnsetDsShard};
+    };
+    /**
+     * Partitions whose internally triggered round counts against
+     * KvOptions::max_compact_concurrency: queued behind their partition's
+     * writes, or running. An entry goes stale when its round ends (finished,
+     * or refused because its data store shard is gone); ActiveCompactRounds
+     * drops the stale ones. Unused when the limit is 0.
+     */
+    std::vector<TableIdent> compact_active_;
+    /** Partitions waiting for a round, oldest first. */
+    std::deque<WaitingCompact> compact_waiting_;
+    /** The partitions in compact_waiting_, to keep each in it once. */
+    std::unordered_set<TableIdent> compact_waiting_set_;
+    /** True while StartWaitingCompacts runs, to keep it from nesting. */
+    bool starting_waiting_compacts_{false};
+
+    /**
+     * @brief Whether the embedded compaction request of a pending queue is
+     * queued or running.
+     * @param pending_q The partition's pending queue.
+     * @return true until the request is done.
+     */
+    static bool CompactPending(PendingWriteQueue &pending_q);
+    /**
+     * @brief Number of internally triggered compaction rounds that are
+     * queued or running on this shard, after dropping the ones that ended.
+     * @return The number of rounds counted against the limit.
+     */
+    size_t ActiveCompactRounds();
+    /**
+     * @brief Queue the embedded compaction request of a partition behind its
+     * pending writes and count it against the limit.
+     * @param tbl_id The partition; its pending queue must exist.
+     * @param ds_shard_id The data store shard the round runs for.
+     */
+    void QueueCompact(const TableIdent &tbl_id, DsShardId ds_shard_id);
+    /**
+     * @brief Start rounds for waiting partitions while the shard is under
+     * its limit. Called whenever a round may have ended.
+     */
+    void StartWaitingCompacts();
 
     struct PendingReopenState
     {

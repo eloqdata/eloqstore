@@ -404,17 +404,36 @@ void Shard::AddPendingCompact(const TableIdent &tbl_id)
 {
     // Send CompactRequest from internal.
     assert(!HasPendingCompact(tbl_id));
-    auto it = pending_queues_.find(tbl_id);
-    assert(it != pending_queues_.end());
-    PendingWriteQueue &pending_q = it->second;
-    CompactRequest &req = pending_q.compact_req_;
-    req.SetTableId(tbl_id);
     // A write task of this partition calls this (WriteTask::CompactIfNeeded)
     // to queue a compaction for the data store shard it runs for. Stamped
     // with that shard, the compaction runs in the shard's term and, like the
     // shard's other requests, is admitted only while the shard is attached
     // and is failed when the shard is detached.
-    req.SetDsShard(ThdDsShard());
+    const DsShardId ds_shard_id = ThdDsShard();
+    const uint32_t limit = store_->Options().max_compact_concurrency;
+    if (limit != 0 && ActiveCompactRounds() >= limit)
+    {
+        // The shard runs as many rounds as it may. The partition keeps
+        // taking writes; StartWaitingCompacts queues its round when another
+        // one ends. A partition that asks again while it waits stays where
+        // it is in the line.
+        if (compact_waiting_set_.insert(tbl_id).second)
+        {
+            compact_waiting_.push_back({tbl_id, ds_shard_id});
+        }
+        return;
+    }
+    QueueCompact(tbl_id, ds_shard_id);
+}
+
+void Shard::QueueCompact(const TableIdent &tbl_id, DsShardId ds_shard_id)
+{
+    auto it = pending_queues_.find(tbl_id);
+    assert(it != pending_queues_.end());
+    PendingWriteQueue &pending_q = it->second;
+    CompactRequest &req = pending_q.compact_req_;
+    req.SetTableId(tbl_id);
+    req.SetDsShard(ds_shard_id);
 #ifdef ELOQ_MODULE_ENABLED
     {
         std::lock_guard<bthread::Mutex> lk(req.mutex_);
@@ -424,6 +443,80 @@ void Shard::AddPendingCompact(const TableIdent &tbl_id)
     req.done_.store(false, std::memory_order_relaxed);
 #endif
     pending_q.PushBack(&req);
+    if (store_->Options().max_compact_concurrency != 0)
+    {
+        // Both callers have just dropped the stale entries, so the partition
+        // is not in the list.
+        compact_active_.push_back(tbl_id);
+    }
+}
+
+bool Shard::CompactPending(PendingWriteQueue &pending_q)
+{
+#ifdef ELOQ_MODULE_ENABLED
+    std::lock_guard<bthread::Mutex> lk(pending_q.compact_req_.mutex_);
+    return !pending_q.compact_req_.done_;
+#else
+    return !pending_q.compact_req_.done_.load(std::memory_order_relaxed);
+#endif
+}
+
+size_t Shard::ActiveCompactRounds()
+{
+    // A round is over when its request is done again or its queue, which
+    // holds the request, is gone. Looking at the requests, instead of
+    // counting rounds up and down, leaves no path on which a slot can leak:
+    // a round can end in OnTaskFinished or be refused in
+    // TryStartPendingWrite.
+    std::erase_if(compact_active_,
+                  [this](const TableIdent &tbl_id)
+                  {
+                      auto it = pending_queues_.find(tbl_id);
+                      return it == pending_queues_.end() ||
+                             !CompactPending(it->second);
+                  });
+    return compact_active_.size();
+}
+
+void Shard::StartWaitingCompacts()
+{
+    if (compact_waiting_.empty() || starting_waiting_compacts_)
+    {
+        return;
+    }
+    const auto status = store_->status_.load(std::memory_order_relaxed);
+    if (status == EloqStore::Status::Stopping ||
+        status == EloqStore::Status::Stopped)
+    {
+        // The store is shutting down and waits for the tasks that run, so no
+        // further round is started. A partition that is still over its
+        // threshold asks again at its next write.
+        compact_waiting_.clear();
+        compact_waiting_set_.clear();
+        return;
+    }
+    starting_waiting_compacts_ = true;
+    const uint32_t limit = store_->Options().max_compact_concurrency;
+    while (!compact_waiting_.empty() &&
+           (limit == 0 || ActiveCompactRounds() < limit))
+    {
+        const WaitingCompact waiting = compact_waiting_.front();
+        compact_waiting_.pop_front();
+        compact_waiting_set_.erase(waiting.tbl_id_);
+        // The partition may have no write in flight, hence no queue.
+        auto [it, inserted] = pending_queues_.try_emplace(waiting.tbl_id_);
+        (void) inserted;
+        if (CompactPending(it->second))
+        {
+            continue;
+        }
+        QueueCompact(waiting.tbl_id_, waiting.ds_shard_id_);
+        // Starts the round unless a write of the partition is running, in
+        // which case the round follows it. A round whose data store shard is
+        // gone is refused here, and the next partition gets the slot.
+        TryStartPendingWrite(waiting.tbl_id_);
+    }
+    starting_waiting_compacts_ = false;
 }
 
 bool Shard::HasWaitingWrite(const TableIdent &tbl_id) const
@@ -436,13 +529,7 @@ bool Shard::HasPendingCompact(const TableIdent &tbl_id)
 {
     auto it = pending_queues_.find(tbl_id);
     assert(it != pending_queues_.end());
-    PendingWriteQueue &pending_q = it->second;
-#ifdef ELOQ_MODULE_ENABLED
-    std::lock_guard<bthread::Mutex> lk(pending_q.compact_req_.mutex_);
-    return !pending_q.compact_req_.done_;
-#else
-    return !pending_q.compact_req_.done_.load(std::memory_order_relaxed);
-#endif
+    return CompactPending(it->second);
 }
 
 bool Shard::TryAddFileGc(const TableIdent &tbl_id)
@@ -774,6 +861,20 @@ void Shard::FailPendingRequestsOf(DsShardId ds_shard_id)
                        delayed_requests_.end(),
                        std::greater<DelayedEntry>());
     }
+
+    // Partitions of that shard waiting for a compaction round: their rounds
+    // would be refused. The rounds refused above freed their slots.
+    std::erase_if(compact_waiting_,
+                  [&](const WaitingCompact &waiting)
+                  {
+                      if (waiting.ds_shard_id_ != ds_shard_id)
+                      {
+                          return false;
+                      }
+                      compact_waiting_set_.erase(waiting.tbl_id_);
+                      return true;
+                  });
+    StartWaitingCompacts();
 }
 
 KvError Shard::EvictDsShard(DsShardId ds_shard_id)
@@ -1535,6 +1636,10 @@ void Shard::OnTaskFinished(KvTask *task)
     {
         TryDispatchPendingWrites();
     }
+    // If the task that finished was a compaction round, or a round was
+    // refused by the dispatch above, a partition waiting for a round can
+    // have one now.
+    StartWaitingCompacts();
 }
 
 #ifdef ELOQ_MODULE_ENABLED

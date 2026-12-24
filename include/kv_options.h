@@ -155,6 +155,23 @@ struct KvOptions
      */
     uint32_t max_write_concurrency = 0;
     /**
+     * @brief Maximum number of compaction rounds one shard runs at a time,
+     * counting the rounds the store starts by itself (a partition's files
+     * exceeded an amplification factor, or its value files are due for
+     * data-page GC).
+     *
+     * A partition that needs a round while its shard is at the limit keeps
+     * accepting writes and gets its round when another one ends, first come
+     * first served. With one round at a time the shard's background I/O goes
+     * to one partition, so that round is short and only that partition's
+     * writes wait for it. 0 means unlimited: every partition that needs a
+     * round starts at once, they share the device, and each holds back its
+     * partition's writes for longer.
+     *
+     * Rounds requested with a CompactRequest are not counted.
+     */
+    uint32_t max_compact_concurrency = 1;
+    /**
      * @brief Number of dedicated threads that process cloud HTTP requests.
      * Each thread runs curl's multi loop and handles a subset of shards.
      */

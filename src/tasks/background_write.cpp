@@ -690,14 +690,16 @@ KvError BackgroundWrite::DoCompactValueFiles()
     //
     // They come least live first and are collected in that order, because
     // the round may end before the last one: after each victim it gives the
-    // partition to a waiting write, provided the sealed files without the
-    // victims done so far are back at or under the trigger threshold. Until
-    // then it keeps going, write waiting or not: a round that yielded
-    // earlier would leave the partition over the threshold under a steady
-    // write load, where a write is always waiting, and fall behind. With no
-    // write waiting it collects every victim. The victims left over stay in
-    // the live table; they are collected when write commits take the
-    // partition over the threshold again.
+    // partition to a waiting write, or its place to a partition waiting for
+    // one of the shard's compaction rounds
+    // (KvOptions::max_compact_concurrency), provided the sealed files
+    // without the victims done so far are back at or under the trigger
+    // threshold. Until then it keeps going, whoever is waiting: a round that
+    // yielded earlier would leave the partition over the threshold under a
+    // steady write load, where a write is always waiting, and fall behind.
+    // With nobody waiting it collects every victim. The victims left over
+    // stay in the live table; they are collected when write commits take
+    // the partition over the threshold again.
     std::vector<FileId> victims =
         stream->SelectVictims(opts->file_amplify_factor);
     if (victims.empty())
@@ -927,10 +929,12 @@ KvError BackgroundWrite::DoCompactValueFiles()
         ++victims_done;
         excess -= stream->GcGain(victim, opts->file_amplify_factor);
         if (excess <= 0 && victims_done < victims.size() &&
-            shard->HasWaitingWrite(tbl_ident_))
+            (shard->HasWaitingWrite(tbl_ident_) || shard->HasWaitingCompact()))
         {
-            // Back under the threshold and a write is waiting: the round
-            // ends with the victims done so far.
+            // Back under the threshold, and a write of this partition is
+            // waiting or another partition is waiting for one of the shard's
+            // compaction rounds (KvOptions::max_compact_concurrency): the
+            // round ends with the victims done so far.
             break;
         }
     }

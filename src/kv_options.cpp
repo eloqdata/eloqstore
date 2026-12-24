@@ -247,6 +247,11 @@ int KvOptions::LoadFromIni(const char *path)
         max_cloud_concurrency = reader.GetUnsigned(
             sec_run, "max_cloud_concurrency", max_cloud_concurrency);
     }
+    if (reader.HasValue(sec_run, "max_compact_concurrency"))
+    {
+        max_compact_concurrency = reader.GetUnsigned(
+            sec_run, "max_compact_concurrency", max_compact_concurrency);
+    }
     if (reader.HasValue(sec_run, "max_write_concurrency"))
     {
         max_write_concurrency = reader.GetUnsigned(
@@ -437,6 +442,7 @@ bool KvOptions::operator==(const KvOptions &other) const
            reserve_space_ratio == other.reserve_space_ratio &&
            max_cloud_concurrency == other.max_cloud_concurrency &&
            max_write_concurrency == other.max_write_concurrency &&
+           max_compact_concurrency == other.max_compact_concurrency &&
            cloud_request_threads == other.cloud_request_threads &&
            standby_max_concurrency == other.standby_max_concurrency &&
            direct_io_buffer_pool_size == other.direct_io_buffer_pool_size &&

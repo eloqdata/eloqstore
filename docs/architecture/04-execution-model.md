@@ -88,6 +88,28 @@ Each `PendingWriteQueue` also embeds singleton internal requests
 partition is queued exactly like a user write and therefore serializes with
 user writes (see `AddPendingCompact` / `AddPendingTTL` / `AddPendingLocalGc`).
 
+**Compaction rounds are limited per shard.** At most
+`max_compact_concurrency` (default 1, 0 = no limit) internally triggered
+rounds are queued or running on a shard at a time. `AddPendingCompact` does
+not queue the request of a partition that asks beyond that: it puts the
+partition on `compact_waiting_`, first come first served, so the partition's
+writes are not held up while it waits. `StartWaitingCompacts`, called at the
+end of `OnTaskFinished` and of `FailPendingRequestsOf`, queues the round of
+the next waiting partition once another round has ended, creating the
+partition's pending queue if no write is in flight. Why one at a time: rounds
+that run together share the device, so each takes longer and each holds back
+its partition's writes for that long; one round finishes its work quickly and
+only one partition's writes wait (numbers in doc 11).
+
+The rounds in use are not counted up and down. `ActiveCompactRounds` looks at
+the embedded requests of the partitions it queued (`compact_active_`) and
+drops those that are done again or whose queue is gone, because a round can
+end in two places: its task finishes (`OnTaskFinished`), or the request is
+refused in `TryStartPendingWrite` when its data store shard is detached or
+has expired. A waiting entry keeps the data store shard its round was asked
+for and is stamped with it when queued; detaching a shard drops its waiting
+entries. Rounds asked for with a `CompactRequest` are not counted.
+
 `StartTask`'s epilogue (in `include/storage/shard.h`) centralizes task
 completion: abort handling, OOM retry, auto-reopen retry, `SetDone`, and
 metrics. `OnTaskFinished` releases the partition's write slot, frees the task

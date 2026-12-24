@@ -237,17 +237,31 @@ checks two things and ends there when both hold:
 - the sealed files, without the victims done so far, are back at or under
   the trigger threshold (`DataStream::AmplificationExcess` minus the
   `GcGain` of each victim done is zero or less);
-- a write is waiting for the partition (`Shard::HasWaitingWrite`).
+- somebody is waiting: a write for this partition
+  (`Shard::HasWaitingWrite`), or another partition for one of the shard's
+  compaction rounds (`Shard::HasWaitingCompact`, see below).
 
 The first condition is what keeps GC from falling behind: under a steady
 write load a write is always waiting, and a round that yielded after every
 file collected less than the writes added (measured: the store ended 53%
 larger). Least-live-first order gets under the threshold in the fewest
-files. With no write waiting the round collects every victim, as before. The
+files. With nobody waiting the round collects every victim, as before. The
 victims left over stay in the live table and need no re-queue: the partition
 is under the threshold, and the commit trigger queues the next round when
 writes take it over again. The value file is the unit here, which is one
 reason it is small (see Terms).
+
+**One round at a time per shard.** A waiting write waits for the round to
+finish its current victim, and how long that takes depends on how many rounds
+share the shard's background I/O. With `max_compact_concurrency` at its
+default of 1 (doc 04) a shard gives all of it to one partition; the other
+partitions that are due wait their turn and keep accepting writes, and the
+running round makes room for them under the rule above. Measured with 128
+partitions on 16 shards that cross the threshold in the same second, 3 KB
+values at 120,000 keys/s: without a limit a batch write waited 0.2 s for its
+partition in the worst seconds and the write rate fell to 88,000 keys/s for a
+second at a time; with one round per shard the worst second was 115,000 and
+the wait 21 ms. The rounds collected the same number of files either way.
 
 Because a round can end before it reaches a victim, the rule for a victim
 that begins in the middle of a value does not ask whether the file holding
