@@ -45,6 +45,26 @@ Responsibilities:
   `O_DIRECT`. Directory FDs and the manifest FD are cached under sentinel
   TypedFileIds. `LruFD::Ref` is the RAII reference; eviction skips referenced
   FDs.
+- **File creation and preallocation** — a data, value or segment file is
+  created only by `CreateFile`: `OpenOrCreateFD` opens these files without
+  `O_CREAT` and falls back to `CreateFile` on `ENOENT` (in cloud mode
+  `OpenFile` answers `ENOENT` for a new file without asking the object
+  store). `CreateFile` preallocates the file with `fallocate`, to the full
+  file size: segment files always, data and value files in append mode. An
+  append then fills space the file already has. An append that extends a
+  file is an extending direct write, for which ext4 holds the file's lock
+  until the device has finished, and a read of the same file waits behind it
+  (measured by stalling writes only, for 0.5 s: reads of files being appended
+  took up to 435 ms without preallocation, and none waited with it).
+- **Appends go to io_uring's workers** — writes to data and value files in
+  append mode carry `IOSQE_ASYNC` (`AppendsToPreallocated`). io_uring tries a
+  write into preallocated space on the submitting thread, and there it can
+  wait inside the file system: ext4 journals the file's timestamp update and
+  waits while that buffer is being committed, which on the shard thread
+  holds up every request of the shard (measured: 100 loop passes of 2 to
+  30 ms in 65 s; with the workers, none). Extending appends were always run
+  by the workers, so the threading is what it was. Segment writes are not
+  changed.
 - **Manifest ops** — `AppendManifest`, `SwitchManifest` (write temp +
   rename), `GetManifest` (buffered reader), archive/branch-manifest
   create/delete, `DropManifest`.

@@ -984,10 +984,41 @@ public:
     virtual int WriteSnapshot(LruFD::Ref dir_fd,
                               std::string_view name,
                               std::string_view content);
+    /**
+     * @brief Create a data, value or segment file and preallocate it where
+     * it will be appended to (segment files always; data and value files in
+     * append mode): its blocks are reserved and its length is the full file
+     * size from the start. Every new file of these kinds is created here;
+     * OpenOrCreateFD never creates one by opening it.
+     *
+     * Appends then fill space the file already has. Without preallocation
+     * each append extends the file, and for an extending direct write the
+     * kernel (ext4) holds the file's lock until the device has finished, so
+     * a read of that file waits for the write.
+     * @param dir_fd The partition directory; marked dirty.
+     * @param file_id The file to create.
+     * @param branch_name Branch of the file name.
+     * @param term Term of the file name.
+     * @return The file descriptor, or a negative errno.
+     */
     virtual int CreateFile(LruFD::Ref dir_fd,
                            TypedFileId file_id,
                            std::string_view branch_name,
                            uint64_t term);
+    /**
+     * @brief Whether writes to a file are appends into preallocated space
+     * that are handed to io_uring's worker threads (IOSQE_ASYNC).
+     *
+     * io_uring tries such a write on the submitting thread first, and there
+     * the write can wait inside the file system: ext4 journals the file's
+     * timestamp update and waits when that buffer is being committed. On the
+     * shard thread this holds up every request of the shard. A worker thread
+     * may wait. Appends that extend a file were always run by the workers, so
+     * this keeps the threading the store had before files were preallocated.
+     * @param file_id The file written to.
+     * @return true for data and value files in append mode.
+     */
+    bool AppendsToPreallocated(TypedFileId file_id) const;
     virtual int OpenFile(const TableIdent &tbl_id,
                          TypedFileId file_id,
                          uint64_t flags,

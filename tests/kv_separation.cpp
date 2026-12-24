@@ -70,14 +70,16 @@ void RequireFileSizes(const eloqstore::KvOptions &opts,
                 continue;
             }
             const std::string name = entry.path().filename().string();
+            // Every file is preallocated when it is created, so its length
+            // is the full size of its kind whatever has been written to it.
             if (name.rfind("value_", 0) == 0)
             {
-                REQUIRE(entry.file_size() <= opts.ValueFileSize());
+                REQUIRE(entry.file_size() == opts.ValueFileSize());
                 ++value_files;
             }
             else if (name.rfind("data_", 0) == 0)
             {
-                REQUIRE(entry.file_size() <= opts.DataFileSize());
+                REQUIRE(entry.file_size() == opts.DataFileSize());
                 ++data_files;
             }
         }

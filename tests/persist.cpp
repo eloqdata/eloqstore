@@ -40,6 +40,38 @@ TEST_CASE("simple persist", "[persist]")
     verify.WriteRnd(0, 200);
 }
 
+TEST_CASE("append mode preallocates every data file", "[persist]")
+{
+    // 1 MiB data files. The first file of a partition and the ones after it
+    // must be created the same way: at full length, so that appends never
+    // extend a file.
+    eloqstore::EloqStore *store = InitStore(append_opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetValueSize(1000);
+    size_t data_files = 0;
+    for (int round = 0; round < 50 && data_files < 4; ++round)
+    {
+        verify.Upsert(round * 1000, round * 1000 + 1000);
+        data_files = 0;
+        for (const auto &entry : std::filesystem::recursive_directory_iterator(
+                 append_opts.store_path[0]))
+        {
+            if (entry.is_regular_file() &&
+                entry.path().filename().string().rfind("data_", 0) == 0)
+            {
+                REQUIRE(entry.file_size() == append_opts.DataFileSize());
+                ++data_files;
+            }
+        }
+    }
+    REQUIRE(data_files >= 4);
+    verify.Validate();
+    store->Stop();
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) ==
+            eloqstore::KvError::NoError);
+    verify.Validate();
+}
+
 TEST_CASE("complex persist", "[persist]")
 {
     eloqstore::EloqStore *store = InitStore(default_opts);

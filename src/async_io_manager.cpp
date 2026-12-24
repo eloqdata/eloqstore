@@ -1095,6 +1095,10 @@ KvError IouringMgr::WritePageTo(const TableIdent &tbl_id,
     {
         sqe->flags |= IOSQE_FIXED_FILE;
     }
+    if (AppendsToPreallocated(file_key))
+    {
+        sqe->flags |= IOSQE_ASYNC;
+    }
 
     char *ptr = req->PagePtr();
     if (VarPageRegistered(req->page_))
@@ -1400,6 +1404,10 @@ KvError IouringMgr::SubmitMergedWrite(const TableIdent &tbl_id,
     if (registered)
     {
         sqe->flags |= IOSQE_FIXED_FILE;
+    }
+    if (AppendsToPreallocated(file_id))
+    {
+        sqe->flags |= IOSQE_ASYNC;
     }
     if (use_fixed)
     {
@@ -1840,9 +1848,19 @@ std::pair<IouringMgr::LruFD::Ref, KvError> IouringMgr::OpenOrCreateFD(
     }
     else
     {
+        // A data, value or segment file is never created by this open: a
+        // missing one is created by CreateFile below, which preallocates it
+        // where appends go to it. Opened with O_CREAT here, the file would
+        // exist after this call, CreateFile would be skipped, and every
+        // append would extend the file. An extending direct write holds the
+        // file's lock in the kernel until the device has finished, and reads
+        // of that file wait for it.
+        const bool create_here =
+            create && file_id.value_ >= TypedFileId::kMinReserved;
         uint64_t flags =
-            O_RDWR | (direct ? O_DIRECT : 0) | (create ? O_CREAT : 0);
-        uint64_t mode = create ? 0644 : 0;
+            O_RDWR | (direct ? O_DIRECT : 0) | (create_here ? O_CREAT : 0);
+        // openat2 rejects a mode without O_CREAT.
+        uint64_t mode = create_here ? 0644 : 0;
         fd = OpenFile(
             tbl_id, file_id, flags, mode, branch_name, term, skip_cloud_lookup);
         if (fd == -ENOENT && create)
@@ -2265,6 +2283,16 @@ int IouringMgr::MakeDir(FdIdx dir_fd, const char *path)
         return res;
     }
     return OpenAt(dir_fd, path, oflags_dir, 0, false);
+}
+
+bool IouringMgr::AppendsToPreallocated(TypedFileId file_id) const
+{
+    // The files CreateFile preallocates for appending: data and value files
+    // in append mode. Segment files are preallocated too, but their writes
+    // are left as they were.
+    return options_->data_append_mode &&
+           file_id.value_ < TypedFileId::kMinReserved &&
+           !file_id.IsSegmentFile();
 }
 
 int IouringMgr::CreateFile(LruFD::Ref dir_fd,
