@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1124,5 +1126,108 @@ TEST_CASE("EloqStore persists large values across restart",
         harness.AssertFreePoolRestored();
     }
 
+    CleanupStore(opts);
+}
+
+namespace
+{
+/**
+ * @brief Take every free segment out of a registered memory.
+ * @param mem The memory.
+ * @return The segments taken, as (pointer, chunk index) pairs for Recycle.
+ */
+std::vector<std::pair<char *, uint32_t>> TakeAllSegments(
+    eloqstore::GlobalRegisteredMemory &mem)
+{
+    std::vector<std::pair<char *, uint32_t>> taken;
+    while (mem.FreeSegments() > 0)
+    {
+        taken.push_back(mem.GetSegment([]() {}));
+    }
+    return taken;
+}
+
+/**
+ * @brief Wait for an asynchronous request to finish, up to a time limit.
+ * @param req The request.
+ * @param limit The longest to wait.
+ * @return Whether the request finished within the limit.
+ */
+bool WaitDone(const eloqstore::KvRequest &req, std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!req.IsDone())
+    {
+        if (std::chrono::steady_clock::now() > deadline)
+        {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+}  // namespace
+
+TEST_CASE("EloqStore large-value read waits for a free segment and resumes",
+          "[large-value-e2e]")
+{
+    // A small pool, so that a test can hold all of it: 8 segments.
+    const uint32_t seg = kDefaultSegmentSize;
+    LargeValueHarness harness(1, seg, size_t{8} * seg, size_t{8} * seg);
+    eloqstore::KvOptions opts = MakeOpts(harness);
+    eloqstore::EloqStore *store = InitStore(opts);
+    harness.BindStore(store);
+    eloqstore::GlobalRegisteredMemory *mem = harness.Memory(0);
+
+    eloqstore::TableIdent tbl{"wait", 0};
+    const size_t size = size_t{2} * seg + 100;  // three segments
+    WriteLarge(store, harness, tbl, "k", size, 0x77);
+    harness.AssertFreePoolRestored();
+
+    // A point read and a floor both read a very large value into segments
+    // of the registered memory.
+    for (bool floor : {false, true})
+    {
+        INFO("floor=" << floor);
+        // With no segment free the read has to wait for one.
+        std::vector<std::pair<char *, uint32_t>> taken = TakeAllSegments(*mem);
+        REQUIRE(mem->FreeSegments() == 0);
+
+        eloqstore::ReadRequest read_req;
+        eloqstore::FloorRequest floor_req;
+        eloqstore::KvRequest *req = nullptr;
+        eloqstore::IoStringBuffer *dest = nullptr;
+        if (floor)
+        {
+            floor_req.SetArgs(tbl, "k");
+            dest = &floor_req.large_value_;
+            req = &floor_req;
+        }
+        else
+        {
+            read_req.SetArgs(tbl, "k");
+            read_req.large_value_dest_.emplace<eloqstore::IoStringBuffer>();
+            dest = &std::get<eloqstore::IoStringBuffer>(
+                read_req.large_value_dest_);
+            req = &read_req;
+        }
+        REQUIRE(store->ExecAsyn(req));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        REQUIRE_FALSE(req->IsDone());
+
+        // The segments come back. The read was waiting for them: it takes
+        // what it needs and finishes.
+        for (const auto &[ptr, chunk] : taken)
+        {
+            mem->Recycle(ptr, chunk);
+        }
+        REQUIRE(WaitDone(*req, std::chrono::seconds(10)));
+        REQUIRE(req->Error() == eloqstore::KvError::NoError);
+        REQUIRE(harness.VerifyLargeValue(*dest, size, 0x77));
+        dest->Recycle(mem, harness.RegBase(0));
+        harness.AssertFreePoolRestored();
+    }
+
+    store->Stop();
     CleanupStore(opts);
 }

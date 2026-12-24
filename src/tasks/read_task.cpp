@@ -121,7 +121,10 @@ KvError ReadTask::Read(const TableIdent &tbl_id,
             }
             if (iter.Kind() == ValueKind::VeryLarge && large_value != nullptr)
             {
-                auto yield_fn = [this]() { Yield(); };
+                // Waiting for a free segment must leave the task on a ready
+                // queue: Yield() alone only switches away, and nothing
+                // would resume the read.
+                auto yield_fn = [this]() { YieldToLowPQ(); };
                 return GetLargeValue(tbl_id,
                                      seg_mapping,
                                      iter.Value(),
@@ -272,7 +275,8 @@ KvError ReadTask::Floor(const TableIdent &tbl_id,
     CHECK_KV_ERR(fetch_err);
     if (iter.Kind() == ValueKind::VeryLarge && large_value != nullptr)
     {
-        auto yield_fn = [this]() { Yield(); };
+        // As in Read: the wait for a free segment has to re-queue the task.
+        auto yield_fn = [this]() { YieldToLowPQ(); };
         KvError large_err = GetLargeValue(tbl_id,
                                           seg_mapping_ref.Get(),
                                           iter.Value(),

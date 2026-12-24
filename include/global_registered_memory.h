@@ -110,6 +110,9 @@ public:
      *
      * @tparam YieldFunc A callable that yields the current coroutine.
      * @param yield The yield function to call when no segment is available.
+     *        It must arrange for the coroutine to run again (in a store
+     *        task: KvTask::YieldToLowPQ, not KvTask::Yield), because this
+     *        function only retries after it returns.
      * @return A pair of (segment pointer, chunk index within chunks_). The
      *         caller computes the io_uring buffer index by adding its own
      *         registered buffer start index.
