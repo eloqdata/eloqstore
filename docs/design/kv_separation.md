@@ -584,10 +584,11 @@ move between key pages.
    one read, and seek the key in it with `DataPageIter`. No mapping lookup is
    involved.
    Data pages of a separated partition are not cached, so this is always a
-   storage read. For an overflow entry the read also covers the continuation
-   pages. `entry_size` gives their number, so the data page and they are read
-   as one range of the data stream (see
-   [Range reads of the data stream](#range-reads-of-the-data-stream)).
+   storage read. For an overflow entry the continuation pages are read next,
+   in a second read: `entry_size` gives their number and they sit at the
+   positions after the data page, so they are one range of the data stream
+   (see [Range reads of the data stream](#range-reads-of-the-data-stream)).
+   The data page is read on its own first, as one page.
 4. Resolve the value, decompressing it if needed, as today. An overflow value
    is assembled from its data-page entry and its continuation pages in order,
    after checking that each continuation page names this data page.
@@ -623,11 +624,17 @@ position, into one buffer.
   the value. An overflow value is assembled piece by piece.
 - Each page in the buffer is verified by its checksum, and a continuation page
   also by its `head_fp`.
+- The buffer is page-aligned memory of the caller, as direct I/O needs, and
+  is not registered with io_uring: the requests are plain reads on
+  registered file descriptors. A point read allocates the buffer for the
+  continuation pages for the call; a scan and a GC task keep theirs for
+  their lifetime.
 
 It has four users:
 
 - **Point reads.** A data page is a range of one page. An overflow value is
-  the range of its data page and continuation pages.
+  two ranges, read one after the other: its data page, then its continuation
+  pages.
 - **Scans.** The data page positions collected from a run of key entries are
   sorted, and adjacent positions are merged into ranges. Right after a bulk
   load most of them merge. The ranges of one run are read with all their
