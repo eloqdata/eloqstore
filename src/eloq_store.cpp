@@ -2789,6 +2789,32 @@ size_t EloqStore::DataCacheMisses() const
     return total;
 }
 
+size_t EloqStore::KeyPagesMerged() const
+{
+    size_t total = 0;
+    for (const auto &shard : shards_)
+    {
+        if (shard != nullptr)
+        {
+            total += shard->IndexManager()->KeyPagesMerged();
+        }
+    }
+    return total;
+}
+
+size_t EloqStore::KeyPagesEvened() const
+{
+    size_t total = 0;
+    for (const auto &shard : shards_)
+    {
+        if (shard != nullptr)
+        {
+            total += shard->IndexManager()->KeyPagesEvened();
+        }
+    }
+    return total;
+}
+
 void EloqStore::ResetDataCacheCounters()
 {
     for (const auto &shard : shards_)

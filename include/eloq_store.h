@@ -1126,6 +1126,19 @@ public:
     size_t DataCacheMisses() const;
     void ResetDataCacheCounters();
 
+    /**
+     * @brief Number of short key pages merged into their left neighbour and
+     * removed, summed over all shards (separated layout).
+     * @return The count since the store started.
+     */
+    size_t KeyPagesMerged() const;
+    /**
+     * @brief Number of short key pages that took entries from a long left
+     * neighbour, summed over all shards (separated layout).
+     * @return The count since the store started.
+     */
+    size_t KeyPagesEvened() const;
+
     /** @return The default data store shard's term (see DefaultDsShard). */
     uint64_t Term() const
     {

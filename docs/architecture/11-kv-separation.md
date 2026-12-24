@@ -154,6 +154,45 @@ differs:
   is the exception: `MakeCowRoot` gives the task one snapshot as both mappings
   and no reader is on it, so `SupersedeCachedPage` reclaims right away.
 
+### Short key pages
+
+A classic leaf is removed only when it has no entry left. A key page holds a
+hundred entries or more, so deletes and expiries spread over the key space
+would leave many short pages and almost no empty ones. A key page that a
+batch leaves shorter than a quarter of the page size is therefore combined
+with its left neighbour (`BatchWriteTask::CombineWithLeftPage`, called by
+`FinishDataPage` for the page that replaces a leaf the batch did not split):
+
+- **Merge.** If both fit in three quarters of a page, the regions of both
+  are copied into one page with the left neighbour's id, and the short page
+  leaves the tree the way an empty leaf does (`LeafLinkDelete`, `FreePage`,
+  a deletion queued for the parent).
+- **Even out.** If the left neighbour is longer than three quarters,
+  `Redistribute` moves its last regions into the short page. The short page
+  gets a new separator, the shortest key between the two pages; in the
+  parent's change list it is inserted before the deletions already queued
+  for pages the batch removed between the two, to keep the list in key
+  order.
+- **Otherwise** the page is written as it is.
+
+Invariants:
+
+- **Same parent only.** Entries move only between children of the index page
+  on top of the stack, because the bound between two index pages is a
+  separator in an upper level. The test is by key: the left neighbour's
+  first key must not be below `LeftBound(false)`. A page's own separator
+  being non-empty does not prove it: the batch may have removed every child
+  before it.
+- **The left neighbour is rewritten only if it changes.** When the batch has
+  not touched it, it is looked at through the cache (`LoadDataPage`) and
+  copied into `leaf_triple_[0]` only when one of the two cases applies.
+- **Scope.** `merge_short_pages_` is set by `ApplyBatch` for the main tree of
+  a separated partition: user batches, `CleanExpiredKeys` and GC relocation
+  batches. The TTL tree, classic partitions and the page cut by a partial
+  truncate keep the classic rule. Index pages are never merged.
+
+`EloqStore::KeyPagesMerged()` and `KeyPagesEvened()` count the two outcomes.
+
 ## Read path
 
 `ResolveValueOrMetadata` gets `separated` from the caller. For a pointer it

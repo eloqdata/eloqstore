@@ -50,7 +50,61 @@ protected:
                            std::string idx_page_key,
                            PageId page_id,
                            bool split);
-    KvError FinishDataPage(std::string page_key, PageId page_id);
+    /**
+     * @brief Finish the page in data_page_builder_ and pass it to the leaf
+     * link list.
+     *
+     * A page that carries the id of the leaf being rewritten replaces that
+     * leaf. A page with no id is a further page of a split: it gets a new
+     * id, is linked after the page before it and is added to the parent.
+     *
+     * @param page_key Separator of the page in its parent.
+     * @param page_id Id of the leaf this page replaces, or MaxPageId for a
+     * further page of a split.
+     * @param whole_leaf Whether the page is all that is left of the leaf
+     * being rewritten, that is, the leaf was not split. Only such a page is
+     * combined with its left neighbour when it is short (see
+     * CombineWithLeftPage).
+     */
+    KvError FinishDataPage(std::string page_key,
+                           PageId page_id,
+                           bool whole_leaf = false);
+
+    /**
+     * @brief Combine a key page that the batch left short with its left
+     * neighbour (separated layout).
+     *
+     * Called for a rewritten page shorter than a quarter of the page size.
+     * The left neighbour is the page before the leaf being rewritten
+     * (applying_page_) in the link list. Then:
+     *  - if both fit in three quarters of a page, the page's entries move
+     *    into the left neighbour and the page is removed from the tree, the
+     *    way a page with no entries is;
+     *  - if the left neighbour is longer than three quarters, entries move
+     *    from it into the page until the two are about equal, and the page's
+     *    separator in the parent is replaced;
+     *  - otherwise nothing changes.
+     *
+     * Nothing changes either when the left neighbour is not a child of the
+     * index page on top of the stack: moving entries between children of
+     * different index pages would need a separator in an upper level to
+     * change.
+     *
+     * The left neighbour is read from the cache when the batch has not
+     * touched it, and it is rewritten only if it changes.
+     *
+     * @param[in,out] page The rewritten page: its new contents and the id of
+     * the leaf it replaces; its links are not set yet. When the two pages
+     * are evened out it receives the entries moved from the left neighbour.
+     * @param page_key Separator of the page in its parent.
+     * @param[out] removed Whether the page's entries moved into the left
+     * neighbour and the page was removed. The caller must not write @p page
+     * then.
+     * @return The error of reading a neighbour, or KvError::NoError.
+     */
+    KvError CombineWithLeftPage(DataPage &page,
+                                const std::string &page_key,
+                                bool &removed);
 
     /**
      * @brief Balance two adjacent data pages by transferring data regions from
@@ -125,6 +179,16 @@ protected:
      * it is.
      */
     bool relocating_{false};
+    /**
+     * @brief Whether a leaf that the batch leaves short is combined with its
+     * left neighbour (see CombineWithLeftPage).
+     *
+     * Set by ApplyBatch for each tree it applies a batch to: true for the
+     * main tree of a partition in the separated layout, whose leaves are key
+     * pages. The TTL tree and the classic layout keep the classic rule, by
+     * which a leaf is removed only when it has no entry left.
+     */
+    bool merge_short_pages_{false};
     std::string overflow_ptrs_;
 
     /**

@@ -484,6 +484,47 @@ short key pages waste cache memory. Key pages therefore merge:
 - Only pages a batch rewrites are checked. Nothing sweeps the tree looking for
   short pages.
 
+As implemented (`BatchWriteTask::CombineWithLeftPage`, called from
+`FinishDataPage`):
+
+- **Which pages.** The page that replaces a leaf the batch did not split, in
+  any batch applied to the main tree: a user batch, the deletes of
+  `CleanExpiredKeys`, and a relocation batch of data-page GC. Not checked:
+  the page a partial truncate cuts, which does not go through the leaf merge;
+  the leaves of the TTL tree, which empty from the left as time passes; and
+  classic partitions.
+- **The left neighbour** is the page before the leaf in the link list. When
+  the batch has touched it, it is the unwritten page the task holds
+  (`leaf_triple_[0]`). When it has not, the task looks at it in the cache
+  first and takes a copy to rewrite only if the rule applies, so a short
+  page with a neighbour of the wrong length costs a cache lookup and no
+  write. If the neighbour is not cached, the lookup is a storage read.
+- **The same-parent test is by key.** The left neighbour is a child of the
+  index page on top of the stack exactly when its first key is not below
+  that index page's left bound (`LeftBound(false)`). Looking at the page's
+  own separator is not enough: a page with a separator of its own is not the
+  first child in the old index page, but the batch may have removed every
+  child before it, and then its left neighbour is under the index page
+  before.
+- **Merging** copies the regions of both pages into one page that keeps the
+  left neighbour's id, separator and previous link. The short page then
+  leaves the tree by the steps of an empty page: unlinked, freed, and
+  deleted from the parent.
+- **Evening out** is `Redistribute`, the function the split path uses. The
+  short page's new separator is the shortest key above the last entry left
+  in the neighbour and not above the page's new first entry. It replaces
+  the old separator in the parent with an insertion and a deletion. The
+  insertion sorts below the deletions the batch has already queued for
+  pages it removed between the two, so it is placed before them: the
+  parent's changes are applied as one merge in key order.
+- **Counters.** `EloqStore::KeyPagesMerged()` and `KeyPagesEvened()` count
+  the two outcomes over all shards since the store started.
+- **Measured** (`tests/kv_separation.cpp`, 4 KiB pages, 7-byte keys, 482
+  entries in a full key page). A partition of 40,000 keys loaded in key
+  order has 78 key pages. One batch then deletes nine keys in ten, spread
+  evenly: 65 pages merge and 13 are left. Without the rule all 78 would
+  stay, at a tenth of their size.
+
 The restriction to one parent is what keeps the rule local. The left
 neighbour is found through the previous-page link, and the link crosses
 index-page boundaries:
@@ -513,9 +554,15 @@ batch is rewriting anyway. The left neighbour is also still in the task's
 hands: the leaf path holds the previous leaf unwritten while it finishes the
 current one (`leaf_triple_`), or loads it if the batch did not touch it.
 
-The cost is that at most one key page per index page can stay short. Removing
-an empty page needs no such care and is not restricted: a separator that is
-lower than the first key under it is still correct.
+What stays short. A short key page is left as it is in two cases: it is the
+first child of its index page, or its left neighbour is between about half
+and three quarters of a page, too long to take its entries and not long
+enough to give any. The page is checked again each time a batch rewrites
+it, and the page after it merges into it when that page is rewritten short.
+Index pages are not merged, in either layout: one that loses children stays
+until it has none. Removing an empty page needs no such care and is not
+restricted: a separator that is lower than the first key under it is still
+correct.
 
 Links are logical page ids, so a neighbour is rewritten only when a page is
 added or removed, not each time a page's contents change. The neighbours are
@@ -1841,13 +1888,15 @@ stores:
 - The options in the bindings: `kv_separation`, `value_pages_per_file_shift`
   and `max_compact_concurrency` in the C API, the Rust SDK and the Python
   SDK.
+- The key-page merge rule: a key page that a batch leaves shorter than a
+  quarter of a page merges into its left neighbour or takes entries from
+  it, under one index page.
 
 Not in the code yet:
 
 - Standby replication of value files. The option is refused with a standby
   until then.
 - The prefix-read counters of cloud mode, with the other metrics below.
-- The key-page merge rule for short pages.
 - The metrics under [Observability](#observability). The benchmark tree
   (`eloqstore_qos_kvsep`) has counters for device I/O by issuer, GC work and
   scheduling, written for the benchmark and not ported.

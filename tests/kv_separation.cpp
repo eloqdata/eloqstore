@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1191,4 +1192,525 @@ TEST_CASE("kv separation: which store modes take the option", "[kv_separation]")
     REQUIRE(EloqStore::ValidateOptions(opts));
     opts.direct_io_buffer_pool_size = 2;
     REQUIRE_FALSE(EloqStore::ValidateOptions(opts));
+}
+
+namespace
+{
+/**
+ * @brief Delete, in one batch, the keys of a range that a predicate picks.
+ *
+ * The batch goes through the verifier, so its expected contents follow.
+ *
+ * @param verify The verifier of the partition.
+ * @param begin First key number of the range.
+ * @param end One past the last key number of the range.
+ * @param key_len Key length the verifier was built with.
+ * @param[in,out] ts Timestamp of the deletes; must be above the timestamp of
+ * every entry written so far. The verifier continues from the timestamp
+ * after it, one per write, and @p ts is advanced far beyond that for the
+ * next call.
+ * @param pred Called with a key number; true to delete the key.
+ */
+template <typename Pred>
+void DeleteWhere(MapVerifier &verify,
+                 uint64_t begin,
+                 uint64_t end,
+                 uint16_t key_len,
+                 uint64_t &ts,
+                 Pred pred)
+{
+    std::vector<eloqstore::WriteDataEntry> entries;
+    for (uint64_t key = begin; key < end; ++key)
+    {
+        if (pred(key))
+        {
+            entries.emplace_back(test_util::Key(key, key_len),
+                                 "",
+                                 ts,
+                                 eloqstore::WriteOp::Delete);
+        }
+    }
+    eloqstore::BatchWriteRequest req;
+    req.SetArgs(test_tbl_id, std::move(entries));
+    verify.ExecWrite(&req);
+    verify.SetTimestamp(ts + 1);
+    ts += 1 << 20;
+}
+
+/**
+ * @brief Read every key the verifier expects with a point read.
+ *
+ * A point read goes down the index, so it fails for an entry that sits in a
+ * key page the separators do not lead to. A scan follows the links between
+ * key pages and would still find it. MapVerifier::Read is not used: it takes
+ * a missing key for an expired one.
+ *
+ * @param store The store.
+ * @param verify The verifier of the partition; none of its entries may have
+ * expired.
+ */
+void RequirePointReads(eloqstore::EloqStore *store, const MapVerifier &verify)
+{
+    size_t missing = 0;
+    size_t wrong = 0;
+    std::string first_bad;
+    for (const auto &[key, entry] : verify.DataSet())
+    {
+        eloqstore::ReadRequest req;
+        req.SetArgs(test_tbl_id, std::string_view(key));
+        store->ExecSync(&req);
+        if (req.Error() != KvError::NoError)
+        {
+            ++missing;
+        }
+        else if (req.value_ != entry.value_ || req.ts_ != entry.timestamp_)
+        {
+            ++wrong;
+        }
+        else
+        {
+            continue;
+        }
+        if (first_bad.empty())
+        {
+            first_bad = key;
+        }
+    }
+    INFO("first key read wrongly: " << first_bad);
+    REQUIRE(missing == 0);
+    REQUIRE(wrong == 0);
+}
+
+/**
+ * @brief Ask for the floor of key numbers of a range and compare each answer
+ * with the verifier's expected contents.
+ *
+ * A floor that lands on a key page with no entry at or below the key goes to
+ * the page before it, so it checks the links and the separators together.
+ *
+ * @param store The store.
+ * @param verify The verifier of the partition; none of its entries may have
+ * expired.
+ * @param key_len Key length the verifier was built with.
+ * @param begin First key number.
+ * @param end One past the last key number.
+ * @param step Distance between the key numbers asked for.
+ */
+void RequireFloors(eloqstore::EloqStore *store,
+                   const MapVerifier &verify,
+                   uint16_t key_len,
+                   uint64_t begin,
+                   uint64_t end,
+                   uint64_t step)
+{
+    const auto &expected = verify.DataSet();
+    size_t wrong = 0;
+    std::string first_bad;
+    for (uint64_t num = begin; num < end; num += step)
+    {
+        const std::string key = test_util::Key(num, key_len);
+        eloqstore::FloorRequest req;
+        req.SetArgs(test_tbl_id, std::string_view(key));
+        store->ExecSync(&req);
+        auto it = expected.upper_bound(key);
+        bool ok;
+        if (it == expected.begin())
+        {
+            ok = req.Error() == KvError::NotFound;
+        }
+        else
+        {
+            --it;
+            ok = req.Error() == KvError::NoError &&
+                 req.floor_key_ == it->first && req.value_ == it->second.value_;
+        }
+        if (!ok)
+        {
+            ++wrong;
+            if (first_bad.empty())
+            {
+                first_bad = key;
+            }
+        }
+    }
+    INFO("first key with a wrong floor: " << first_bad);
+    REQUIRE(wrong == 0);
+}
+}  // namespace
+
+namespace
+{
+/**
+ * @brief Count the key pages of the test partition.
+ *
+ * A scan of a separated partition takes each key page it walks from the
+ * page cache with one lookup, and reads data pages another way, so the
+ * lookups of one scan over the whole key space are the key pages.
+ *
+ * @param store The store.
+ * @param verify The verifier of the partition; the scan is checked against
+ * its expected contents.
+ * @param keys One past the largest key number written.
+ * @return Number of key pages the scan walked.
+ */
+size_t CountKeyPages(eloqstore::EloqStore *store,
+                     MapVerifier &verify,
+                     uint64_t keys)
+{
+    store->ResetDataCacheCounters();
+    verify.Scan(0, keys);
+    return store->DataCacheHits() + store->DataCacheMisses();
+}
+}  // namespace
+
+TEST_CASE("kv separation: short key pages merge into their left neighbour",
+          "[kv_separation][merge]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+    const uint16_t key_len = 7;
+    const uint64_t keys = 40000;
+    uint64_t ts = 1 << 20;
+
+    // Loaded in key order, every key page but the last is full. Nothing is
+    // short, so nothing merges.
+    verify.Upsert(0, keys);
+    REQUIRE(store->KeyPagesMerged() == 0);
+    REQUIRE(store->KeyPagesEvened() == 0);
+    const size_t pages_loaded = CountKeyPages(store, verify, keys);
+
+    // One key in ten is left, all over the key space. Every key page ends up
+    // at about a tenth of its size and none is empty: without the rule the
+    // tree would keep every page. With it they merge in runs of six or
+    // seven, until a page is three quarters full.
+    DeleteWhere(verify,
+                0,
+                keys,
+                key_len,
+                ts,
+                [](uint64_t key) { return key % 10 != 0; });
+    const size_t merged = store->KeyPagesMerged();
+    const size_t pages_thinned = CountKeyPages(store, verify, keys);
+    INFO("key pages: " << pages_loaded << " after the load, " << pages_thinned
+                       << " after the thinning; merged " << merged);
+    REQUIRE(pages_loaded >= 40);
+    REQUIRE(pages_thinned * 3 <= pages_loaded);
+    REQUIRE(merged * 2 >= pages_loaded);
+    verify.Validate();
+    RequirePointReads(store, verify);
+    RequireFloors(store, verify, key_len, 0, keys + 20, 3);
+
+    // The merged pages take new entries and split again like any other.
+    verify.Upsert(5000, 15000);
+    verify.Validate();
+    RequirePointReads(store, verify);
+
+    // A relocation batch of data-page GC rewrites key pages too, and the
+    // tree that comes back after a restart is the merged one.
+    DeleteWhere(verify,
+                0,
+                keys,
+                key_len,
+                ts,
+                [](uint64_t key) { return key % 7 != 0; });
+    RunCompact(store, test_tbl_id);
+    verify.Validate();
+    Restart(store);
+    verify.Validate();
+    RequirePointReads(store, verify);
+    RequireFloors(store, verify, key_len, 0, keys + 20, 7);
+
+    // Down to nothing and back.
+    verify.Delete(0, keys);
+    verify.Validate();
+    verify.Upsert(100, 3000);
+    verify.Validate();
+    RequirePointReads(store, verify);
+}
+
+TEST_CASE(
+    "kv separation: a short key page takes entries from a long left "
+    "neighbour",
+    "[kv_separation][merge]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+    const uint16_t key_len = 7;
+    const uint64_t keys = 150000;
+    uint64_t ts = 1 << 20;
+
+    // Loaded in key order, every key page is full and they all hold about
+    // the same number of entries.
+    verify.Upsert(0, keys);
+    const size_t pages = CountKeyPages(store, verify, keys);
+    REQUIRE(pages >= 100);
+    const uint64_t per_page = keys / pages;
+
+    // Runs of consecutive keys are deleted, with at least one untouched full
+    // page between two runs.
+    //  - A run of nine tenths of a page that starts in the first quarter of
+    //    a page, or ends in the last quarter of the next, leaves one short
+    //    page next to a full one: the short page takes entries from it.
+    //  - A run of 1.9 pages that starts in the last tenth of a page barely
+    //    touches that page, empties the next and leaves a few entries of the
+    //    third. The third page takes entries from the first, and its new
+    //    separator sorts below the separator of the emptied page, whose
+    //    removal is already queued for the parent.
+    // Where a key page starts is known only roughly, so each length is tried
+    // at 32 starting points, a sixteenth of a page further into a page each
+    // time. Every other run is a batch of its own; the rest go into one
+    // batch, in which the parent takes the changes of all of them together.
+    std::vector<std::pair<uint64_t, uint64_t>> together;
+    size_t runs = 0;
+    uint64_t start = 2 * per_page;
+    for (uint64_t tenths : {9, 19})
+    {
+        const uint64_t len = per_page * tenths / 10;
+        const uint64_t gap = (tenths == 9 ? 3 : 4) * per_page + per_page / 16;
+        for (int phase = 0; phase < 32; ++phase)
+        {
+            REQUIRE(start + len + 2 * per_page < keys);
+            if (phase % 2 == 0)
+            {
+                verify.Delete(start, start + len);
+            }
+            else
+            {
+                together.emplace_back(start, start + len);
+            }
+            ++runs;
+            start += gap;
+        }
+    }
+    const size_t evened_alone = store->KeyPagesEvened();
+    DeleteWhere(verify,
+                0,
+                keys,
+                key_len,
+                ts,
+                [&together](uint64_t key)
+                {
+                    for (const auto &[begin, end] : together)
+                    {
+                        if (key >= begin && key < end)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+    const size_t evened_together = store->KeyPagesEvened() - evened_alone;
+    INFO("entries per key page: "
+         << per_page << ", runs: " << runs
+         << ", key pages evened: " << evened_alone
+         << " by the runs in their own batch, " << evened_together
+         << " by the runs in one batch; merged " << store->KeyPagesMerged());
+    // Of 32 runs each way: about four starting points in ten of the first
+    // length, and at least one in eight of the second.
+    REQUIRE(evened_alone >= 6);
+    REQUIRE(evened_together >= 6);
+    verify.Validate();
+    RequirePointReads(store, verify);
+    RequireFloors(store, verify, key_len, 0, keys + 20, 1);
+
+    Restart(store);
+    verify.Validate();
+    RequirePointReads(store, verify);
+}
+
+TEST_CASE(
+    "kv separation: key pages under different index pages are not combined",
+    "[kv_separation][merge]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    // Keys of 600 bytes: a key page holds about six entries, so 12000 keys
+    // make about 2000 key pages, more than one index page has room for. The
+    // tree has several index pages over the key pages.
+    const uint16_t key_len = 600;
+    const uint64_t keys = 12000;
+    MapVerifier verify(test_tbl_id, store, false, key_len);
+    verify.SetAutoClean(false);
+    uint64_t ts = 1 << 20;
+
+    // Each round fills the partition and then leaves one key in `keep`.
+    //  - 31: about one key page in five keeps an entry and the others are
+    //    removed. The first page left under an index page is rarely its
+    //    first child, and its left neighbour is under the index page before:
+    //    the two must stay apart, although the page has a separator of its
+    //    own.
+    //  - 13 and 7: more pages are left, each with an entry or two.
+    //  - 2: half of each page is left; little merges.
+    size_t merged_before = store->KeyPagesMerged();
+    for (uint64_t keep : {31, 13, 7, 2})
+    {
+        verify.Upsert(0, keys);
+        DeleteWhere(verify,
+                    0,
+                    keys,
+                    key_len,
+                    ts,
+                    [keep](uint64_t key) { return key % keep != 0; });
+        const size_t merged = store->KeyPagesMerged();
+        INFO("keep one in " << keep << ": key pages merged "
+                            << merged - merged_before);
+        if (keep != 2)
+        {
+            REQUIRE(merged > merged_before);
+        }
+        merged_before = merged;
+        verify.Validate();
+        // A key moved under the wrong index page is still found by the scan
+        // above and not by a point read.
+        RequirePointReads(store, verify);
+        RequireFloors(store, verify, key_len, 0, keys + 20, 1);
+    }
+
+    Restart(store);
+    verify.Validate();
+    RequirePointReads(store, verify);
+}
+
+TEST_CASE("kv separation: key pages thinned by expiry merge",
+          "[kv_separation][merge]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+    const uint16_t key_len = 7;
+    const uint64_t keys = 30000;
+
+    // Nine keys in ten expire a second and a half from now.
+    const uint64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    std::vector<eloqstore::WriteDataEntry> entries;
+    for (uint64_t key = 0; key < keys; ++key)
+    {
+        entries.emplace_back(test_util::Key(key, key_len),
+                             test_util::Value(key, 40),
+                             1,
+                             eloqstore::WriteOp::Upsert,
+                             key % 10 != 0 ? now_ms + 1500 : 0);
+    }
+    eloqstore::BatchWriteRequest load;
+    load.SetArgs(test_tbl_id, std::move(entries));
+    verify.ExecWrite(&load);
+    verify.SetTimestamp(2);
+    REQUIRE(store->KeyPagesMerged() == 0);
+
+    // A write after the expiry time starts the task that deletes expired
+    // keys; a second write queues behind that task and so waits for it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+    verify.Upsert(keys, keys + 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    verify.Upsert(keys + 1, keys + 2);
+    INFO("key pages merged by the expiry: " << store->KeyPagesMerged());
+    REQUIRE(store->KeyPagesMerged() >= 20);
+
+    // The scan drops the expired entries from the expected contents.
+    verify.Validate();
+    REQUIRE(verify.DataSet().size() == keys / 10 + 2);
+    RequirePointReads(store, verify);
+    RequireFloors(store, verify, key_len, 0, keys + 20, 3);
+    Restart(store);
+    verify.Validate();
+    RequirePointReads(store, verify);
+}
+
+TEST_CASE("kv separation: leaves of a classic partition do not merge",
+          "[kv_separation][merge]")
+{
+    // The same thinning in the classic layout: its leaves follow the old
+    // rule, and so do the leaves of both layouts' TTL trees.
+    eloqstore::EloqStore *store = InitStore(append_opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoValidate(false);
+    const uint16_t key_len = 7;
+    const uint64_t keys = 20000;
+    uint64_t ts = 1 << 20;
+
+    verify.Upsert(0, keys);
+    DeleteWhere(verify,
+                0,
+                keys,
+                key_len,
+                ts,
+                [](uint64_t key) { return key % 10 != 0; });
+    verify.Validate();
+    RequirePointReads(store, verify);
+    REQUIRE(store->KeyPagesMerged() == 0);
+    REQUIRE(store->KeyPagesEvened() == 0);
+}
+
+TEST_CASE("kv separation: merges and splits mixed at random",
+          "[kv_separation][merge]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    opts.manifest_limit = 64 << 10;
+    eloqstore::EloqStore *store = InitStore(opts);
+
+    // The counters start again with the store, so they are added up before
+    // each restart.
+    size_t merged = 0;
+    size_t evened = 0;
+    // Short keys give key pages of many regions; 600-byte keys give key
+    // pages of one region and a tree with several index pages.
+    for (uint16_t key_len : {uint16_t{7}, uint16_t{600}})
+    {
+        const uint64_t keys = key_len == 7 ? 30000 : 9000;
+        eloqstore::TableIdent tbl_id{"merge" + std::to_string(key_len), 0};
+        MapVerifier verify(tbl_id, store, false, key_len);
+        verify.SetAutoClean(false);
+        verify.Upsert(0, keys);
+        for (int round = 0; round < 24; ++round)
+        {
+            // Rounds that mostly delete, in sparse and in dense batches,
+            // alternate with rounds that mostly insert.
+            const uint8_t del = round % 3 == 2 ? 15 : 85;
+            const uint8_t density = round % 2 == 0 ? 60 : 8;
+            const uint64_t begin = (round * 977) % (keys / 2);
+            verify.WriteRnd(begin, begin + keys / 2 + 500, del, density);
+            verify.Validate();
+            if (round % 6 == 5)
+            {
+                // Point reads of every key: MapVerifier::Read would take a
+                // lost key for an expired one.
+                size_t bad = 0;
+                for (const auto &[key, entry] : verify.DataSet())
+                {
+                    eloqstore::ReadRequest req;
+                    req.SetArgs(tbl_id, std::string_view(key));
+                    store->ExecSync(&req);
+                    if (req.Error() != KvError::NoError ||
+                        req.value_ != entry.value_)
+                    {
+                        ++bad;
+                    }
+                }
+                REQUIRE(bad == 0);
+            }
+            if (round % 8 == 7)
+            {
+                RunCompact(store, tbl_id);
+                merged += store->KeyPagesMerged();
+                evened += store->KeyPagesEvened();
+                Restart(store);
+                verify.Validate();
+            }
+        }
+    }
+    merged += store->KeyPagesMerged();
+    evened += store->KeyPagesEvened();
+    INFO("key pages merged: " << merged << ", evened: " << evened);
+    REQUIRE(merged > 0);
 }

@@ -196,6 +196,7 @@ void BatchWriteTask::Reset(const TableIdent &tbl_id)
     value_page_open_ = false;
     value_pointer_.clear();
     relocating_ = false;
+    merge_short_pages_ = false;
     overflow_ptrs_.clear();
     applying_page_.Clear();
     for (DataPage &page : leaf_triple_)
@@ -305,6 +306,9 @@ KvError BatchWriteTask::ApplyBatch(PageId &root_id,
 {
     do_update_ttl_ = update_ttl;
     assert(!update_ttl || ttl_batch_.empty());
+    // Short key pages are combined with a neighbour. The leaves of the TTL
+    // tree hold no pointers and follow the classic rule.
+    merge_short_pages_ = Separated() && &root_id == &cow_meta_.root_id_;
 
     if (root_id != MaxPageId)
     {
@@ -807,7 +811,10 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
     }
     else
     {
-        err = FinishDataPage(std::move(curr_page_key), page_id);
+        // A page that still carries the leaf's id is all that is left of the
+        // leaf: the leaf was not split.
+        err = FinishDataPage(
+            std::move(curr_page_key), page_id, page_id != MaxPageId);
         CHECK_KV_ERR(err);
     }
     assert(!TripleElement(1));
@@ -1103,7 +1110,9 @@ KvError BatchWriteTask::FlushIndexPage(MemCachedPage::Handle &idx_page,
     return KvError::NoError;
 }
 
-KvError BatchWriteTask::FinishDataPage(std::string page_key, PageId page_id)
+KvError BatchWriteTask::FinishDataPage(std::string page_key,
+                                       PageId page_id,
+                                       bool whole_leaf)
 {
     const uint16_t cur_page_len = data_page_builder_.CurrentSizeEstimate();
     std::string_view page_view = data_page_builder_.Finish();
@@ -1151,10 +1160,173 @@ KvError BatchWriteTask::FinishDataPage(std::string page_key, PageId page_id)
     {
         DataPage new_page(page_id);
         memcpy(new_page.PagePtr(), page_view.data(), page_view.size());
+        if (whole_leaf && merge_short_pages_ &&
+            cur_page_len < (Options()->data_page_size >> 2))
+        {
+            bool removed = false;
+            KvError err = CombineWithLeftPage(new_page, page_key, removed);
+            CHECK_KV_ERR(err);
+            if (removed)
+            {
+                // The entries are in the left neighbour, which stays in
+                // leaf_triple_[0] for the pages that follow.
+                return KvError::NoError;
+            }
+        }
         // This is an existing data page with updated content.
         LeafLinkUpdate(std::move(new_page));
     }
     return ShiftLeafLink();
+}
+
+KvError BatchWriteTask::CombineWithLeftPage(DataPage &page,
+                                            const std::string &page_key,
+                                            bool &removed)
+{
+    removed = false;
+    const PageId left_id = applying_page_.PrevPageId();
+    if (page_key.empty() || left_id == MaxPageId)
+    {
+        // The first child of its index page: its left neighbour, if it has
+        // one, is under another index page.
+        return KvError::NoError;
+    }
+
+    // The left neighbour is in leaf_triple_[0] if the batch has touched it.
+    // If not, look at it in the cache first: it is taken into leaf_triple_,
+    // and so rewritten, only when it is going to change.
+    const bool held = TripleElement(0) != nullptr;
+    DataPage cached;
+    const DataPage *left = TripleElement(0);
+    if (!held)
+    {
+        auto [loaded, err] = LoadDataPage(left_id);
+        CHECK_KV_ERR(err);
+        cached = std::move(loaded);
+        left = &cached;
+    }
+    assert(left->GetPageId() == left_id);
+
+    const uint16_t page_size = Options()->data_page_size;
+    const uint16_t one_quarter = page_size >> 2;
+    const uint16_t three_quarter = page_size - one_quarter;
+    const uint16_t cur_len = page.ContentLength();
+    const uint16_t left_len = left->ContentLength();
+    // One page with the regions of both has one header and one region count
+    // less than the two pages.
+    const size_t merged_len = size_t(left_len) + cur_len -
+                              DataPageBuilder::HeaderSize() - sizeof(uint16_t);
+    const bool merge = merged_len <= three_quarter;
+    const bool even_out =
+        !merge && left_len > three_quarter && left->RestartNum() > 1;
+    if (!merge && !even_out)
+    {
+        return KvError::NoError;
+    }
+
+    // Same parent only. Every key under the index page on top of the stack
+    // is at or above that page's left bound, and every key under an earlier
+    // index page is below it. The page not being the first child is not
+    // enough: the batch may have removed all the children before it.
+    const std::string_view parent_bound = LeftBound(false);
+    if (!parent_bound.empty())
+    {
+        DataPageIter left_iter(left, Options());
+        if (!left_iter.Next() ||
+            Comp()->Compare(left_iter.Key(), parent_bound) < 0)
+        {
+            return KvError::NoError;
+        }
+    }
+
+    cached.Clear();
+    KvError err = LoadTripleElement(0, left_id);
+    CHECK_KV_ERR(err);
+    DataPage &left_page = leaf_triple_[0];
+    assert(left_page.ContentLength() == left_len);
+    std::vector<IndexOp> &changes = stack_.back()->changes_;
+
+    if (merge)
+    {
+        // The left neighbour takes the regions of both pages.
+        Page merged(true);
+        FastPageBuilder builder(Options());
+        builder.Reset(merged.Ptr(), PageType::Data);
+        PageRegionIter iter({left_page.PagePtr(), left_len});
+        for (; iter.Valid(); iter.Next())
+        {
+            [[maybe_unused]] bool ok = builder.AddRegion(iter.Region());
+            assert(ok);
+        }
+        for (iter.Reset({page.PagePtr(), cur_len}); iter.Valid(); iter.Next())
+        {
+            [[maybe_unused]] bool ok = builder.AddRegion(iter.Region());
+            assert(ok);
+        }
+        builder.Finish();
+        const PageId left_prev = left_page.PrevPageId();
+        const PageId left_next = left_page.NextPageId();
+        left_page.SetPage(std::move(merged));
+        left_page.SetPrevPageId(left_prev);
+        left_page.SetNextPageId(left_next);
+        assert(left_page.ContentLength() == merged_len);
+
+        // The leaf leaves the tree the way a leaf with no entries does.
+        err = LeafLinkDelete();
+        CHECK_KV_ERR(err);
+        FreePage(page.GetPageId());
+        assert(changes.empty() ||
+               Comp()->Compare(changes.back().key_, page_key) < 0);
+        changes.emplace_back(page_key, page.GetPageId(), WriteOp::Delete);
+        removed = true;
+        shard->IndexManager()->IncrKeyPageMerged();
+        return KvError::NoError;
+    }
+
+    // Even the two pages out, as after a split that leaves a short last
+    // page.
+    Page evened = Redistribute(left_page, {page.PagePtr(), page_size});
+    if (left_page.ContentLength() == left_len)
+    {
+        // No region of the left neighbour could move.
+        if (!held)
+        {
+            leaf_triple_[0].Clear();
+        }
+        return KvError::NoError;
+    }
+    page.SetPage(std::move(evened));
+    // The page's new separator: the shortest key above the last entry left
+    // in the left neighbour and not above the page's first entry.
+    DataPageIter left_iter(&left_page, Options());
+    while (left_iter.HasNext())
+    {
+        left_iter.Next();
+    }
+    DataPageIter iter(&page, Options());
+    [[maybe_unused]] bool has_entry = iter.Next();
+    assert(has_entry);
+    std::string new_key(
+        Comp()->FindShortestSeparator(left_iter.Key(), iter.Key()));
+    assert(Comp()->Compare(new_key, page_key) < 0);
+    // The page's separator in the parent is replaced. The new one sorts
+    // below the old one, and also below the separators of the pages between
+    // the two that the batch removed, whose deletions are already queued:
+    // it goes in before them to keep the changes in key order.
+    auto pos = changes.end();
+    while (pos != changes.begin() &&
+           Comp()->Compare(new_key, std::prev(pos)->key_) < 0)
+    {
+        assert(std::prev(pos)->op_ == WriteOp::Delete);
+        --pos;
+    }
+    assert(pos == changes.begin() ||
+           Comp()->Compare(std::prev(pos)->key_, new_key) < 0);
+    changes.insert(
+        pos, IndexOp{std::move(new_key), page.GetPageId(), WriteOp::Upsert});
+    changes.emplace_back(page_key, page.GetPageId(), WriteOp::Delete);
+    shard->IndexManager()->IncrKeyPageEvened();
+    return KvError::NoError;
 }
 
 Page BatchWriteTask::Redistribute(DataPage &prev_page,
