@@ -21,6 +21,7 @@ pub enum KvError {
     ExpiredTerm = 15,
     OssInsufficientStorage = 16,
     AlreadyExists = 17,
+    UnsupportedFormat = 18,
     Unknown = 255,
 }
 
@@ -45,6 +46,7 @@ impl KvError {
             15 => KvError::ExpiredTerm,
             16 => KvError::OssInsufficientStorage,
             17 => KvError::AlreadyExists,
+            18 => KvError::UnsupportedFormat,
             _ => {
                 #[cfg(debug_assertions)]
                 eprintln!("Unknown error code from C API: {}", err);
@@ -82,6 +84,7 @@ impl std::fmt::Display for KvError {
             KvError::ExpiredTerm => "Expired term",
             KvError::OssInsufficientStorage => "Object storage insufficient storage",
             KvError::AlreadyExists => "Resource already exists",
+            KvError::UnsupportedFormat => "Stored data is in a format this binary does not know",
             KvError::Unknown => "Unknown error",
         };
         write!(f, "{}", msg)

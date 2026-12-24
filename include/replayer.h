@@ -38,8 +38,20 @@ public:
 
 private:
     KvError ParseNextRecord(ManifestFile *file);
-    void DeserializeSnapshot(std::string_view snapshot);
-    void ReplayLog();
+    /**
+     * @brief Rebuild the state from the payload of a snapshot record.
+     * @param snapshot The payload of the manifest's first record.
+     * @return NoError, or UnsupportedFormat when the payload holds bytes
+     * after the last section this binary knows (see RejectUnknownContent in
+     * replayer.cpp).
+     */
+    KvError DeserializeSnapshot(std::string_view snapshot);
+    /**
+     * @brief Apply the log record in payload_ to the state.
+     * @return NoError, or UnsupportedFormat when the record holds bytes
+     * after the last section this binary knows.
+     */
+    KvError ReplayLog();
 
     const KvOptions *opts_;
     std::string log_buf_;

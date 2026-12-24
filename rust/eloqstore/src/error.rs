@@ -20,6 +20,7 @@ pub enum KvError {
     ExpiredTerm,
     OssInsufficientStorage,
     AlreadyExists,
+    UnsupportedFormat,
     Unknown,
 }
 
@@ -44,6 +45,7 @@ impl From<CEloqStoreStatus> for KvError {
             15 => KvError::ExpiredTerm,
             16 => KvError::OssInsufficientStorage,
             17 => KvError::AlreadyExists,
+            18 => KvError::UnsupportedFormat,
             _ => KvError::Unknown,
         }
     }
@@ -70,6 +72,9 @@ impl std::fmt::Display for KvError {
             KvError::ExpiredTerm => write!(f, "expired term"),
             KvError::OssInsufficientStorage => write!(f, "object storage insufficient storage"),
             KvError::AlreadyExists => write!(f, "resource already exists"),
+            KvError::UnsupportedFormat => {
+                write!(f, "stored data is in a format this binary does not know")
+            }
             KvError::Unknown => write!(f, "unknown error"),
         }
     }
@@ -101,6 +106,10 @@ impl std::convert::From<KvError> for std::io::Error {
                 Self::new(StorageFull, "object storage insufficient storage")
             }
             KvError::AlreadyExists => Self::new(AlreadyExists, "resource already exists"),
+            KvError::UnsupportedFormat => Self::new(
+                Unsupported,
+                "stored data is in a format this binary does not know",
+            ),
             KvError::Unknown => Self::new(Other, "unknown error"),
         }
     }

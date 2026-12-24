@@ -19,6 +19,35 @@
 namespace eloqstore
 {
 
+namespace
+{
+/**
+ * @brief Refuse a manifest record that holds more than this binary decodes.
+ *
+ * A record is a fixed sequence of sections, and a later format adds its
+ * sections at the end. Bytes left after the last section known here were
+ * therefore written by a newer binary and describe state this one cannot
+ * keep: ignoring them would drop that state the next time the manifest is
+ * rewritten, and the partition's files would be read under the wrong
+ * layout. The partition is refused instead. Every use of a partition starts
+ * with replaying its manifest, so nothing of it is read or written.
+ * @param rest What is left of the payload after the last known section.
+ * @param record "snapshot" or "log record", for the message.
+ * @return NoError if nothing is left, UnsupportedFormat otherwise.
+ */
+KvError RejectUnknownContent(std::string_view rest, const char *record)
+{
+    if (rest.empty())
+    {
+        return KvError::NoError;
+    }
+    LOG(ERROR) << "manifest " << record << " holds " << rest.size()
+               << " bytes after the last section this binary knows: the "
+                  "partition was written in a newer format and is refused";
+    return KvError::UnsupportedFormat;
+}
+}  // namespace
+
 Replayer::Replayer(const KvOptions *opts) : opts_(opts)
 {
     log_buf_.resize(ManifestBuilder::header_bytes);
@@ -39,7 +68,8 @@ KvError Replayer::Replay(ManifestFile *file)
     KvError err = ParseNextRecord(file);
     CHECK_KV_ERR(err);
     assert(!payload_.empty());
-    DeserializeSnapshot(payload_);
+    err = DeserializeSnapshot(payload_);
+    CHECK_KV_ERR(err);
     bool corrupted_log_found = false;
 
     while (true)
@@ -64,7 +94,8 @@ KvError Replayer::Replay(ManifestFile *file)
             LOG(ERROR) << "Found corruption log between normal log";
             return KvError::Corrupted;
         }
-        ReplayLog();
+        err = ReplayLog();
+        CHECK_KV_ERR(err);
     }
     if (corrupted_log_found_)
     {
@@ -146,7 +177,7 @@ KvError Replayer::ParseNextRecord(ManifestFile *file)
     return KvError::NoError;
 }
 
-void Replayer::DeserializeSnapshot(std::string_view snapshot)
+KvError Replayer::DeserializeSnapshot(std::string_view snapshot)
 {
     [[maybe_unused]] bool ok = GetVarint64(&snapshot, &max_fp_id_);
     assert(ok);
@@ -208,29 +239,41 @@ void Replayer::DeserializeSnapshot(std::string_view snapshot)
     // Deserialize segment mapping section (if present).
     // Format: max_segment_fp_id(varint64) | seg_mapping_bytes_len(Fixed32) |
     //         seg_mapping_tbl(varint64...)
+    //
+    // The section has no tag: whatever follows the branch metadata is taken
+    // for it. If that does not hold together as a segment mapping section
+    // (no room for its length, or a length that runs past the record), it is
+    // something a newer format put there, and the partition is refused. A
+    // format that adds a section must therefore always write this one
+    // first, empty if need be, so that its own section is what is left over
+    // below.
     if (remaining.size() >= 4)
     {
-        [[maybe_unused]] bool seg_ok =
-            GetVarint64(&remaining, &max_segment_fp_id_);
-        assert(seg_ok);
-        CHECK(remaining.size() >= 4)
-            << "DeserializeSnapshot failed, insufficient data for "
-               "segment_mapping_len, expect >= 4, got "
-            << remaining.size();
-        uint32_t seg_mapping_len = DecodeFixed32(remaining.data());
-        std::string_view seg_view = remaining.substr(4, seg_mapping_len);
+        std::string_view section = remaining;
+        if (!GetVarint64(&section, &max_segment_fp_id_) || section.size() < 4)
+        {
+            return RejectUnknownContent(remaining, "snapshot");
+        }
+        const uint32_t seg_mapping_len = DecodeFixed32(section.data());
+        if (section.size() < size_t{4} + seg_mapping_len)
+        {
+            return RejectUnknownContent(remaining, "snapshot");
+        }
+        std::string_view seg_view = section.substr(4, seg_mapping_len);
         segment_mapping_tbl_.clear();
         while (!seg_view.empty())
         {
             uint64_t value;
-            seg_ok = GetVarint64(&seg_view, &value);
+            [[maybe_unused]] bool seg_ok = GetVarint64(&seg_view, &value);
             assert(seg_ok);
             segment_mapping_tbl_.PushBack(value);
         }
+        remaining = section.substr(size_t{4} + seg_mapping_len);
     }
+    return RejectUnknownContent(remaining, "snapshot");
 }
 
-void Replayer::ReplayLog()
+KvError Replayer::ReplayLog()
 {
     assert(payload_.size() > 4);
     uint32_t mapping_len = DecodeFixed32(payload_.data());
@@ -276,9 +319,15 @@ void Replayer::ReplayLog()
     }
 
     // Deserialize segment mapping deltas (if present).
+    // As in a snapshot, whatever follows the branch metadata is taken for
+    // this section, and is refused if it does not hold together as one.
     if (remaining.size() >= 4)
     {
         uint32_t seg_delta_len = DecodeFixed32(remaining.data());
+        if (remaining.size() < size_t{4} + seg_delta_len)
+        {
+            return RejectUnknownContent(remaining, "log record");
+        }
         std::string_view seg_view = remaining.substr(4, seg_delta_len);
         while (!seg_view.empty())
         {
@@ -299,7 +348,9 @@ void Replayer::ReplayLog()
                 max_segment_fp_id_ = std::max(max_segment_fp_id_, fp_id + 1);
             }
         }
+        remaining = remaining.substr(size_t{4} + seg_delta_len);
     }
+    return RejectUnknownContent(remaining, "log record");
 }
 
 std::unique_ptr<PageMapper> Replayer::GetMapper(PageManager *idx_mgr,

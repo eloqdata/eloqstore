@@ -94,6 +94,8 @@ static CEloqStoreStatus kv_error_to_c(KvError err)
         return CEloqStoreStatus_OssInsufficientStorage;
     case KvError::AlreadyExists:
         return CEloqStoreStatus_AlreadyExists;
+    case KvError::UnsupportedFormat:
+        return CEloqStoreStatus_UnsupportedFormat;
     default:
         return CEloqStoreStatus_InvalidArgs;
     }

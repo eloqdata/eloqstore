@@ -34,6 +34,8 @@ enum struct KvError : uint8_t
     AlreadyExists,          // Branch or table already exists (e.g., HTTP 409 or
                             // EEXIST).
     LargeValueUnsupported,  // Operation does not support very large values.
+    UnsupportedFormat,      // Stored data is in a format this binary does not
+                            // know; nothing was changed.
 };
 
 constexpr const char *ErrorString(KvError err)
@@ -80,6 +82,8 @@ constexpr const char *ErrorString(KvError err)
         return "Resource already exists";
     case KvError::LargeValueUnsupported:
         return "Operation does not support very large values";
+    case KvError::UnsupportedFormat:
+        return "Stored data is in a format this binary does not know";
     }
     return "Unknown error";
 }

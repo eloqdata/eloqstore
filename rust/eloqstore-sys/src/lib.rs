@@ -135,6 +135,7 @@ mod ffi {
         ExpiredTerm,
         OssInsufficientStorage,
         AlreadyExists,
+        UnsupportedFormat,
     }
 
     #[repr(u8)]

@@ -32,6 +32,7 @@ extern "C"
         CEloqStoreStatus_ExpiredTerm,
         CEloqStoreStatus_OssInsufficientStorage,
         CEloqStoreStatus_AlreadyExists,
+        CEloqStoreStatus_UnsupportedFormat,
     } CEloqStoreStatus;
 
     // ============================================================

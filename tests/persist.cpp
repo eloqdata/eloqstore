@@ -15,10 +15,12 @@
 #include <utility>
 #include <vector>
 
+#include "coding.h"
 #include "common.h"
 #include "error.h"
 #include "fail_point.h"
 #include "kv_options.h"
+#include "storage/root_meta.h"
 #include "test_utils.h"
 #include "types.h"
 #include "utils.h"
@@ -761,4 +763,102 @@ TEST_CASE("requests racing Stop all complete", "[persist][shutdown]")
             }
         }
     }
+}
+
+TEST_CASE("a partition in a format the binary does not know is refused",
+          "[persist][format-guard]")
+{
+    using eloqstore::KvError;
+    using eloqstore::ManifestBuilder;
+    eloqstore::EloqStore *store = InitStore(default_opts);
+    const eloqstore::TableIdent tbl_id = {"format-guard", 1};
+    auto write = [&](size_t begin, size_t end)
+    {
+        std::vector<eloqstore::WriteDataEntry> entries;
+        for (size_t idx = begin; idx < end; ++idx)
+        {
+            entries.emplace_back(
+                Key(idx), std::to_string(idx), 1, eloqstore::WriteOp::Upsert);
+        }
+        eloqstore::BatchWriteRequest req;
+        req.SetArgs(tbl_id, std::move(entries));
+        store->ExecSync(&req);
+        return req.Error();
+    };
+    auto read = [&](size_t idx)
+    {
+        eloqstore::ReadRequest req;
+        req.SetArgs(tbl_id, Key(idx));
+        store->ExecSync(&req);
+        return req.Error();
+    };
+    auto scan = [&]
+    {
+        eloqstore::ScanRequest req;
+        req.SetArgs(tbl_id, Key(0), Key(10));
+        store->ExecSync(&req);
+        return req.Error();
+    };
+    auto slurp = [](const std::string &path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        REQUIRE(in);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    auto spit = [](const std::string &path, const std::string &bytes)
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        REQUIRE(out);
+    };
+
+    REQUIRE(write(0, 10) == KvError::NoError);
+    store->Stop();
+
+    // Make the manifest look as a newer binary would leave it: the first
+    // record, the snapshot, gets one more section at its end. The records
+    // after it stay as they are.
+    const std::string path =
+        std::string(test_path) + '/' + tbl_id.ToString() + '/' +
+        eloqstore::BranchManifestFileName(eloqstore::MainBranchName, 0);
+    const std::string original = slurp(path);
+    REQUIRE(original.size() > ManifestBuilder::header_bytes);
+    const uint32_t payload_len =
+        eloqstore::DecodeFixed32(original.data() + ManifestBuilder::offset_len);
+    const eloqstore::PageId root = eloqstore::DecodeFixed32(
+        original.data() + ManifestBuilder::offset_root);
+    const eloqstore::PageId ttl_root = eloqstore::DecodeFixed32(
+        original.data() + ManifestBuilder::offset_ttl_root);
+    const size_t first_record = (ManifestBuilder::header_bytes + payload_len +
+                                 eloqstore::page_align - 1) &
+                                ~(size_t{eloqstore::page_align} - 1);
+    REQUIRE(original.size() >= first_record);
+    ManifestBuilder builder;
+    builder.Reset();
+    builder.AppendSegmentMapping(
+        original.substr(ManifestBuilder::header_bytes, payload_len) +
+        std::string("\x01unknown section"));
+    const std::string newer = std::string(builder.Finalize(root, ttl_root)) +
+                              original.substr(first_record);
+    spit(path, newer);
+
+    // Every request on the partition fails with the status, and the
+    // partition's manifest is left as it was found.
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+    REQUIRE(read(0) == KvError::UnsupportedFormat);
+    REQUIRE(scan() == KvError::UnsupportedFormat);
+    REQUIRE(write(10, 20) == KvError::UnsupportedFormat);
+    REQUIRE(read(0) == KvError::UnsupportedFormat);
+    store->Stop();
+    REQUIRE(slurp(path) == newer);
+
+    // With the manifest it had before, the partition holds what was written.
+    spit(path, original);
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+    REQUIRE(read(0) == KvError::NoError);
+    REQUIRE(read(9) == KvError::NoError);
+    REQUIRE(read(10) == KvError::NotFound);
+    REQUIRE(scan() == KvError::NoError);
+    REQUIRE(write(10, 20) == KvError::NoError);
+    REQUIRE(read(10) == KvError::NoError);
 }

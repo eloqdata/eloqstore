@@ -60,6 +60,23 @@ watermarks. A corrupt or torn record stops replay at the last valid boundary
 crashes are expected and safely truncated. `GetMapper`/`GetSegmentMapper`
 materialize fresh `PageMapper`s with correctly seeded allocators.
 
+**A manifest this binary does not fully understand is refused.** A record is
+a fixed sequence of sections and a later format adds its sections at the end.
+If bytes are left after the last section the replayer knows, the manifest was
+written by a newer binary: `Replay` returns `KvError::UnsupportedFormat` and
+the partition is not opened. Ignoring the bytes would drop the state they
+describe the next time the manifest is rewritten. Every use of a partition
+starts with a replay of its manifest (open, reopen, file GC, snapshot
+install), so nothing of such a partition is read, written or deleted. A new
+manifest section must therefore be appended after the existing ones, and
+only for partitions that need it. The segment mapping section is optional and
+carries no tag, so whatever follows the branch metadata is taken for it: a
+format that appends a section has to write the segment mapping section
+first, empty if need be. Bytes there that do not hold together as that
+section (a length that runs past the record) are refused too; bytes that
+happen to parse as one are not caught, so the rule above is what makes the
+guard exact.
+
 Replay is the *single* restore path, used by:
 
 - Cold open of a partition (first access after start).
