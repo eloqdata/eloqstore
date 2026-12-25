@@ -30,7 +30,7 @@
 #include "utils.h"
 namespace eloqstore
 {
-void GetRetainedFiles(absl::flat_hash_set<RetainedFileKey> &result,
+bool GetRetainedFiles(absl::flat_hash_set<RetainedFileKey> &result,
                       const MappingSnapshot::MappingTbl &tbl,
                       const BranchFileMapping &file_ranges,
                       uint8_t per_file_shift,
@@ -40,6 +40,7 @@ void GetRetainedFiles(absl::flat_hash_set<RetainedFileKey> &result,
     { return is_segment ? SegmentFileKey(id) : DataFileKey(id); };
     const char *kind = is_segment ? "segment" : "data";
 
+    bool complete = true;
     const size_t tbl_size = tbl.size();
     for (PageId page_id = 0; page_id < tbl_size; ++page_id)
     {
@@ -59,6 +60,7 @@ void GetRetainedFiles(absl::flat_hash_set<RetainedFileKey> &result,
             }
             else
             {
+                complete = false;
                 DLOG(WARNING) << "GetRetainedFiles: " << kind << " file_id "
                               << file_id << " not found in any branch range";
             }
@@ -80,6 +82,7 @@ void GetRetainedFiles(absl::flat_hash_set<RetainedFileKey> &result,
             }
             else
             {
+                complete = false;
                 DLOG(WARNING)
                     << "GetRetainedFiles: " << kind << " file_id " << file_id
                     << " not found in any branch range (swizzling pointer)";
@@ -90,6 +93,7 @@ void GetRetainedFiles(absl::flat_hash_set<RetainedFileKey> &result,
             ThdTask()->YieldToLowPQ();
         }
     }
+    return complete;
 }
 
 namespace FileGarbageCollector
@@ -390,14 +394,12 @@ KvError ListLocalFiles(const TableIdent &tbl_id,
     fs::directory_iterator it{dir_path, ec};
     if (ec)
     {
-        return KvError::NoError;
+        return ec == std::errc::no_such_file_or_directory
+                   ? KvError::NoError
+                   : ToKvError(-ec.value());
     }
     for (; it != fs::directory_iterator{}; it.increment(ec))
     {
-        if (ec)
-        {
-            return KvError::NoError;
-        }
         // Synchronous readdir+stat per entry; a partition dir with many data
         // files can otherwise hold the worker thread for tens of ms in one
         // uninterrupted segment. Yield once the budget is exceeded.
@@ -410,8 +412,8 @@ KvError ListLocalFiles(const TableIdent &tbl_id,
         }
         local_files.emplace_back(name);
     }
-
-    return KvError::NoError;
+    // An error ends the loop.
+    return ec ? ToKvError(-ec.value()) : KvError::NoError;
 }
 
 // Helper functions for cloud GC optimization

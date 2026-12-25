@@ -113,13 +113,27 @@ disk has one owner.
   promotes its manifest to the shard's term, and a manifest of a newer term
   fails that partition's request with `ExpiredTerm` and marks the whole shard
   Expired (`Shard::OnTaskFinished`), since the term file is per shard.
+  **`AttachShard(id, term, /*read_only=*/true)`** is for a node that follows
+  the shard's owner of the same term, and writes nothing to the cloud. The
+  attach only reads the term file (a missing one is fine, a newer term fails
+  with `ExpiredTerm`), and starts no archive schedule. `GetManifest` renames an
+  older manifest to the shard's term in the local directory only. The shard
+  runs reads, `Reopen` and `LocalGc`; `Shard::AdmitRequest` ends any other
+  request with `KvError::NoPermission`. The owner may replace and delete an
+  older manifest between the reader's listing and its download: the load then
+  ends with `ResourceMissing`, which refreshes the partition, and the refresh
+  asks for the manifest of the shard's own term. To write, detach the shard
+  and attach it again.
 - **`DetachShard(id)`** marks the slot Detaching (the gate), ends the shard's
   archive schedule, then sends one
   `DetachShardRequest` to every worker shard and waits for all of them. On
   each worker the request runs as a `DetachShardTask`: it fails the requests
   queued for the shard's partitions (pending writes, parked reopen waiters,
   delayed reopen drivers), blocks until no task runs on them (the task that
-  brings `active_tasks_by_shard_` to 0 resumes it), then `EvictDsShard` drops
+  brings `active_tasks_by_shard_` to 0 resumes it; in cloud mode a task that
+  still waits to load a manifest or to refresh a cached file ends with
+  `NotRunning` instead, so a detach does not wait for a refresh of the whole
+  shard, `CloudStoreMgr::AcquireLoadSlot`), then `EvictDsShard` drops
   their root metas and cached pages, closes their files and drops their local
   manifests (cloud mode). It finds the partitions without a lookup table:
   of every partition with a root meta (`RootMetaMgr`) or an open file
@@ -128,9 +142,19 @@ disk has one owner.
   still give them when the detach runs, so the embedder detaches a shard
   before reassigning its partitions; a leader change does not reassign
   them. Hosting more than one shard needs the filter; `AttachShard` refuses
-  a second shard without it. The cached copies of data files stay:
-  a later term starts a new file, so no file of an older term changes, and a
-  later attach reuses them.
+  a second shard without it. The cached copies of finished files stay and a
+  later attach reuses them: a file is only appended to while it is the last
+  data or segment file of its partition. That last file is dropped with the
+  manifest (cloud mode), because this node may only have cached it while
+  another one, the shard's owner, kept appending to it (doc 07).
+- **`FindLargestTerm(id)`** tells an embedder which term the shard's data was
+  last written in, before any attach and without changing anything. An
+  embedder whose terms come from a consensus group asks it when it sets the
+  group up: a new group counts from 1, and an attach below the data's term
+  fails with `ExpiredTerm`. In cloud mode a task on a worker shard reads the
+  term file, or without one lists the store and takes the largest term in the
+  file names. In the other modes it is the largest term in the names of the
+  local files (`FindLargestLocalTerm`, which needs no running store).
 - **Archives are scheduled per shard.** With scheduled archiving on
   (`archive_interval_secs`), `ArchiveCrond` keeps one schedule per attached
   shard: `AttachShard` starts it, first due one interval later, and

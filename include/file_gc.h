@@ -27,7 +27,9 @@ class CloudStoreMgr;
 // entries is consulted (max_file_id_ vs max_segment_file_id_) and which
 // TypedFileId encoding (DataFileKey vs SegmentFileKey) is used; it must
 // match the kind of MappingTbl passed in.
-void GetRetainedFiles(absl::flat_hash_set<RetainedFileKey> &file_keys,
+// Returns false if `file_ranges` does not cover one of the files, which is then
+// left out.
+bool GetRetainedFiles(absl::flat_hash_set<RetainedFileKey> &file_keys,
                       const MappingSnapshot::MappingTbl &tbl,
                       const BranchFileMapping &file_ranges,
                       uint8_t per_file_shift,

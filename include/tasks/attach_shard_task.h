@@ -22,11 +22,20 @@ public:
     /**
      * @brief Raises the term file of the shard the task carries to the term
      * it carries (CloudStoreMgr::UpsertTermFile). Shard::StartTask took that
-     * term from the shard's slot, where AttachShard set it.
+     * term from the shard's slot, where AttachShard set it. For a shard that is
+     * attached read-only, only checks that the file holds no newer term.
      *
      * @return NoError; ExpiredTerm if the file holds a newer term; else the
      * cloud error.
      */
     KvError Attach();
+    /**
+     * @brief Finds the largest term of the shard's data
+     * (CloudStoreMgr::FindLargestTerm).
+     *
+     * @param[out] term The term; 0 when there is no data.
+     * @return NoError; else the cloud error.
+     */
+    KvError FindLargestTerm(uint64_t &term);
 };
 }  // namespace eloqstore

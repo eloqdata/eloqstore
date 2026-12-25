@@ -128,7 +128,10 @@ KvError ReopenTask::Reopen(const TableIdent &tbl_id)
     // accumulate across reopens. Restore unconditional local GC for
     // StoreMode::StandbyReplica, or add periodic cleanup of files outside the
     // retained set.
-    if (clear_local_state)
+    //
+    // In StandbyMaster mode the primary pushes the files and nothing deletes
+    // those that the new manifest no longer uses, so clean up every time.
+    if (clear_local_state || mode == StoreMode::StandbyMaster)
     {
         shard->TryAddLocalGc(tbl_id);
     }

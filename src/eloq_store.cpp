@@ -91,7 +91,13 @@ KvError CollectLocalPartitions(const KvOptions &options,
                 continue;
             }
 
-            TableIdent tbl_id = TableIdent::FromString(entry.path().filename());
+            const std::string dir_name = entry.path().filename().string();
+            if (dir_name.starts_with(IncomingCopyPrefix))
+            {
+                // A copy that was never installed.
+                continue;
+            }
+            TableIdent tbl_id = TableIdent::FromString(dir_name);
             if (!tbl_id.IsValid())
             {
                 LOG(WARNING) << "unexpected partition " << entry.path();
@@ -919,7 +925,82 @@ KvError EloqStore::StartInstance(std::string_view branch)
     return KvError::NoError;
 }
 
-KvError EloqStore::AttachShard(DsShardId ds_shard_id, uint64_t term)
+KvError EloqStore::ExecAttachRequest(DsShardId ds_shard_id,
+                                     AttachShardRequest &req)
+{
+    req.SetDsShard(ds_shard_id);
+    req.err_ = KvError::NoError;
+#ifdef ELOQ_MODULE_ENABLED
+    {
+        std::lock_guard<bthread::Mutex> req_lk(req.mutex_);
+        req.done_ = false;
+    }
+#else
+    req.done_.store(false, std::memory_order_relaxed);
+#endif
+    if (!shards_[ds_shard_id % shards_.size()]->AddKvRequest(&req))
+    {
+        return KvError::NotRunning;
+    }
+    req.Wait();
+    return req.Error();
+}
+
+KvError EloqStore::FindLargestTerm(DsShardId ds_shard_id, uint64_t &term)
+{
+    term = 0;
+    if (ds_shard_id >= kMaxDsShards)
+    {
+        return KvError::InvalidArgs;
+    }
+    // From the options: Mode() is only set once the store runs.
+    if (DeriveStoreMode(options_) == StoreMode::Cloud)
+    {
+        if (status_.load(std::memory_order_acquire) != Status::Running)
+        {
+            return KvError::NotRunning;
+        }
+        AttachShardRequest req;
+        req.find_term_only_ = true;
+        const KvError err = ExecAttachRequest(ds_shard_id, req);
+        term = req.largest_term_;
+        return err;
+    }
+    return FindLargestLocalTerm(options_.store_path, term);
+}
+
+KvError EloqStore::FindLargestLocalTerm(
+    const std::vector<std::string> &store_paths, uint64_t &term)
+{
+    term = 0;
+    std::error_code ec;
+    for (const fs::path store_path : store_paths)
+    {
+        if (!fs::exists(store_path, ec))
+        {
+            continue;
+        }
+        fs::recursive_directory_iterator it(store_path, ec);
+        for (; !ec && it != fs::recursive_directory_iterator();
+             it.increment(ec))
+        {
+            term = std::max(
+                term,
+                TermOfFileName(it->path().filename().string()).value_or(0));
+        }
+        if (ec)
+        {
+            LOG(ERROR) << "Failed to list the files in " << store_path << ": "
+                       << ec.message();
+            return ToKvError(-ec.value());
+        }
+    }
+    return KvError::NoError;
+}
+
+KvError EloqStore::AttachShard(DsShardId ds_shard_id,
+                               uint64_t term,
+                               bool read_only)
 {
     if (ds_shard_id >= kMaxDsShards)
     {
@@ -989,39 +1070,27 @@ KvError EloqStore::AttachShard(DsShardId ds_shard_id, uint64_t term)
             return KvError::InvalidArgs;
         }
         slot.term_.store(shard_term, std::memory_order_release);
+        slot.read_only_.store(read_only, std::memory_order_release);
     }
     LOG(INFO) << "Attaching data store shard " << ds_shard_id << " at term "
-              << shard_term;
+              << shard_term << (read_only ? ", read-only" : "");
     auto give_up = [&slot]()
     {
         slot.term_.store(0, std::memory_order_release);
+        slot.read_only_.store(false, std::memory_order_release);
         slot.state_.store(DsShardState::Detached, std::memory_order_release);
     };
     if (mode == StoreMode::Cloud)
     {
-        // Raise the shard's term file, or learn that a newer term holds it.
+        // Raise the shard's term file, or learn that a newer term holds it. A
+        // read-only attach only checks that.
         // A task on one worker shard runs the compare-and-swap with the
         // shard's term set above (AttachShardTask); the id picks the worker
         // shard, so attaches of different shards spread over them. The wait
         // parks a bthread caller. A refused request means the store is
         // stopping.
         AttachShardRequest req;
-        req.SetDsShard(ds_shard_id);
-        req.err_ = KvError::NoError;
-#ifdef ELOQ_MODULE_ENABLED
-        {
-            std::lock_guard<bthread::Mutex> req_lk(req.mutex_);
-            req.done_ = false;
-        }
-#else
-        req.done_.store(false, std::memory_order_relaxed);
-#endif
-        KvError err = KvError::NotRunning;
-        if (shards_[ds_shard_id % shards_.size()]->AddKvRequest(&req))
-        {
-            req.Wait();
-            err = req.Error();
-        }
+        KvError err = ExecAttachRequest(ds_shard_id, req);
         if (err != KvError::NoError)
         {
             LOG(ERROR) << "AttachShard: data store shard " << ds_shard_id
@@ -1044,7 +1113,7 @@ KvError EloqStore::AttachShard(DsShardId ds_shard_id, uint64_t term)
             unset, ds_shard_id, std::memory_order_acq_rel);
         slot.state_.store(DsShardState::Attached, std::memory_order_release);
     }
-    if (archive_crond_ != nullptr)
+    if (archive_crond_ != nullptr && !read_only)
     {
         // The shard is archived on its own schedule from now until its
         // detach, the first time one interval from now.
@@ -1138,6 +1207,7 @@ KvError EloqStore::DetachShard(DsShardId ds_shard_id)
         default_ds_shard_.compare_exchange_strong(
             me, kUnsetDsShard, std::memory_order_acq_rel);
         slot.term_.store(0, std::memory_order_release);
+        slot.read_only_.store(false, std::memory_order_release);
         slot.state_.store(DsShardState::Detached, std::memory_order_release);
     }
     LOG(INFO) << "Detached data store shard " << ds_shard_id;
@@ -1199,12 +1269,11 @@ KvError EloqStore::InitStoreSpace()
             {
                 if (!ent.is_directory())
                 {
-                    // Skip store-level CURRENT_TERM files
-                    // (CURRENT_TERM_<branch>_<pg_id>)
+                    // Skip store-level files (CURRENT_TERM_<branch>_<pg_id>
+                    // and HAS_FULL_COPY_<ds_shard_id>).
                     std::string fname = ent.path().filename().string();
-                    if (fname.compare(0,
-                                      std::size(CurrentTermFileName) - 1,
-                                      CurrentTermFileName) == 0)
+                    if (fname.starts_with(CurrentTermFileName) ||
+                        fname.starts_with(HasFullCopyFileName))
                     {
                         continue;
                     }
@@ -1685,7 +1754,11 @@ void EloqStore::HandleGlobalArchiveRequest(GlobalArchiveRequest *req)
         BranchArchiveName(branch_, ShardTerm(req->DsShard()), tag);
 
     std::vector<TableIdent> all_partitions;
-    if (options_.cloud_store_path.empty())
+    if (!req->partitions_.empty())
+    {
+        all_partitions = req->partitions_;
+    }
+    else if (options_.cloud_store_path.empty())
     {
         std::error_code ec;
         for (const fs::path root : options_.store_path)
@@ -1815,6 +1888,7 @@ void EloqStore::HandleGlobalArchiveRequest(GlobalArchiveRequest *req)
                                    : ArchiveRequest::Action::Delete);
         archive_req->SetTag(tag);
         archive_req->SetTerm(term);
+        archive_req->SetCollectFiles(req->collect_files_);
         archive_req->SetDsShard(req->DsShard());
         req->archive_reqs_.push_back(std::move(archive_req));
     }
@@ -1927,7 +2001,12 @@ void EloqStore::HandleGlobalReopenRequest(GlobalReopenRequest *req)
 
     std::vector<TableIdent> partitions;
     std::unordered_set<TableIdent> remote_partitions;
-    if (Mode() == StoreMode::StandbyReplica)
+    if (!req->partitions_.empty())
+    {
+        partitions = req->partitions_;
+        remote_partitions.insert(partitions.begin(), partitions.end());
+    }
+    else if (Mode() == StoreMode::StandbyReplica)
     {
         std::vector<std::string> names;
         ListStandbyPartitionRequest list_request(&names);
@@ -2612,6 +2691,7 @@ void EloqStore::Stop()
         std::lock_guard<std::mutex> lk(ds_shard_mux_);
         for (DsShardSlot &slot : ds_shards_)
         {
+            slot.read_only_.store(false, std::memory_order_release);
             slot.state_.store(DsShardState::Detached,
                               std::memory_order_release);
             slot.term_.store(0, std::memory_order_release);

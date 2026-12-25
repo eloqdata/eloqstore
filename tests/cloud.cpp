@@ -235,7 +235,9 @@ TEST_CASE("cloud prewarm supports writes after restart", "[cloud][prewarm]")
     eloqstore::TableIdent tbl_id{"prewarm_single_write", 0};
     MapVerifier writer(tbl_id, store);
     writer.SetAutoClean(false);
-    writer.Upsert(0, 1);
+    // More than one data file: the last one is not prewarmed.
+    writer.SetValueSize(16 << 10);
+    writer.Upsert(0, 200);
     writer.Validate();
 
     store->Stop();
@@ -255,7 +257,7 @@ TEST_CASE("cloud prewarm supports writes after restart", "[cloud][prewarm]")
                                         !fs::is_empty(partition_path);
                              }));
 
-    writer.Upsert(1, 2);
+    writer.Upsert(100, 300);
     writer.Validate();
 
     store->Stop();
@@ -396,8 +398,12 @@ TEST_CASE("cloud prewarm respects cache budget", "[cloud][prewarm]")
     const auto partition_path =
         fs::path(options.store_path[0]) / tbl_id.ToString();
 
+    // The manifest and the last data file, which can still grow, are not
+    // prewarmed.
     uint64_t limit_bytes = options.local_space_limit;
-    uint64_t expected_target = std::min(limit_bytes, remote_bytes.value());
+    REQUIRE(remote_bytes.value() > 2 * options.DataFileSize());
+    uint64_t expected_target =
+        std::min(limit_bytes, remote_bytes.value() - options.DataFileSize());
 
     uint64_t local_size = 0;
     auto size_reached = [&]() -> bool
@@ -508,7 +514,7 @@ TEST_CASE("cloud reuse cache enforces budgets across restarts",
     CleanupStore(options);
 }
 
-TEST_CASE("cloud restore removes largest file id across all terms", "[cloud]")
+TEST_CASE("cloud restore removes the last file of every term", "[cloud]")
 {
     namespace fs = std::filesystem;
 
@@ -543,6 +549,10 @@ TEST_CASE("cloud restore removes largest file id across all terms", "[cloud]")
         std::ofstream(max_file_high_term).put('c');
     }
 
+    const fs::path finished_file =
+        partition_path /
+        eloqstore::BranchDataFileName(0, eloqstore::MainBranchName, 0);
+    REQUIRE(fs::exists(finished_file));
     REQUIRE(fs::exists(lower_high_term));
     REQUIRE(fs::exists(max_file_low_term));
     REQUIRE(fs::exists(max_file_high_term));
@@ -552,7 +562,8 @@ TEST_CASE("cloud restore removes largest file id across all terms", "[cloud]")
                              std::chrono::milliseconds(10),
                              [&]() { return store->Inited(); }));
 
-    REQUIRE(fs::exists(lower_high_term));
+    REQUIRE(fs::exists(finished_file));
+    REQUIRE(!fs::exists(lower_high_term));
     REQUIRE(!fs::exists(max_file_low_term));
     REQUIRE(!fs::exists(max_file_high_term));
 

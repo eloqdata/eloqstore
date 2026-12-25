@@ -248,14 +248,14 @@ void BatchWriteTask::Abort()
     ttl_batch_.clear();
 }
 
-KvError BatchWriteTask::Apply()
+KvError BatchWriteTask::Apply(uint64_t expiry_clock)
 {
     // directly go to low priority queue and wait for scheduling
     YieldToLowPQ();
     KvError err = MakeCowRoot();
     cow_meta_.compression_->SampleAndBuildDictionaryIfNeeded(data_batch_);
     CHECK_KV_ERR(err);
-    err = ApplyBatch(cow_meta_.root_id_, true);
+    err = ApplyBatch(cow_meta_.root_id_, true, ExpiryTimeMs(expiry_clock));
     if (err != KvError::NoError)
     {
         (void) WaitWrite();
@@ -269,7 +269,7 @@ KvError BatchWriteTask::Apply()
     }
     err = UpdateMeta();
     CHECK_KV_ERR(err);
-    TriggerTTL();
+    TriggerTTL(expiry_clock);
     return KvError::NoError;
 }
 
@@ -283,7 +283,7 @@ KvError BatchWriteTask::ApplyTTLBatch()
             assert(ttl_batch_[i - 1].key_ != ttl_batch_[i].key_);
         }
         SetBatch(ttl_batch_);
-        KvError err = ApplyBatch(cow_meta_.ttl_root_id_, false);
+        KvError err = ApplyBatch(cow_meta_.ttl_root_id_, false, 0);
         ttl_batch_.clear();
         return err;
     }
@@ -295,7 +295,7 @@ KvError BatchWriteTask::ApplyTTLBatch()
 
 KvError BatchWriteTask::ApplyBatch(PageId &root_id,
                                    bool update_ttl,
-                                   uint64_t now_ts)
+                                   uint64_t now_ms)
 {
     do_update_ttl_ = update_ttl;
     assert(!update_ttl || ttl_batch_.empty());
@@ -316,8 +316,6 @@ KvError BatchWriteTask::ApplyBatch(PageId &root_id,
 
     KvError err;
     size_t cidx = 0;
-    const uint64_t now_ms =
-        now_ts != 0 ? now_ts : utils::UnixTs<chrono::milliseconds>();
     while (cidx < data_batch_.size())
     {
         std::string_view batch_start_key = {data_batch_[cidx].key_.data(),
@@ -2013,7 +2011,7 @@ std::pair<bool, KvError> BatchWriteTask::TruncateDataPage(
     }
 }
 
-KvError BatchWriteTask::CleanExpiredKeys()
+KvError BatchWriteTask::CleanExpiredKeys(uint64_t expiry_clock)
 {
     // Scan from leftmost to get all expired keys.
     std::vector<DataPage> prefetched_pages;
@@ -2037,8 +2035,7 @@ KvError BatchWriteTask::CleanExpiredKeys()
     std::vector<WriteDataEntry> data_batch, ttl_batch;
     data_batch.reserve(128);
     ttl_batch.reserve(128);
-    const uint64_t now_ts_ms = utils::UnixTs<chrono::milliseconds>();
-    const uint64_t now_ts_us = utils::UnixTs<chrono::microseconds>();
+    const uint64_t now_ts_ms = ExpiryTimeMs(expiry_clock);
     uint64_t next_expire_ts = 0;
     do
     {
@@ -2051,8 +2048,10 @@ KvError BatchWriteTask::CleanExpiredKeys()
         }
         ttl_batch.emplace_back(std::string(ttl_key), "", 0, WriteOp::Delete);
         std::string key(ttl_key.substr(8));
+        // The TTL tree lists the key's current version, whatever its
+        // timestamp: this delete is newer than any.
         data_batch.emplace_back(
-            std::move(key), "", now_ts_us, WriteOp::Delete, expire_ts);
+            std::move(key), "", UINT64_MAX, WriteOp::Delete, expire_ts);
     } while (iter.Next() == KvError::NoError);
 
     if (ttl_batch.empty())
@@ -2072,7 +2071,7 @@ KvError BatchWriteTask::CleanExpiredKeys()
 
     assert(std::is_sorted(ttl_batch.begin(), ttl_batch.end()));
     SetBatch(ttl_batch);
-    err = ApplyBatch(cow_meta_.ttl_root_id_, false);
+    err = ApplyBatch(cow_meta_.ttl_root_id_, false, 0);
     CHECK_KV_ERR(err);
     cow_meta_.next_expire_ts_ = next_expire_ts;
     return UpdateMeta();

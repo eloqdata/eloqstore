@@ -300,26 +300,34 @@ bool Shard::AddKvRequest(KvRequest *req)
     return ret;
 }
 
-void Shard::EnqueueReopenWaiter(KvRequest *req)
+void Shard::EnqueueReopenWaiter(KvRequest *req, bool at_once)
 {
     CHECK(req->Type() != RequestType::Reopen);
     const TableIdent &tbl_id = req->TableId();
     auto [it, inserted] = pending_reopens_.try_emplace(tbl_id);
     auto &state = it->second;
     state.waiters_.push_back(req);
+    ReopenRequest *reopen_req = state.DriverRequest();
     if (!inserted)
     {
+        // A pending time means that the reopen has not been started yet.
+        if (at_once && state.IsCurrentInternalDriver(reopen_req) &&
+            reopen_req->PendingTime() != 0)
+        {
+            reopen_req->SetPendingTime(0);
+            EnqueueDelayedReopenRequest(reopen_req);
+        }
         return;
     }
 
-    ReopenRequest *reopen_req = state.DriverRequest();
     reopen_req->SetArgs(tbl_id);
     // The driver works for the waiter's data store shard, so it is counted
     // and gated like the waiter.
     reopen_req->SetDsShard(req->DsShard());
     reopen_req->SetTag("");
     reopen_req->SetClean(false);
-    reopen_req->SetPendingTime(store_->Options().auto_reopen_pending_time_us);
+    reopen_req->SetPendingTime(
+        at_once ? 0 : store_->Options().auto_reopen_pending_time_us);
     // The internal request bypasses ExecAsyn, which is where retry budgets are
     // normally seeded; without this initialization an OutOfMem while reopening
     // for waiters would fail every parked waiter instead of retrying.
@@ -363,8 +371,11 @@ void Shard::PromoteReadyDelayedReopenRequests()
 
         auto it = pending_reopens_.find(entry.tbl_id);
         if (it == pending_reopens_.end() ||
-            !it->second.IsCurrentInternalDriver(entry.request))
+            !it->second.IsCurrentInternalDriver(entry.request) ||
+            entry.request->PendingTime() == 0)
         {
+            // Another request has reopened the partition, or this one has
+            // already been started.
             continue;
         }
 
@@ -471,7 +482,7 @@ bool Shard::TryAddFileGc(const TableIdent &tbl_id)
     return true;
 }
 
-void Shard::AddPendingTTL(const TableIdent &tbl_id)
+void Shard::AddPendingTTL(const TableIdent &tbl_id, uint64_t expiry_clock)
 {
     // Send CleanExpiredRequest from internal.
     assert(!HasPendingTTL(tbl_id));
@@ -480,6 +491,7 @@ void Shard::AddPendingTTL(const TableIdent &tbl_id)
     PendingWriteQueue &pending_q = it->second;
     CleanExpiredRequest &req = pending_q.expire_req_;
     req.SetTableId(tbl_id);
+    req.expiry_clock_ = expiry_clock;
     // A write task of this partition calls this (WriteTask::TriggerTTL) to
     // queue a TTL cleanup for the data store shard it runs for; stamped with
     // that shard as in AddPendingCompact.
@@ -601,7 +613,7 @@ void Shard::OnReceivedReq(KvRequest *req)
             req->SetDone(KvError::InvalidArgs);
             return;
         }
-        EnqueueReopenWaiter(req);
+        EnqueueReopenWaiter(req, /*at_once=*/false);
         return;
     }
 
@@ -666,7 +678,16 @@ bool Shard::AdmitRequest(KvRequest *req)
     switch (store_->ShardState(ds_shard))
     {
     case EloqStore::DsShardState::Attached:
-        return true;
+        // A refresh and the clean-up of local files change this node's copy
+        // only.
+        if (!store_->ShardReadOnly(ds_shard) || req->ReadOnly() ||
+            req->Type() == RequestType::Reopen ||
+            req->Type() == RequestType::LocalGc)
+        {
+            return true;
+        }
+        err = KvError::NoPermission;
+        break;
     case EloqStore::DsShardState::Expired:
         err = KvError::ExpiredTerm;
         break;
@@ -785,8 +806,8 @@ KvError Shard::EvictDsShard(DsShardId ds_shard_id)
         }
     };
     // The partitions this worker shard holds state for: those with a root
-    // meta or an open file. The root meta may have been evicted while files
-    // stayed open, or the other way round, so both are collected into one set.
+    // meta, an open file or, in cloud mode, a cached file. Each can be there
+    // without the others, so all are collected into one set.
     std::unordered_set<TableIdent> partitions;
     index_mgr_.RootMetaManager()->CollectPartitions(partitions);
     const bool has_files = !store_->Options().store_path.empty();
@@ -838,12 +859,21 @@ KvError Shard::EvictDsShard(DsShardId ds_shard_id)
             }
             if (store_->Mode() == StoreMode::Cloud && has_dir)
             {
-                // The manifest may be advanced by the next owner; the sealed
-                // data files never change and stay cached.
+                // The next owner may advance the manifest.
                 note(static_cast<CloudStoreMgr *>(io_mgr)->DropLocalManifest(
                     tbl_id));
             }
             note(io_mgr->CloseTableFiles(tbl_id));
+            if (store_->Mode() == StoreMode::Cloud)
+            {
+                // The files that are still growing may be extended before the
+                // shard is attached here again. All others are complete and
+                // stay cached. The file ranges are read from the manifest
+                // then.
+                auto *cloud_mgr = static_cast<CloudStoreMgr *>(io_mgr);
+                note(cloud_mgr->DropGrowingFiles(tbl_id));
+                cloud_mgr->SetBranchFileMapping(tbl_id, {});
+            }
         }
         // No task runs on the partition, so no root meta is pinned.
         index_mgr_.RootMetaManager()->Erase(tbl_id);
@@ -1101,7 +1131,10 @@ bool Shard::ProcessReq(KvRequest *req)
         // An empty batch runs as a no-op Apply and completes normally.
         // Skipping StartTask here instead would leave running_ set and the
         // request never completed, wedging the partition's write queue.
-        StartTask(task, req, [task]() { return task->Apply(); });
+        StartTask(task,
+                  req,
+                  [task, expiry_clock = write_req->expiry_clock_]()
+                  { return task->Apply(expiry_clock); });
         return true;
     }
     case RequestType::Truncate:
@@ -1147,11 +1180,13 @@ bool Shard::ProcessReq(KvRequest *req)
         const std::string tag = archive_req->Tag();
         const uint64_t term = archive_req->Term();
         const ArchiveRequest::Action action = archive_req->GetAction();
-        auto lbd = [task, term, tag, action]() -> KvError
+        ArchivedFiles *files =
+            archive_req->collect_files_ ? &archive_req->files_ : nullptr;
+        auto lbd = [task, term, tag, action, files]() -> KvError
         {
             if (action == ArchiveRequest::Action::Create)
             {
-                return task->CreateArchive(tag);
+                return task->CreateArchive(tag, files);
             }
             return task->DeleteArchive(term, tag);
         };
@@ -1220,7 +1255,10 @@ bool Shard::ProcessReq(KvRequest *req)
         {
             return false;
         }
-        auto lbd = [task]() -> KvError { return task->CleanExpiredKeys(); };
+        const uint64_t expiry_clock =
+            static_cast<CleanExpiredRequest *>(req)->expiry_clock_;
+        auto lbd = [task, expiry_clock]() -> KvError
+        { return task->CleanExpiredKeys(expiry_clock); };
         StartTask(task, req, lbd);
         return true;
     }
@@ -1260,7 +1298,13 @@ bool Shard::ProcessReq(KvRequest *req)
     {
         AttachShardTask *task = task_mgr_.GetAttachShardTask();
         // StartTask gives the task the request's shard and that shard's term.
-        auto lbd = [task]() -> KvError { return task->Attach(); };
+        auto *attach_req = static_cast<AttachShardRequest *>(req);
+        auto lbd = [task, attach_req]() -> KvError
+        {
+            return attach_req->find_term_only_
+                       ? task->FindLargestTerm(attach_req->largest_term_)
+                       : task->Attach();
+        };
         StartTask(task, req, lbd);
         return true;
     }
@@ -1384,8 +1428,15 @@ void Shard::OnTaskFinished(KvTask *task)
     else if (__builtin_expect(err == KvError::ResourceMissing, 0))
     {
         const StoreMode mode = store_->Mode();
+        // Whether another node may have replaced the manifest, so that a new
+        // one no longer refers to the missing file.
+        const bool replaced_by_others =
+            mode == StoreMode::Cloud || mode == StoreMode::StandbyReplica ||
+            (mode == StoreMode::StandbyMaster &&
+             task->ds_shard_id_ != kUnsetDsShard &&
+             store_->ShardReadOnly(task->ds_shard_id_));
         if (req->AutoReopenRetry() && req->reopen_retry_remaining_ > 0 &&
-            (mode == StoreMode::Cloud || mode == StoreMode::StandbyReplica))
+            replaced_by_others)
         {
             CHECK(req->TableId().IsValid());
             --req->reopen_retry_remaining_;
@@ -1493,7 +1544,7 @@ void Shard::OnTaskFinished(KvTask *task)
 
     if (__builtin_expect(auto_reopen, 0))
     {
-        EnqueueReopenWaiter(req);
+        EnqueueReopenWaiter(req, /*at_once=*/true);
         return;
     }
 

@@ -477,7 +477,7 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
     cleared_local_state = false;
     CHECK(eloq_store != nullptr);
     const StoreMode mode = eloq_store->Mode();
-    if (mode != StoreMode::Cloud && mode != StoreMode::StandbyReplica)
+    if (mode == StoreMode::Local)
     {
         LOG(ERROR) << "InstallExternalSnapshot invalid mode, table "
                    << tbl_ident << ", mode " << static_cast<int>(mode)
@@ -485,56 +485,126 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
         return KvError::InvalidArgs;
     }
 
-    auto [root_handle, root_err] = FindRoot(tbl_ident);
-    if (root_err == KvError::NoError)
+    // Where the content of the loaded manifest ends. The files at these two
+    // places may have grown since they were downloaded; all files before them
+    // are complete.
+    struct FileEnd
     {
-        RootMeta *old_meta = root_handle.Get();
-        if (old_meta != nullptr && old_meta->mapper_ != nullptr)
+        TypedFileId file_id_;
+        std::string branch_name_;
+        uint64_t term_{0};
+        uint64_t offset_{0};
+    };
+    std::vector<FileEnd> growing_files;
+    const bool root_known = root_meta_mgr_.Find(tbl_ident) != nullptr;
+    auto [root_handle, root_err] = FindRoot(tbl_ident);
+    const bool root_loaded = root_err == KvError::NoError &&
+                             root_handle.Get() != nullptr &&
+                             root_handle.Get()->mapper_ != nullptr;
+    if (root_loaded && mode == StoreMode::Cloud)
+    {
+        auto add_file_end = [&](const PageMapper &mapper,
+                                bool is_segment,
+                                uint8_t pages_per_file_shift,
+                                uint64_t page_size)
         {
-            FilePageId max_fp_id =
-                old_meta->mapper_->FilePgAllocator()->MaxFilePageId();
-            FileId max_file_id = max_fp_id >> Options()->pages_per_file_shift;
+            const FilePageId end = mapper.FilePgAllocator()->MaxFilePageId();
+            const FileId file_id = end >> pages_per_file_shift;
             const uint64_t page_in_file =
-                max_fp_id &
-                ((uint64_t{1} << Options()->pages_per_file_shift) - 1);
-            const uint64_t offset = page_in_file * Options()->data_page_size;
-            if (mode == StoreMode::Cloud &&
-                max_file_id <= IouringMgr::LruFD::kMaxDataFile)
+                end & ((uint64_t{1} << pages_per_file_shift) - 1);
+            // At a file boundary the last file is full, and the next one does
+            // not exist yet.
+            if (page_in_file == 0 || file_id > IouringMgr::LruFD::kMaxDataFile)
             {
-                auto *cloud_mgr = static_cast<CloudStoreMgr *>(IoMgr());
-                std::string branch_name;
-                uint64_t term;
-                if (!IoMgr()->GetBranchNameAndTerm(
-                        tbl_ident, DataFileKey(max_file_id), branch_name, term))
-                {
-                    branch_name = IoMgr()->GetActiveBranch();
-                    term = IoMgr()->ProcessTerm();
-                }
-                KvError sync_err =
-                    cloud_mgr->DownloadFile(tbl_ident,
-                                            DataFileKey(max_file_id),
-                                            branch_name,
-                                            term,
-                                            true,
-                                            offset);
-                if (sync_err != KvError::NoError &&
-                    sync_err != KvError::NotFound &&
-                    sync_err != KvError::ResourceMissing)
-                {
-                    return sync_err;
-                }
+                return;
             }
+            FileEnd file{is_segment ? SegmentFileKey(file_id)
+                                    : DataFileKey(file_id)};
+            if (IoMgr()->GetBranchNameAndTerm(
+                    tbl_ident, file.file_id_, file.branch_name_, file.term_))
+            {
+                file.offset_ = page_in_file * page_size;
+                growing_files.push_back(std::move(file));
+            }
+        };
+        const RootMeta &old_meta = *root_handle.Get();
+        add_file_end(*old_meta.mapper_,
+                     false,
+                     Options()->pages_per_file_shift,
+                     Options()->data_page_size);
+        if (old_meta.segment_mapper_ != nullptr)
+        {
+            add_file_end(*old_meta.segment_mapper_,
+                         true,
+                         Options()->segments_per_file_shift,
+                         Options()->segment_size);
         }
+    }
+
+    if (mode == StoreMode::StandbyMaster && !root_known &&
+        root_err == KvError::NoError)
+    {
+        // The new manifest was in place before this call (InstallCheckpoint),
+        // and FindRoot has just loaded it.
+        return KvError::NoError;
     }
 
     ManifestFilePtr manifest;
     KvError err = KvError::NoError;
-    if (mode == StoreMode::Cloud)
+    if (mode == StoreMode::StandbyMaster)
+    {
+        auto [m, local_err] = IoMgr()->GetManifest(tbl_ident);
+        err = local_err;
+        manifest = std::move(m);
+    }
+    else if (mode == StoreMode::Cloud)
     {
         auto *cloud_mgr = static_cast<CloudStoreMgr *>(IoMgr());
         auto [m, cloud_err] = cloud_mgr->RefreshManifest(tbl_ident, reopen_tag);
         err = cloud_err;
         manifest = std::move(m);
+        if (err == KvError::NoError)
+        {
+            // Only now, with the new manifest at hand: the owner uploads the
+            // files before the manifest that refers to them, so what is
+            // downloaded from here on has all the new manifest needs.
+            KvError file_err = root_loaded
+                                   ? KvError::NoError
+                                   : cloud_mgr->DropGrowingFiles(tbl_ident);
+            for (const FileEnd &file : growing_files)
+            {
+                KvError refresh_err =
+                    cloud_mgr->RefreshGrowingFile(tbl_ident,
+                                                  file.file_id_,
+                                                  file.branch_name_,
+                                                  file.term_,
+                                                  file.offset_);
+                // A file deleted from the cloud is not used by the new
+                // manifest.
+                if (refresh_err != KvError::NoError &&
+                    refresh_err != KvError::NotFound &&
+                    refresh_err != KvError::ResourceMissing)
+                {
+                    file_err = refresh_err;
+                }
+            }
+            if (file_err != KvError::NoError)
+            {
+                LOG(ERROR) << "InstallExternalSnapshot failed to refresh the "
+                              "growing files of table "
+                           << tbl_ident << ", tag " << reopen_tag << ", error "
+                           << ErrorString(file_err);
+                // The local manifest is already the new one. Remove it, so
+                // that it is not loaded together with the outdated files.
+                manifest = nullptr;
+                KvError drop_err = cloud_mgr->DropLocalManifest(tbl_ident);
+                LOG_IF(ERROR, drop_err != KvError::NoError)
+                    << "InstallExternalSnapshot failed to drop the local "
+                       "manifest of table "
+                    << tbl_ident << ": " << ErrorString(drop_err);
+                return file_err;
+            }
+        }
     }
     else if (mode == StoreMode::StandbyReplica)
     {

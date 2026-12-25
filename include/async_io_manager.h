@@ -686,7 +686,8 @@ public:
      * @param[in,out] partitions Receives the partitions; what it already
      * holds is kept, so several sources can collect into one set.
      */
-    void CollectPartitions(std::unordered_set<TableIdent> &partitions) const;
+    virtual void CollectPartitions(
+        std::unordered_set<TableIdent> &partitions) const;
 
     /**
      * @brief Get the number of currently open file descriptors.
@@ -711,7 +712,31 @@ public:
     }
 
     virtual KvError TryCleanupLocalPartitionDir(const TableIdent &tbl_id);
+    /**
+     * @brief Deletes a partition's manifests of the active branch: this term's
+     * and those of earlier terms, one of which is the partition's current
+     * manifest until this term opens the partition. Archives stay.
+     *
+     * @param tbl_id The partition.
+     * @return NoError, also when there was nothing to delete; else the error of
+     * the listing or of the first file that could not be deleted.
+     */
     KvError DropManifest(const TableIdent &tbl_id) override;
+    /**
+     * @brief Whether DropManifest() deletes a manifest.
+     * @param suffix The manifest's file name without "manifest_".
+     * @return True if the manifest belongs to the active branch and to this
+     * term or an earlier one, and is not an archive.
+     */
+    bool IsDroppedManifest(std::string_view suffix) const;
+    /**
+     * @brief Deletes manifest files of a partition from the local disk.
+     * @param tbl_id The partition.
+     * @param names The file names. Those that do not exist are skipped.
+     * @return NoError, or the first error.
+     */
+    KvError UnlinkManifests(const TableIdent &tbl_id,
+                            std::span<const std::string> names);
 
     static constexpr uint64_t oflags_dir = O_DIRECTORY | O_RDONLY;
 
@@ -1219,6 +1244,45 @@ public:
     KvError AbortWrite(const TableIdent &tbl_id) override;
     KvError DropManifest(const TableIdent &tbl_id) override;
     KvError DropLocalManifest(const TableIdent &tbl_id) override;
+    /**
+     * @brief Also collects the partitions that have closed files in the local
+     * cache, or whose file ranges are known.
+     * @param[in,out] partitions Receives the partitions.
+     */
+    void CollectPartitions(
+        std::unordered_set<TableIdent> &partitions) const override;
+    /**
+     * @brief Deletes the local copies of a partition's growing files: the last
+     * data file and the last segment file of the manifest this node loaded.
+     *
+     * Another node may have appended to them since they were downloaded, under
+     * the same names. Call it before a newer manifest is installed for a
+     * partition whose root is not loaded, or when the partition's data store
+     * shard is detached: no task may be reading the files. The next access
+     * downloads them again. All other cached files are complete and stay.
+     *
+     * @param tbl_id The partition.
+     * @return NoError, also when none of them is cached; else the first close
+     * or unlink error.
+     */
+    KvError DropGrowingFiles(const TableIdent &tbl_id);
+    /**
+     * @brief Brings the local copy of a growing file up to date, in place, so
+     * that tasks that have it open see the new content.
+     *
+     * @param tbl_id The partition.
+     * @param file_id The data or segment file.
+     * @param branch_name The file's branch.
+     * @param term The file's term.
+     * @param offset Where the content that may be missing starts.
+     * @return NoError, also when the file is not cached; else the download's
+     * error.
+     */
+    KvError RefreshGrowingFile(const TableIdent &tbl_id,
+                               TypedFileId file_id,
+                               std::string_view branch_name,
+                               uint64_t term,
+                               uint64_t offset);
 
     ObjectStore &GetObjectStore()
     {
@@ -1349,6 +1413,15 @@ public:
     std::tuple<uint64_t, std::string, KvError> ReadTermFile(
         std::string_view branch_name, DsShardId ds_shard_id);
     /**
+     * @brief Finds the largest term a data store shard's data was written in:
+     * the one in its term file or, when that does not exist, the largest one
+     * in the names of the store's files. Changes nothing. Run from a task.
+     *
+     * @param ds_shard_id The data store shard.
+     * @return {term, error}; {0, NoError} when there is no data.
+     */
+    std::pair<uint64_t, KvError> FindLargestTerm(DsShardId ds_shard_id);
+    /**
      * @brief Raises a data store shard's term file, CURRENT_TERM_<branch>_<id>,
      * to a term with a compare-and-swap, or learns that a newer term holds
      * it. Run from a task.
@@ -1371,6 +1444,74 @@ public:
 
 private:
     void WaitForCloudTasksToDrain();
+    /**
+     * @brief Waits for a cloud slot (AcquireCloudSlot) to load a manifest or to
+     * refresh a cached file.
+     *
+     * A task whose data store shard is being detached gets none and ends: the
+     * detach waits for the shard's tasks and then drops what they loaded, and a
+     * refresh of the whole shard can have hundreds of them waiting here.
+     *
+     * @param task The running task.
+     * @return NoError with a slot taken; NotRunning, without one, when the
+     * shard is being detached.
+     */
+    KvError AcquireLoadSlot(KvTask *task);
+    /**
+     * @brief Lists a partition's manifests in the cloud, archives included.
+     *
+     * @param tbl_id The partition.
+     * @param[out] suffixes The object names without the partition's directory
+     * and without "manifest_".
+     * @return NoError; NotRunning when the data store shard is being detached;
+     * else the listing's error.
+     */
+    KvError ListCloudManifests(const TableIdent &tbl_id,
+                               std::vector<std::string> &suffixes);
+    /**
+     * @brief Finds the highest term a partition has a manifest of in the
+     * cloud. Archives do not count.
+     *
+     * @param tbl_id The partition.
+     * @return {term, error}; NotFound when the partition has no manifest,
+     * NotRunning when the data store shard is being detached.
+     */
+    std::pair<uint64_t, KvError> FindNewestManifestTerm(
+        const TableIdent &tbl_id);
+    /**
+     * @brief Downloads a manifest of the active branch into memory. Changes
+     * nothing, neither locally nor in the cloud.
+     *
+     * @param tbl_id The partition.
+     * @param term The manifest's term.
+     * @param[out] buffer The manifest. Give it back with RecycleBuffer.
+     * @return NoError; NotFound when there is no such manifest; NotRunning when
+     * the data store shard is being detached; else the download's error.
+     */
+    KvError DownloadManifestToBuffer(const TableIdent &tbl_id,
+                                     uint64_t term,
+                                     DirectIoBuffer &buffer);
+    /**
+     * @brief Says whether the prewarmer may cache a file: only a data or
+     * segment file that the partition's manifest refers to and that cannot
+     * grow any more.
+     *
+     * Uses the file ranges of the manifest this node loaded, or, for a
+     * partition not loaded yet, those of the newest manifest in the cloud.
+     *
+     * @param file The file, as listed in the cloud.
+     * @param file_id Its typed file id.
+     * @return {whether to download it, error}. No manifest is not an error.
+     */
+    std::pair<bool, KvError> ShouldPrewarm(const PrewarmFile &file,
+                                           TypedFileId file_id);
+    /**
+     * @brief Unlinks a closed file from the local cache.
+     * @param key The file.
+     * @return NoError, also when the file is not cached; else the unlink's
+     * error.
+     */
+    KvError DropClosedFile(const FileKey &key);
     FileKey BuildFileKey(const LruFD &fd) const;
     void RegisterClosedFileAndTryGc(FileKey key);
 
@@ -1453,6 +1594,26 @@ private:
     void EnqueClosedFile(FileKey key);
     bool HasEvictableFile() const;
     int ReserveCacheSpace(size_t size);
+    /**
+     * @brief Makes a downloaded manifest the partition's local manifest of the
+     * shard's term, tracked as a cached file. The cloud may have no manifest
+     * of that term: without the tracking, opening the file would look for it
+     * there.
+     * @param tbl_id The partition.
+     * @param dir_fd The partition's open directory.
+     * @param filename The downloaded manifest in that directory.
+     * @return The error of the rename, if any.
+     */
+    KvError PromoteLocalManifest(const TableIdent &tbl_id,
+                                 FdIdx dir_fd,
+                                 const std::string &filename);
+    /**
+     * @brief Opens the manifest that PromoteLocalManifest() put in place.
+     * @param tbl_id The partition.
+     * @return The manifest; TryAgain if it was evicted meanwhile.
+     */
+    std::pair<ManifestFilePtr, KvError> OpenPromotedManifest(
+        const TableIdent &tbl_id);
     size_t EstimateFileSize(TypedFileId file_id) const;
     size_t EstimateFileSize(std::string_view filename) const;
     void InitBackgroundJob() override;
@@ -1571,6 +1732,11 @@ private:
 
     // Prewarm statistics
     PrewarmStats prewarm_stats_;
+    /**
+     * @brief File ranges of the partitions the current prewarm round met before
+     * their roots were loaded. Cleared when the round ends.
+     */
+    std::unordered_map<TableIdent, BranchFileMapping> prewarm_file_ranges_;
 
     DirectIoBufferPool direct_io_buffer_pool_;
     ObjectStore obj_store_;
@@ -1598,6 +1764,13 @@ public:
         const TableIdent &tbl_id);
 
 private:
+    /**
+     * @brief Opens the manifest of the shard's current term, also while
+     * InstallCheckpoint puts a new one in its place.
+     * @param tbl_id The partition.
+     * @return The old manifest or the new one; NotFound if there is none.
+     */
+    std::pair<ManifestFilePtr, KvError> OpenManifest(const TableIdent &tbl_id);
     void WaitForStandbyTasksToDrain();
     std::string BuildRemoteFilePath(const TableIdent &tbl_id,
                                     std::string_view filename) const;

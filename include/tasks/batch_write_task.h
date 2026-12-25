@@ -24,16 +24,34 @@ public:
     void Abort() override;
 
     void SetBatch(std::span<WriteDataEntry> entries);
-    KvError Apply();
+
+    /**
+     * @brief Applies the batch, then queues a TTL cleanup if one is due.
+     * @param expiry_clock The time by which entries have expired
+     * (BatchWriteRequest::expiry_clock_).
+     */
+    KvError Apply(uint64_t expiry_clock);
 
     KvError Truncate(std::string_view trunc_pos);
 
-    KvError CleanExpiredKeys();
+    /**
+     * @brief Deletes the keys that have expired, which the TTL tree lists.
+     * @param expiry_clock The time by which entries have expired
+     * (BatchWriteRequest::expiry_clock_).
+     */
+    KvError CleanExpiredKeys(uint64_t expiry_clock);
 
     KvError Drop();
 
 private:
-    KvError ApplyBatch(PageId &root_id, bool update_ttl, uint64_t now_ts = 0);
+    /**
+     * @brief Merges the batch into a tree.
+     * @param[in,out] root_id The root of the tree.
+     * @param update_ttl Whether to collect the changes to the TTL tree.
+     * @param now_ms The time by which entries have expired, in milliseconds; 0
+     * if none has. The TTL tree's own entries never expire.
+     */
+    KvError ApplyBatch(PageId &root_id, bool update_ttl, uint64_t now_ms);
     KvError ApplyTTLBatch();
     KvError ApplyOnePage(size_t &cidx, uint64_t now_ms);
 

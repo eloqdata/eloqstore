@@ -26,6 +26,8 @@ struct PrewarmStats
     size_t total_files_pulled{0};
     size_t files_skipped_filtered{0};
     size_t files_skipped_missing{0};
+    /** Files that can still grow, or that the manifest does not refer to. */
+    size_t files_skipped_growing{0};
     size_t files_failed{0};
     std::chrono::steady_clock::time_point start_time;
     std::chrono::steady_clock::time_point end_time;
@@ -72,7 +74,6 @@ struct PrewarmFile
     uint64_t term{0};
     std::string branch_name;
     size_t file_size;
-    bool is_manifest;
     bool is_segment{false};
     std::string mod_time;
 };

@@ -105,6 +105,10 @@ doc 02); a writer that discovers a newer published term gets
 `KvError::ExpiredTerm` and must stop — this fences zombie writers after
 failover. Readers/GC treat *newer-term* files conservatively (see BranchGuard
 below). `ManifestTermFromFilename` etc. parse terms back out of names.
+A term is part of a file's name, so term 0 is a term like any other: an open
+fd is reused only for the term it was opened with (Local mode, which has no
+terms, excepted). `EloqStore::FindLargestTerm` finds the largest term of
+existing data (doc 02).
 
 ## Branches
 

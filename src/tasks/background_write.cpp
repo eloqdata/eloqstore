@@ -5,6 +5,7 @@
 #include <memory>  // for std::shared_ptr
 #include <string>
 
+#include "file_gc.h"
 #include "global_registered_memory.h"
 #include "storage/mem_cached_page.h"
 #include "storage/shard.h"
@@ -515,10 +516,15 @@ KvError BackgroundWrite::DoCompactSegmentFile()
     return KvError::NoError;
 }
 
-KvError BackgroundWrite::CreateArchive(std::string_view tag)
+KvError BackgroundWrite::CreateArchive(std::string_view tag,
+                                       ArchivedFiles *files)
 {
     assert(Options()->data_append_mode);
     assert(Options()->num_retained_archives > 0);
+    if (files != nullptr)
+    {
+        *files = ArchivedFiles();
+    }
 
     auto [root_handle, err] = shard->IndexManager()->FindRoot(tbl_ident_);
     if (err == KvError::NotFound)
@@ -605,9 +611,59 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag)
     DLOG(INFO) << "CreateArchive done, table=" << tbl_ident_
                << ", term=" << IoMgr()->ProcessTerm() << ", tag=" << tag;
 
+    if (files != nullptr)
+    {
+        // The archive is written, so nothing it refers to can go away while
+        // the files are listed.
+        return ListArchivedFiles(mapping,
+                                 max_fp_id,
+                                 seg_mapping,
+                                 max_seg_fp_id,
+                                 branch_metadata.file_ranges,
+                                 *files);
+    }
+
     LOG(INFO) << "created archive for partition " << tbl_ident_ << " with tag "
               << tag;
 
+    return KvError::NoError;
+}
+
+KvError BackgroundWrite::ListArchivedFiles(const MappingSnapshot *mapping,
+                                           FilePageId max_fp_id,
+                                           const MappingSnapshot *seg_mapping,
+                                           FilePageId max_seg_fp_id,
+                                           const BranchFileMapping &file_ranges,
+                                           ArchivedFiles &files) const
+{
+    const KvOptions *opts = Options();
+    RetainedFiles data_files;
+    bool complete = GetRetainedFiles(data_files,
+                                     mapping->mapping_tbl_,
+                                     file_ranges,
+                                     opts->pages_per_file_shift,
+                                     /*is_segment=*/false);
+    RetainedFiles segment_files;
+    if (seg_mapping != nullptr)
+    {
+        complete = GetRetainedFiles(segment_files,
+                                    seg_mapping->mapping_tbl_,
+                                    file_ranges,
+                                    opts->segments_per_file_shift,
+                                    /*is_segment=*/true) &&
+                   complete;
+    }
+    if (!complete)
+    {
+        LOG(ERROR) << "The archive of partition " << tbl_ident_
+                   << " refers to a file whose name is unknown";
+        return KvError::Corrupted;
+    }
+    files.data_files_.assign(data_files.begin(), data_files.end());
+    files.segment_files_.assign(segment_files.begin(), segment_files.end());
+    files.data_file_end_ = max_fp_id >> opts->pages_per_file_shift;
+    files.segment_file_end_ = max_seg_fp_id >> opts->segments_per_file_shift;
+    files.exists_ = true;
     return KvError::NoError;
 }
 

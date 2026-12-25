@@ -422,9 +422,12 @@ struct KvOptions
     uint8_t auto_reopen_retry_times = 10;
     uint8_t auto_oom_retry_times = 5;
     /**
-     * @brief Pending time in microseconds for auto-reopen requests.
-     * The reopen will wait up to this duration for pending writes to complete
-     * before executing.
+     * @brief How long a read that asks for a reopen first
+     * (KvRequest::SetReopen) waits before the store reopens the partition, in
+     * microseconds. Such a read needs newer data than the store has, and the
+     * partition's owner may still have to write it. If something else reopens
+     * the partition earlier, the wait ends then. A read that misses a file
+     * does not wait.
      */
     uint64_t auto_reopen_pending_time_us = 10'000'000;
 

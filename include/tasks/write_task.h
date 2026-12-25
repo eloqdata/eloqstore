@@ -117,7 +117,21 @@ protected:
      */
     static bool MapperExceedsAmplification(const PageMapper *mapper,
                                            uint32_t amp_factor);
-    void TriggerTTL();
+    /**
+     * @brief The time by which entries have expired.
+     * @param expiry_clock The clock a request gives
+     * (BatchWriteRequest::expiry_clock_).
+     * @return The clock itself, or the machine's time for kMachineClock, in
+     * milliseconds.
+     */
+    static uint64_t ExpiryTimeMs(uint64_t expiry_clock);
+
+    /**
+     * @brief Queues a TTL cleanup of the partition if a key has expired.
+     * @param expiry_clock The time by which keys have expired, for the cleanup
+     * too (BatchWriteRequest::expiry_clock_).
+     */
+    void TriggerTTL(uint64_t expiry_clock);
 
     // Cache-first read-only load (type 2): use when inspecting a data page
     // without modifying it.

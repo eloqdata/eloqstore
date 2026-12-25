@@ -173,6 +173,39 @@ TEST_CASE("local mode drop removes local partition directory", "[gc][local]")
     CleanupStore(local_gc_opts);
 }
 
+TEST_CASE("local GC removes files that share an id but not a term",
+          "[gc][local]")
+{
+    CleanupStore(local_gc_opts);
+
+    eloqstore::EloqStore *store = InitStore(local_gc_opts);
+    const eloqstore::TableIdent tbl_id = {"gc_test", 1};
+    MapVerifier tester(tbl_id, store, false);
+    tester.SetValueSize(1000);
+    tester.Upsert(0, 100);
+    tester.Validate();
+
+    // The first file of an earlier term that ended before its manifest was
+    // written; the store has its own file 0 open.
+    const fs::path dir =
+        fs::path(local_gc_opts.store_path.front()) / tbl_id.ToString();
+    REQUIRE(fs::exists(dir / eloqstore::BranchDataFileName(0, "main", 0)));
+    fs::copy_file(dir / eloqstore::BranchDataFileName(0, "main", 0),
+                  dir / eloqstore::BranchDataFileName(0, "main", 7));
+
+    eloqstore::DropRequest drop_req;
+    drop_req.SetArgs(tbl_id);
+    store->ExecSync(&drop_req);
+    REQUIRE(drop_req.Error() == eloqstore::KvError::NoError);
+    REQUIRE(WaitForCondition(
+        5s,
+        20ms,
+        [&]() { return !CheckLocalPartitionExists(local_gc_opts, tbl_id); }));
+
+    store->Stop();
+    CleanupStore(local_gc_opts);
+}
+
 TEST_CASE("cloud mode truncate remote directory cleanup", "[gc][cloud]")
 {
     eloqstore::KvOptions options = cloud_gc_opts;

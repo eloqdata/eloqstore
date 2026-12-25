@@ -62,8 +62,9 @@ KvError BuildRetainedFiles(const TableIdent &tbl_id,
 
     absl::flat_hash_set<RetainedFileKey> file_keys;
     file_keys.reserve(approx_file_cnt);
-    const BranchFileMapping &file_ranges =
-        IoMgr()->GetBranchFileMapping(tbl_id);
+    // A copy: this task yields below, and a partition that another task adds
+    // meanwhile may move the originals of all partitions.
+    const BranchFileMapping file_ranges = IoMgr()->GetBranchFileMapping(tbl_id);
     for (const MappingSnapshot::Ref &mapping : snapshot_array)
     {
         GetRetainedFiles(
@@ -940,7 +941,13 @@ bool WriteTask::MapperExceedsAmplification(const PageMapper *mapper,
                static_cast<double>(amp_factor);
 }
 
-void WriteTask::TriggerTTL()
+uint64_t WriteTask::ExpiryTimeMs(uint64_t expiry_clock)
+{
+    return expiry_clock == kMachineClock ? utils::UnixTs<chrono::milliseconds>()
+                                         : expiry_clock;
+}
+
+void WriteTask::TriggerTTL(uint64_t expiry_clock)
 {
     if (shard->HasPendingTTL(tbl_ident_))
     {
@@ -957,10 +964,9 @@ void WriteTask::TriggerTTL()
     {
         return;
     }
-    const uint64_t now_ts = utils::UnixTs<chrono::milliseconds>();
-    if (meta->next_expire_ts_ <= now_ts)
+    if (meta->next_expire_ts_ <= ExpiryTimeMs(expiry_clock))
     {
-        shard->AddPendingTTL(tbl_ident_);
+        shard->AddPendingTTL(tbl_ident_, expiry_clock);
     }
 }
 

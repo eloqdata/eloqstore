@@ -635,6 +635,27 @@ inline bool IsBranchArchive(std::string_view filename)
     return ts.has_value();
 }
 
+/**
+ * @brief The term in the name of a data, segment, manifest or archive file.
+ *
+ * @param filename The file's name, without directories.
+ * @return The term; nothing for any other file.
+ */
+inline std::optional<uint64_t> TermOfFileName(std::string_view filename)
+{
+    auto [type, suffix] = ParseFileName(filename);
+    FileId file_id = 0;
+    std::string_view branch_name;
+    uint64_t term = 0;
+    std::optional<std::string> tag;
+    const bool parsed =
+        type == FileNameManifest
+            ? ParseManifestFileSuffix(suffix, branch_name, term, tag)
+            : (type == FileNameData || type == FileNameSegment) &&
+                  ParseDataFileSuffix(suffix, file_id, branch_name, term);
+    return parsed ? std::optional<uint64_t>(term) : std::nullopt;
+}
+
 // Check if filename is a branch data file
 inline bool IsBranchDataFile(std::string_view filename)
 {
@@ -686,6 +707,33 @@ inline bool GetBranchNameAndTerm(const BranchFileMapping &mapping,
     branch_name = it->branch_name_;
     term = it->term_;
     return true;
+}
+
+/**
+ * @brief Says whether a manifest's file ranges show a file as complete.
+ *
+ * Data and segment files are append-only and written one after the other, so
+ * only the last file of each class can still grow: every file with a lower id
+ * keeps the content it has. A later manifest may refer to pages that the last
+ * file did not have yet.
+ *
+ * @param mapping The manifest's file ranges.
+ * @param file_id The data or segment file.
+ * @return True if the file cannot grow any more. False for the last file of
+ * its class, for a file the manifest does not know, and when @p mapping is
+ * empty.
+ */
+inline bool IsCompleteFile(const BranchFileMapping &mapping,
+                           TypedFileId file_id)
+{
+    if (mapping.empty())
+    {
+        return false;
+    }
+    const BranchFileRange &last = mapping.back();
+    return file_id.ToFileId() < (file_id.IsSegmentFile()
+                                     ? last.max_segment_file_id_
+                                     : last.max_file_id_);
 }
 
 // Serialize BranchFileMapping to string

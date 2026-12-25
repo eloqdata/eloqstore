@@ -554,6 +554,14 @@ public:
 
     // input
     std::vector<WriteDataEntry> batch_;
+    /**
+     * The time by which this write, and the TTL cleanup it may start, decide
+     * what has expired: entries whose expire_ts is not later are dropped. In
+     * milliseconds; 0 drops none, kMachineClock follows the machine's clock. A
+     * caller that recovers from a log of its own sets it, so as to keep the
+     * expired entries that the log may still have updates for.
+     */
+    uint64_t expiry_clock_{kMachineClock};
 };
 
 class TruncateRequest : public WriteRequest
@@ -593,6 +601,16 @@ public:
     void SetArgs(std::string table_name);
     const std::string &TableName() const;
 
+    /**
+     * @brief The request of each partition of the table, once this one is
+     * done.
+     * @return One request per partition.
+     */
+    const std::vector<std::unique_ptr<DropRequest>> &Drops() const
+    {
+        return drop_reqs_;
+    }
+
 private:
     std::string table_name_;
     std::vector<std::unique_ptr<DropRequest>> drop_reqs_;
@@ -600,6 +618,25 @@ private:
     std::atomic<uint8_t> first_error_{static_cast<uint8_t>(KvError::NoError)};
 
     friend class EloqStore;
+};
+
+/**
+ * @brief The files that one partition's archive refers to. With the archive's
+ * manifest they are all that another node needs to open the partition as it
+ * was archived.
+ */
+struct ArchivedFiles
+{
+    /** False if the partition has no data. It has no archive then. */
+    bool exists_{false};
+    std::vector<RetainedFileKey> data_files_;
+    std::vector<RetainedFileKey> segment_files_;
+    /**
+     * The data file that the next page goes to. The files before it are full
+     * and never change again.
+     */
+    FileId data_file_end_{0};
+    FileId segment_file_end_{0};  ///< The same for segment files.
 };
 
 class ArchiveRequest : public WriteRequest
@@ -646,12 +683,34 @@ public:
         return action_;
     }
 
+    /**
+     * @brief Asks for the list of files the archive refers to.
+     * @param collect Whether Files() is filled in by Action::Create.
+     */
+    void SetCollectFiles(bool collect)
+    {
+        collect_files_ = collect;
+    }
+
+    /**
+     * @brief The files the archive refers to, once the request succeeded.
+     * @return Empty unless SetCollectFiles() asked for them.
+     */
+    const ArchivedFiles &Files() const
+    {
+        return files_;
+    }
+
 private:
     static constexpr uint64_t kUseProcessTerm =
         std::numeric_limits<uint64_t>::max();
     std::string tag_;
     uint64_t term_{kUseProcessTerm};
     Action action_{Action::Create};
+    bool collect_files_{false};  ///< See SetCollectFiles().
+    ArchivedFiles files_;        ///< See Files().
+
+    friend class Shard;
 };
 
 class GlobalArchiveRequest : public KvRequest
@@ -698,6 +757,35 @@ public:
         return action_;
     }
 
+    /**
+     * @brief Limits the request to some partitions.
+     * @param partitions The partitions; empty for all of the data store
+     * shard.
+     */
+    void SetPartitions(std::vector<TableIdent> partitions)
+    {
+        partitions_ = std::move(partitions);
+    }
+
+    /**
+     * @brief Asks for the files each archive refers to
+     * (ArchiveRequest::SetCollectFiles).
+     * @param collect Whether to collect them.
+     */
+    void SetCollectFiles(bool collect)
+    {
+        collect_files_ = collect;
+    }
+
+    /**
+     * @brief The request of each partition, once this one is done.
+     * @return One request per partition.
+     */
+    const std::vector<std::unique_ptr<ArchiveRequest>> &Archives() const
+    {
+        return archive_reqs_;
+    }
+
     // The archive name produced by HandleGlobalArchiveRequest.
     // Callers should read this after a successful ExecSync.
     const std::string &ResultArchive() const
@@ -712,6 +800,8 @@ private:
     uint64_t term_{kUseProcessTerm};
     Action action_{Action::Create};
     std::string result_archive_;
+    std::vector<TableIdent> partitions_;  ///< See SetPartitions().
+    bool collect_files_{false};           ///< See SetCollectFiles().
     std::vector<std::unique_ptr<ArchiveRequest>> archive_reqs_;
     std::atomic<uint32_t> pending_{0};
     std::atomic<uint8_t> first_error_{static_cast<uint8_t>(KvError::NoError)};
@@ -736,9 +826,20 @@ public:
         return tag_;
     }
 
+    /**
+     * @brief Limits the request to some partitions.
+     * @param partitions The partitions; empty for all of the data store
+     * shard.
+     */
+    void SetPartitions(std::vector<TableIdent> partitions)
+    {
+        partitions_ = std::move(partitions);
+    }
+
 private:
     // Archive tag to reopen across all tables; empty means latest snapshot.
     std::string tag_;
+    std::vector<TableIdent> partitions_;  ///< See SetPartitions().
     std::vector<std::unique_ptr<ReopenRequest>> reopen_reqs_;
     std::atomic<uint32_t> pending_{0};
     std::atomic<uint8_t> first_error_{static_cast<uint8_t>(KvError::NoError)};
@@ -814,6 +915,10 @@ public:
     {
         return RequestType::CleanExpired;
     }
+
+    // input
+    /** See BatchWriteRequest::expiry_clock_. */
+    uint64_t expiry_clock_{kMachineClock};
 };
 
 class BranchRequest : public WriteRequest
@@ -906,7 +1011,8 @@ private:
 /**
  * @brief Internal: tells one worker shard to raise a data store shard's term
  * file to the shard's attach term (EloqStore::AttachShard sends one, in cloud
- * mode only).
+ * mode only), or only to find the largest term of the shard's data
+ * (EloqStore::FindLargestTerm).
  */
 class AttachShardRequest : public KvRequest
 {
@@ -915,6 +1021,11 @@ public:
     {
         return RequestType::AttachShard;
     }
+
+    /** Whether to only find the largest term, and raise nothing. */
+    bool find_term_only_{false};
+    /** The largest term of the shard's data; set if find_term_only_. */
+    uint64_t largest_term_{0};
 };
 
 /**
@@ -1016,14 +1127,55 @@ public:
      * own loop: the wait would block that worker's pthread, and with it the
      * worker shard the pthread drives, which may be the one running the swap.
      *
+     * A read-only attach is for a node that follows the shard's owner and reads
+     * what the owner has written, at the owner's term. The node changes nothing
+     * in the cloud then: the term file is only checked, a manifest of an older
+     * term is promoted in the local cache alone, no archives are scheduled, and
+     * requests that write fail with NoPermission. Refreshes (ReopenRequest,
+     * GlobalReopenRequest) are allowed. To become the owner, the node detaches
+     * the shard and attaches it again at its own term.
+     *
      * @param ds_shard_id The shard's id, below kMaxDsShards.
      * @param term The shard's term; ignored (0) in local mode.
+     * @param read_only Whether this node only reads the shard's data.
      * @return NoError; InvalidArgs if the id is out of range, the shard is not
      * detached, or a second shard is attached outside cloud mode or without a
      * partition filter; NotRunning if the store is not running; ExpiredTerm
      * as described.
      */
-    KvError AttachShard(DsShardId ds_shard_id, uint64_t term);
+    KvError AttachShard(DsShardId ds_shard_id,
+                        uint64_t term,
+                        bool read_only = false);
+    /**
+     * @brief Finds the largest term that a data store shard's existing data
+     * was written in, without attaching the shard or changing anything.
+     *
+     * Terms come from whoever elects the shard's owner. An owner elected by a
+     * new consensus group starts counting again, while the data keeps the
+     * terms of the old one, and AttachShard refuses a term below them. Whoever
+     * sets up such a group asks here where to start counting.
+     *
+     * In cloud mode the store must be running, and the answer is the shard's
+     * term file or, without one, the largest term in the names of the store's
+     * files. Otherwise it is the largest term in the names of the files on
+     * this node's disks. @see AttachShard for where it may be called from.
+     *
+     * @param ds_shard_id The shard's id, below kMaxDsShards.
+     * @param[out] term The largest term; 0 when there is no data.
+     * @return NoError; NotRunning in cloud mode if the store is not running;
+     * else the cloud or file system error, and @p term is not to be used.
+     */
+    KvError FindLargestTerm(DsShardId ds_shard_id, uint64_t &term);
+    /**
+     * @brief The largest term in the names of the files on this node's disks.
+     * Needs no store.
+     *
+     * @param store_paths The store's paths (KvOptions::store_path).
+     * @param[out] term The largest term; 0 when there is no data.
+     * @return NoError; else the file system error.
+     */
+    static KvError FindLargestLocalTerm(
+        const std::vector<std::string> &store_paths, uint64_t &term);
     /**
      * @brief Stops hosting a data store shard. New requests for it are refused
      * at once; the call returns after every worker shard has finished the
@@ -1031,9 +1183,11 @@ public:
      * and dropped the in-memory state, open files and local manifests of its
      * partitions, those KvOptions::partition_filter gives it. The filter must
      * still give the shard those partitions when this runs: detach a shard
-     * before reassigning them. The cached copies of sealed data files stay,
-     * since those never change. The shard's archive schedule ends first: no
-     * new scheduled archive of it starts.
+     * before reassigning them. In cloud mode the cached copy of each
+     * partition's last data file and last segment file is deleted too, since
+     * the shard's next owner may append to them; the cached copies of all
+     * files before them stay, since those never change. The shard's archive
+     * schedule ends first: no new scheduled archive of it starts.
      *
      * A request still on its way to a worker shard when the detach runs, one
      * whose submission has not returned or that its worker shard has not
@@ -1070,6 +1224,17 @@ public:
         return ds_shard_id < kMaxDsShards ? ds_shards_[ds_shard_id].term_.load(
                                                 std::memory_order_acquire)
                                           : 0;
+    }
+    /**
+     * @param ds_shard_id The shard's id.
+     * @return Whether the shard was attached read-only (AttachShard); false if
+     * not attached or out of range.
+     */
+    bool ShardReadOnly(DsShardId ds_shard_id) const
+    {
+        return ds_shard_id < kMaxDsShards &&
+               ds_shards_[ds_shard_id].read_only_.load(
+                   std::memory_order_acquire);
     }
     /** @return The ids of the shards that are attached or expired. */
     std::vector<DsShardId> HostedShards() const;
@@ -1196,11 +1361,19 @@ public:
     }
 
 private:
+    /**
+     * @brief Runs an AttachShardRequest on one worker shard and waits for it.
+     * @param ds_shard_id The data store shard; it picks the worker shard.
+     * @param[in,out] req The request.
+     * @return The request's error; NotRunning when the store is stopping.
+     */
+    KvError ExecAttachRequest(DsShardId ds_shard_id, AttachShardRequest &req);
     /** @brief One data store shard's slot in the table indexed by id. */
     struct DsShardSlot
     {
         std::atomic<DsShardState> state_{DsShardState::Detached};
         std::atomic<uint64_t> term_{0};
+        std::atomic<bool> read_only_{false};
     };
 
     bool SendRequest(KvRequest *req);

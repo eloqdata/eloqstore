@@ -89,6 +89,7 @@ void Prewarmer::Run()
                 status_ = TaskStatus::Idle;
                 if (io_mgr_->ActivePrewarmTasks() == 0)
                 {
+                    io_mgr_->prewarm_file_ranges_.clear();
                     LOG(INFO) << "Shard " << shard->shard_id_ << " prewarm "
                               << stats.CompletionReasonString() << ". Pulled "
                               << files_pulled << " files in "
@@ -164,17 +165,10 @@ void Prewarmer::Run()
             continue;
         }
 
-        const char *file_kind_str = file.is_manifest  ? "manifest"
-                                    : file.is_segment ? "segment"
-                                                      : "data";
+        const char *file_kind_str = file.is_segment ? "segment" : "data";
         std::string log_filename;
         TypedFileId typed_id;
-        if (file.is_manifest)
-        {
-            log_filename = BranchManifestFileName(file.branch_name, file.term);
-            typed_id = IouringMgr::LruFD::kManifest;
-        }
-        else if (file.is_segment)
+        if (file.is_segment)
         {
             log_filename =
                 SegmentFileName(file.file_id, file.branch_name, file.term);
@@ -186,13 +180,26 @@ void Prewarmer::Run()
                 BranchDataFileName(file.file_id, file.branch_name, file.term);
             typed_id = DataFileKey(file.file_id);
         }
-        DLOG(INFO) << "Prewarm downloading: " << file.tbl_id.ToString() << "/"
-                   << log_filename << ", size: " << file.file_size << " bytes)";
-        auto [fd_ref, err] = io_mgr_->OpenFD(
-            file.tbl_id, typed_id, true, file.branch_name, file.term);
+        auto [should_prewarm, err] = io_mgr_->ShouldPrewarm(file, typed_id);
+        if (should_prewarm)
+        {
+            DLOG(INFO) << "Prewarm downloading: " << file.tbl_id.ToString()
+                       << "/" << log_filename << ", size: " << file.file_size
+                       << " bytes)";
+            err = io_mgr_
+                      ->OpenFD(file.tbl_id,
+                               typed_id,
+                               true,
+                               file.branch_name,
+                               file.term)
+                      .second;
+        }
         if (err == KvError::NoError)
         {
-            fd_ref = nullptr;
+            if (!should_prewarm)
+            {
+                io_mgr_->GetPrewarmStats().files_skipped_growing++;
+            }
         }
         else if (err == KvError::NotFound)
         {
@@ -528,25 +535,10 @@ void PrewarmService::PrewarmCloudCache(const std::string &remote_path,
             file.tbl_id = tbl_id;
             file.mod_time = info.mod_time;
             auto [file_type, suffix] = ParseFileName(filename);
-            if (file_type == FileNameManifest)
-            {
-                std::string_view branch_name;
-                uint64_t term = 0;
-                std::optional<std::string> tag;
-                if (!ParseManifestFileSuffix(suffix, branch_name, term, tag) ||
-                    tag.has_value())
-                {
-                    DLOG(INFO)
-                        << "ParseManifestFileSuffix failed, suffix: " << suffix;
-                    total_files_skipped++;
-                    continue;
-                }
-                file.file_id = IouringMgr::LruFD::kManifest.value_;
-                file.term = term;
-                file.branch_name = std::string(branch_name);
-                file.is_manifest = true;
-            }
-            else if (file_type == FileNameData)
+            // Manifests are not cached ahead: a root is loaded from the newest
+            // manifest in the cloud, and a manifest cached here would be used
+            // instead of it.
+            if (file_type == FileNameData)
             {
                 std::string_view branch_name;
                 if (!ParseDataFileSuffix(
@@ -558,7 +550,6 @@ void PrewarmService::PrewarmCloudCache(const std::string &remote_path,
                     continue;
                 }
                 file.branch_name = std::string(branch_name);
-                file.is_manifest = false;
                 file.is_segment = false;
             }
             else if (file_type == FileNameSegment)
@@ -571,7 +562,6 @@ void PrewarmService::PrewarmCloudCache(const std::string &remote_path,
                     continue;
                 }
                 file.branch_name = std::string(branch_name);
-                file.is_manifest = false;
                 file.is_segment = true;
             }
             else
@@ -586,19 +576,14 @@ void PrewarmService::PrewarmCloudCache(const std::string &remote_path,
             shard_files[shard_index].push_back(std::move(file));
         }
 
-        // Sort files by priority (manifest first, then by mod_time)
+        // Sort files by priority: the most recently written first
         for (auto &files : shard_files)
         {
             std::sort(files.begin(),
                       files.end(),
                       [](const PrewarmFile &lhs, const PrewarmFile &rhs)
                       {
-                          if (lhs.is_manifest != rhs.is_manifest)
-                          {
-                              return lhs.is_manifest && !rhs.is_manifest;
-                          }
-                          if (!lhs.is_manifest && !rhs.is_manifest &&
-                              lhs.mod_time != rhs.mod_time)
+                          if (lhs.mod_time != rhs.mod_time)
                           {
                               return lhs.mod_time > rhs.mod_time;
                           }

@@ -45,7 +45,9 @@ Semantics worth knowing:
 - **`BatchWriteRequest`** — atomic multi-key upsert/delete batch
   (`WriteDataEntry{key, val, large_val_, timestamp, op, expire_ts}`) against
   one partition. An entry whose timestamp is older than the stored version is
-  silently skipped.
+  silently skipped. `expiry_clock_` is the time by which entries have expired,
+  for this write and the TTL cleanup it may start; the machine's clock unless
+  set.
 - **`ReopenRequest`** — discard the in-memory state of a partition and replay
   its manifest; in cloud/standby mode this is how a node adopts a newer
   remote snapshot. `SetTag()` reopens from an archive instead of the live
@@ -55,7 +57,11 @@ Semantics worth knowing:
   tables).
 - **`ArchiveRequest` / `GlobalArchiveRequest`** — create (or delete, via
   `Action`) a tagged manifest archive; `GlobalArchiveRequest::ResultArchive()`
-  returns the generated archive name.
+  returns the generated archive name. With `SetCollectFiles` the request also
+  lists the data and segment files the archive refers to
+  (`ArchiveRequest::Files()`), and which of them are full.
+- `GlobalArchiveRequest` and `GlobalReopenRequest` work on all partitions of
+  the data store shard, or only on those named with `SetPartitions`.
 - **`GlobalCreateBranchRequest`** — forks every owned partition onto a new
   branch; the engine salts the user-supplied name (`SetSaltTimestamp` makes
   the salt deterministic) and returns it via `ResultBranch()`.
@@ -81,10 +87,14 @@ Two retry loops live *inside* the engine (`Shard::StartTask` epilogue +
 - **Auto-reopen retry** — if a task fails with `KvError::ResourceMissing` in
   Cloud/StandbyReplica mode and the request type opts in
   (`AutoReopenRetry()`: Read/Floor/Scan), the shard parks the request in a
-  per-table `PendingReopenState` and arms an internal `ReopenRequest` that
-  executes after `auto_reopen_pending_time_us` (a delayed heap absorbs
-  request storms into one reopen); parked requests are re-run after the
-  reopen completes, up to `auto_reopen_retry_times` each. This is how
+  per-table `PendingReopenState` and starts an internal `ReopenRequest` at
+  once: whoever deleted the file wrote a manifest without it before. All
+  requests that park meanwhile share this reopen; they are re-run after it
+  completes, up to `auto_reopen_retry_times` each. A request submitted with
+  `SetReopen(true)` parks in the same way, but it needs data that the
+  partition's owner may still have to write, so its reopen executes only after
+  `auto_reopen_pending_time_us` (kept in a delayed heap) unless a request that
+  misses a file parks earlier. This is how
   readers transparently follow a primary that has advanced the partition's
   term. Only then is `SetDone` deferred; otherwise the error surfaces
   directly. The internal request's pending time is shard-private

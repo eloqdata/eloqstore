@@ -40,7 +40,7 @@ Design goals, in priority order:
 |------|---------------|---------|
 | `Local` | default | Local files via io_uring (`IouringMgr`); or pure in-memory (`MemStoreMgr`) when `store_path` is empty |
 | `Cloud` | `cloud_store_path` non-empty | S3-compatible object store is durable; local disk is an LRU cache (`CloudStoreMgr`) |
-| `StandbyMaster` | `enable_local_standby` and no `standby_master_addr` | Local mode that allows replicas to rsync from it |
+| `StandbyMaster` | `enable_local_standby` and no `standby_master_addr` | Local mode whose partitions another node can have a copy of: this node pushes them (`CheckpointPusher`, doc 07), or a `StandbyReplica` pulls them |
 | `StandbyReplica` | `enable_local_standby` + `standby_master_addr` | Pulls manifests/files from the master over rsync on demand (`StandbyStoreMgr`) |
 
 The mode decides which `AsyncIoManager` subclass each shard gets, which

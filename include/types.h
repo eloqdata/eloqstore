@@ -54,6 +54,10 @@ static constexpr char FileNameData[] = "data";
 static constexpr char FileNameSegment[] = "segment";
 static constexpr char FileNameManifest[] = "manifest";
 static constexpr char CurrentTermFileName[] = "CURRENT_TERM";
+/** The store-level file that WriteHasFullCopy() writes. */
+static constexpr char HasFullCopyFileName[] = "HAS_FULL_COPY";
+/** Begins the store-level directories that PrepareCopy() makes. */
+static constexpr char IncomingCopyPrefix[] = ".incoming_";
 static constexpr char TmpSuffix[] = ".tmp";
 constexpr size_t kDefaultScanPrefetchPageCount = 6;
 
@@ -178,6 +182,10 @@ enum class WriteOp : uint8_t
 };
 
 class GlobalRegisteredMemory;
+
+/** An expiry clock that follows the machine's clock
+ * (BatchWriteRequest::expiry_clock_). */
+inline constexpr uint64_t kMachineClock = UINT64_MAX;
 
 struct WriteDataEntry
 {

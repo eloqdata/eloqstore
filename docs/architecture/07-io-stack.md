@@ -5,6 +5,7 @@ Source: `include/async_io_manager.h`, `src/async_io_manager.cpp`,
 `include/storage/cloud_backend.h`, `src/storage/cloud_backend.cpp`,
 `include/cloud_storage_service.h`, `src/cloud_storage_service.cpp`,
 `include/standby_service.h`, `src/standby_service.cpp`,
+`include/checkpoint_push.h`, `src/checkpoint_push.cpp`,
 `include/direct_io_buffer.h`.
 
 ## Layering, not alternatives
@@ -75,6 +76,15 @@ Local disk = bounded LRU cache of cloud objects; object store = durable copy.
   triggers `DownloadFile` into the cache and retries; `GetManifest` can fetch
   the manifest object; `RefreshManifest(tag)` pulls a newer/archived manifest
   before replay (used by reopen and auto-reopen, doc 03).
+- **The growing file**: a partition's last data file and last segment file are
+  appended to, and uploaded again under the same name, until the next file
+  starts; the files before them never change. A node that caches files of a
+  partition it does not own (a standby of the shard's owner) can therefore
+  hold an old copy of the last one only. Which one that is, the manifest it
+  has loaded tells (`BranchFileMapping`, `IsCompleteFile`), so the copy is
+  dealt with whenever that manifest is replaced: `DetachShard` and a manifest
+  download drop it (`DropGrowingFiles`), and a reopen downloads it again in
+  place (`RefreshGrowingFile`), as running readers may have it open.
 - **Cache management**: every cached file is tracked (`closed_files_` LRU,
   `used_local_space_` vs per-shard slice of `local_space_limit`).
   `ReserveCacheSpace` evicts closed files (the background `FileCleaner` task)
@@ -85,7 +95,9 @@ Local disk = bounded LRU cache of cloud objects; object store = durable copy.
 - **Warm restart**: with `allow_reuse_local_caches`,
   `RestoreLocalCacheState()` walks partition dirs at Init, re-registers
   reusable files into the LRU (removing `*.tmp` strays and empty dirs) so a
-  restart doesn't re-download the working set.
+  restart doesn't re-download the working set. It removes the manifests and,
+  of every branch and term, the last data file and the last segment file:
+  those may have been cached while they still grew.
 - **Concurrency limits**: cloud ops take a slot (`AcquireCloudSlot`,
   `max_cloud_concurrency`) and a pooled `DirectIoBuffer`
   (`AcquireCloudBuffer`); both park the coroutine when exhausted.
@@ -127,6 +139,58 @@ per-shard ready queues (`ProcessReadyTasks`). Master address/store-paths are
 hot-updatable (`UpdateStandbyMasterAddr/StorePaths`). A master in
 `StandbyMaster` mode is just a local store whose directory layout replicas
 may rsync.
+
+## Pushing a shard to a backup node (`checkpoint_push`)
+
+Instead of having a replica pull files on demand, the node that owns a data
+store shard can keep a complete copy of it on another node's disks. The
+embedder drives this, usually once per checkpoint. `CheckpointPusher`, one per
+backup, runs on the owner:
+
+1. Archive the partitions that changed (`GlobalArchiveRequest` with
+   `SetPartitions` and `SetCollectFiles`), so that compaction and GC keep the
+   files the push needs.
+2. Send the files the archives refer to: first the full ones that the backup
+   lacks, then the growing ones.
+3. Send the archives' manifests, last. They keep the archive's tag in their
+   names, so nothing on the backup opens them yet.
+4. Delete the archives.
+
+The backup then calls `InstallCheckpoint`, which first checks that all
+manifests are there, then renames each to its partition's manifest name and
+syncs the directories. A push that was cut off therefore changes nothing on the
+backup, and one that arrived can be installed again after a crash. The store
+of the backup sees the new state when it reopens those partitions
+(`GlobalReopenRequest` with `SetPartitions`).
+
+The first push to a backup is a copy of all partitions. The backup may have data
+already, in files whose bytes differ from the owner's, so nothing is written
+over them. The copy has a name, and goes to `.incoming_<name>/` in each store
+path, which `PrepareCopy` has emptied. rsync takes a file from the live
+partition where it can: an unchanged full one becomes a hard link, and a growing
+one is copied and corrected. `InstallCheckpoint` then exchanges each partition's
+directory with the copied one in a single rename (`RENAME_EXCHANGE`), moves the
+partitions that the copy does not name out of the way, and deletes the rest. If
+it is cut off, each partition is either the old or the new one. The backup's
+store must not have the partitions open at that time. A store that opens skips
+the copies' directories, and the next `PrepareCopy` deletes them.
+
+- Later pushes send only the partitions they are told, into the live
+  directories, and skip full files that an installed push has sent
+  (`OnInstalled`).
+- Files are allocated at their full size, so size and time do not show whether
+  a growing file has changed: rsync compares its content, and the copy does not
+  get the original's time. A full file's copy gets it once the content is on
+  the backup's disk, so equal size and time do prove a complete copy.
+- The empty part of a growing file becomes a hole on the backup. No one appends
+  to the copy: a new owner starts files of its own term.
+- rsync 3.2.4 or later is needed on both nodes, and ssh without a password from
+  the owner to the backup. The two nodes may have different store paths and
+  weights.
+- `WriteHasFullCopy` / `ReadHasFullCopy` keep a small record in the first store
+  path (`HAS_FULL_COPY`) of whether the local files have ever been a complete
+  copy. EloqStore itself does not use it; an embedder does, to tell whether a
+  node may open them as the owner.
 
 ## DirectIoBuffer
 

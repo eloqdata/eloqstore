@@ -45,7 +45,13 @@ public:
     void AddPendingCompact(const TableIdent &tbl_id);
     bool HasPendingCompact(const TableIdent &tbl_id);
     bool TryAddFileGc(const TableIdent &tbl_id);
-    void AddPendingTTL(const TableIdent &tbl_id);
+    /**
+     * @brief Queues a TTL cleanup of a partition, which has none pending.
+     * @param tbl_id The partition.
+     * @param expiry_clock The time by which keys have expired
+     * (BatchWriteRequest::expiry_clock_).
+     */
+    void AddPendingTTL(const TableIdent &tbl_id, uint64_t expiry_clock);
     bool HasPendingTTL(const TableIdent &tbl_id);
     bool TryAddLocalGc(const TableIdent &tbl_id);
 #ifdef ELOQ_MODULE_ENABLED
@@ -118,7 +124,17 @@ private:
     void RetryOomRequest(KvRequest *req);
     void OnReceivedReq(KvRequest *req);
     bool ProcessReq(KvRequest *req);
-    void EnqueueReopenWaiter(KvRequest *req);
+    /**
+     * @brief Parks a request until its partition has been reopened, and sees
+     * to it that this happens.
+     * @param req The request, for a partition; not a reopen itself.
+     * @param at_once True if the request missed a file: whoever deleted it
+     * wrote a manifest without it before, so a reopen helps right away. False
+     * if it needs newer data, which the owner may still have to write: the
+     * reopen then waits for auto_reopen_pending_time_us, unless something else
+     * reopens the partition earlier.
+     */
+    void EnqueueReopenWaiter(KvRequest *req, bool at_once);
     void EnqueueDelayedReopenRequest(ReopenRequest *req);
     void PromoteReadyDelayedReopenRequests();
     // Called when the reopen driver for parked waiters reaches a final result.
@@ -136,9 +152,10 @@ private:
 
     /**
      * @brief Decides whether a request may run: its data store shard must be
-     * attached. Completes the request with NotRunning (shard not attached) or
-     * ExpiredTerm (shard expired) otherwise. A request naming no shard, such
-     * as the internal listing requests, is always admitted.
+     * attached, and not read-only if the request writes. Completes the request
+     * with NotRunning (shard not attached), ExpiredTerm (shard expired) or
+     * NoPermission (read-only) otherwise. A request naming no shard, such as
+     * the internal listing requests, is always admitted.
      *
      * @param req The request, dequeued or taken from a pending queue.
      * @return Whether the request may run.

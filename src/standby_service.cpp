@@ -965,33 +965,35 @@ KvError StandbyService::RunPrepareManifestJob(const PrepareManifestJob &job)
 
 void StandbyService::HandleExitedChildren()
 {
-    while (true)
+    // Asks for this service's children one by one: the process has others,
+    // whose exit status belongs to the code that started them.
+    std::vector<pid_t> pids;
+    pids.reserve(inflight_by_pid_.size());
+    for (const auto &[pid, job] : inflight_by_pid_)
+    {
+        pids.push_back(pid);
+    }
+    for (pid_t pid : pids)
     {
         int status = 0;
-        pid_t pid = waitpid(-1, &status, WNOHANG);
-        if (pid == 0)
+        pid_t res;
+        do
         {
-            return;
-        }
-        if (pid < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            if (errno != ECHILD)
-            {
-                LOG(ERROR) << "StandbyService: waitpid failed: "
-                           << strerror(errno);
-            }
-            return;
-        }
-
-        auto it = inflight_by_pid_.find(pid);
-        if (it == inflight_by_pid_.end())
+            res = waitpid(pid, &status, WNOHANG);
+        } while (res < 0 && errno == EINTR);
+        if (res == 0)
         {
             continue;
         }
+        if (res < 0)
+        {
+            LOG(ERROR) << "StandbyService: waitpid failed: " << strerror(errno);
+            status = W_EXITCODE(EXIT_FAILURE, 0);
+        }
+
+        // Handling a child can start another one, but does not remove any.
+        auto it = inflight_by_pid_.find(pid);
+        CHECK(it != inflight_by_pid_.end());
         DrainCaptureOutput(&*it->second);
         HandleExitedChild(it->second, status);
     }

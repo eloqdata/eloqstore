@@ -8,6 +8,7 @@
 #include <linux/openat2.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -53,6 +55,7 @@
 #include "common.h"
 #include "eloq_store.h"
 #include "fail_point.h"
+#include "file_gc.h"
 #include "kill_point.h"
 #include "kv_options.h"
 #include "standby_service.h"
@@ -1382,6 +1385,15 @@ KvError IouringMgr::CloseFiles(const TableIdent &tbl_id,
         return KvError::NoError;
     }
 
+    // Close each open file once: closing locks all of them together. The list
+    // can name one twice, because files that share an id and differ only in
+    // branch or term share one open file.
+    std::sort(fd_refs.begin(),
+              fd_refs.end(),
+              [](const LruFD::Ref &a, const LruFD::Ref &b)
+              { return std::less<LruFD *>{}(a.Get(), b.Get()); });
+    fd_refs.erase(std::unique(fd_refs.begin(), fd_refs.end()), fd_refs.end());
+
     return CloseFiles(std::span<LruFD::Ref>(fd_refs.data(), fd_refs.size()));
 }
 
@@ -1625,13 +1637,11 @@ std::pair<IouringMgr::LruFD::Ref, KvError> IouringMgr::OpenOrCreateFD(
         {
             return CacheState::CachedHit;
         }
-        if (term != 0)
+        // The term is part of the file's name: another term, also term 0, is
+        // another file.
+        if (fd->term_ != term)
         {
-            uint64_t cached_term = fd->term_;
-            if (cached_term != 0 && cached_term != term)
-            {
-                return CacheState::CachedMismatch;
-            }
+            return CacheState::CachedMismatch;
         }
         std::string_view cached_branch = fd->branch_name_;
         if (!cached_branch.empty() && cached_branch != branch_name)
@@ -4020,18 +4030,17 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
     {
         std::string filename;
         fs::path path;
-        bool is_data_file;
         size_t expected_size;
         FileId file_id;
-        uint64_t term;
     };
 
     std::vector<CachedFileInfo> cached_files;
     cached_files.reserve(64);
 
-    bool has_max_data_file = false;
-    FileId max_file_id = 0;
-    std::vector<size_t> max_data_file_indices;
+    // The last file of each class, branch and term, as an index into
+    // cached_files. It may have grown since it was downloaded, and after a
+    // crash it may miss the last writes. All files before it are complete.
+    std::map<std::tuple<bool, std::string, uint64_t>, size_t> last_files;
 
     fs::directory_iterator end;
     for (; file_it != end; file_it.increment(ec))
@@ -4101,36 +4110,28 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
             continue;
         }
 
-        CachedFileInfo info{filename,
-                            file_it->path(),
-                            is_data_file,
-                            EstimateFileSize(filename),
-                            0,
-                            0};
+        CachedFileInfo info{
+            filename, file_it->path(), EstimateFileSize(filename), 0};
 
-        if (is_data_file)
+        std::string_view branch_name;
+        uint64_t term = 0;
+        const bool parsed =
+            is_data_file
+                ? ParseDataFileSuffix(suffix, info.file_id, branch_name, term)
+                : ParseSegmentFileSuffix(
+                      suffix, info.file_id, branch_name, term);
+        if (!parsed)
         {
-            FileId file_id = 0;
-            std::string_view branch_name_out;
-            uint64_t term = 0;
-            if (!ParseDataFileSuffix(suffix, file_id, branch_name_out, term))
-            {
-                LOG(ERROR) << "Invalid data file name " << info.path
-                           << " encountered during cache restore";
-                return KvError::InvalidArgs;
-            }
-            info.file_id = file_id;
-            info.term = term;
-            if (!has_max_data_file || file_id > max_file_id)
-            {
-                has_max_data_file = true;
-                max_file_id = file_id;
-                max_data_file_indices = {cached_files.size()};
-            }
-            else if (file_id == max_file_id)
-            {
-                max_data_file_indices.emplace_back(cached_files.size());
-            }
+            LOG(ERROR) << "Invalid data or segment file name " << info.path
+                       << " encountered during cache restore";
+            return KvError::InvalidArgs;
+        }
+        auto [last_it, first_file] = last_files.try_emplace(
+            std::make_tuple(is_segment_file, std::string(branch_name), term),
+            cached_files.size());
+        if (!first_file && info.file_id > cached_files[last_it->second].file_id)
+        {
+            last_it->second = cached_files.size();
         }
 
         cached_files.emplace_back(std::move(info));
@@ -4143,32 +4144,28 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
         return ToKvError(-ec.value());
     }
 
-    if (has_max_data_file)
+    std::vector<bool> removed(cached_files.size(), false);
+    for (const auto &[_, idx] : last_files)
     {
-        for (size_t idx : max_data_file_indices)
+        const CachedFileInfo &victim = cached_files[idx];
+        std::error_code remove_ec;
+        fs::remove(victim.path, remove_ec);
+        if (remove_ec)
         {
-            const CachedFileInfo &victim = cached_files[idx];
-            std::error_code remove_ec;
-            fs::remove(victim.path, remove_ec);
-            if (remove_ec)
-            {
-                LOG(ERROR) << "Failed to remove max data file " << victim.path
-                           << ": " << remove_ec.message();
-                return KvError::InvalidArgs;
-            }
-
-            LOG(INFO) << "Removed max data file " << victim.path
-                      << " during cache restore";
+            LOG(ERROR) << "Failed to remove last file " << victim.path << ": "
+                       << remove_ec.message();
+            return KvError::InvalidArgs;
         }
+        removed[idx] = true;
+
+        LOG(INFO) << "Removed last file " << victim.path
+                  << " during cache restore";
     }
 
-    const size_t retained_files =
-        cached_files.size() - max_data_file_indices.size();
+    const size_t retained_files = cached_files.size() - last_files.size();
     for (size_t i = 0; i < cached_files.size(); ++i)
     {
-        if (has_max_data_file && std::find(max_data_file_indices.begin(),
-                                           max_data_file_indices.end(),
-                                           i) != max_data_file_indices.end())
+        if (removed[i])
         {
             continue;
         }
@@ -4380,6 +4377,20 @@ void CloudStoreMgr::AcquireCloudSlot(KvTask *task)
     ++inflight_cloud_slots_;
 }
 
+KvError CloudStoreMgr::AcquireLoadSlot(KvTask *task)
+{
+    AcquireCloudSlot(task);
+    // Checked after the wait: most tasks of a large refresh are waiting when
+    // the detach begins.
+    if (shard->store_->ShardState(ThdDsShard()) ==
+        EloqStore::DsShardState::Detaching)
+    {
+        ReleaseCloudSlot(1);
+        return KvError::NotRunning;
+    }
+    return KvError::NoError;
+}
+
 void CloudStoreMgr::ReleaseCloudSlot(size_t count)
 {
     CHECK_GE(inflight_cloud_slots_, count);
@@ -4491,6 +4502,15 @@ std::pair<ManifestFilePtr, KvError> CloudStoreMgr::GetManifest(
         return {std::move(manifest), err};
     }
 
+    // The manifest comes from the cloud, so it may be newer than the one this
+    // node loaded last: do not trust the local copies of the files that one
+    // left growing.
+    KvError drop_err = DropGrowingFiles(tbl_id);
+    if (drop_err != KvError::NoError)
+    {
+        return {nullptr, drop_err};
+    }
+
     uint64_t process_term = ProcessTerm();
     // Use active branch for all local manifest filenames in this function.
     std::string active_br = std::string(GetActiveBranch());
@@ -4540,7 +4560,11 @@ std::pair<ManifestFilePtr, KvError> CloudStoreMgr::GetManifest(
         list_task.SetRecursive(true);
         list_task.SetContinuationToken(continuation_token);
         list_task.SetKvTask(current_task);
-        AcquireCloudSlot(current_task);
+        KvError slot_err = AcquireLoadSlot(current_task);
+        if (slot_err != KvError::NoError)
+        {
+            return {nullptr, slot_err};
+        }
         obj_store_.SubmitTask(&list_task, shard);
         current_task->WaitIo();
 
@@ -4642,6 +4666,13 @@ std::pair<ManifestFilePtr, KvError> CloudStoreMgr::GetManifest(
     // Ensure the selected manifest is downloaded locally.
     dl_err = DownloadFile(
         tbl_id, LruFD::kManifest, selected_branch, selected_term, false);
+    if (dl_err == KvError::NotFound)
+    {
+        // The partition exists. Its owner has replaced this manifest by one of
+        // its own term since the listing, which the refresh that this error
+        // starts will find.
+        dl_err = KvError::ResourceMissing;
+    }
     if (dl_err != KvError::NoError)
     {
         LOG(ERROR) << "CloudStoreMgr::GetManifest: failed to download "
@@ -4654,6 +4685,8 @@ std::pair<ManifestFilePtr, KvError> CloudStoreMgr::GetManifest(
     // process_term, "promote" the manifest: copy its content into a new
     // manifest_<branch>_<process_term> object (both locally and in cloud), so
     // subsequent readers can consistently use manifest_<branch>_<process_term>.
+    // A node that only reads the shard promotes its local copy alone: in the
+    // cloud it could replace the manifest that the owner just wrote.
     if (selected_term != process_term)
     {
         // 1) Rename the manifest file locally.
@@ -4670,21 +4703,19 @@ std::pair<ManifestFilePtr, KvError> CloudStoreMgr::GetManifest(
             BranchManifestFileName(selected_branch, selected_term);
         std::string promoted_name =
             BranchManifestFileName(active_br, process_term);
-        int res = Rename(
-            dir_fd.FdPair(), src_filename.c_str(), promoted_name.c_str());
-        if (res < 0)
+        err = PromoteLocalManifest(tbl_id, dir_fd.FdPair(), src_filename);
+        if (err != KvError::NoError)
         {
             LOG(ERROR) << "CloudStoreMgr::GetManifest: failed to rename "
                        << "manifest file " << src_filename << " to "
                        << promoted_name << " for table " << tbl_id << " : "
-                       << strerror(-res);
-            return {nullptr, ToKvError(res)};
+                       << ErrorString(err);
+            return {nullptr, err};
         }
-        res = Fdatasync(dir_fd.FdPair());
-        if (res < 0)
+
+        if (shard->store_->ShardReadOnly(ThdDsShard()))
         {
-            LOG(ERROR) << "fsync directory failed " << strerror(-res);
-            return {nullptr, ToKvError(res)};
+            return OpenPromotedManifest(tbl_id);
         }
 
         // 2) Upload manifest_<branch>_<process_term> to cloud. The promoted
@@ -4694,9 +4725,7 @@ std::pair<ManifestFilePtr, KvError> CloudStoreMgr::GetManifest(
         // manifest can be deleted and the partition's metadata exists on
         // local disk alone. Retry transient failures, then surface the
         // error — the failing access is visible to the caller, and the next
-        // access re-enters the promote path (the re-download and rename are
-        // idempotent: the local promoted copy is byte-identical to the
-        // still-present cloud manifest) and retries the upload.
+        // access starts over.
         KvError up_err = KvError::NoError;
         for (int attempt = 0; attempt < 3; ++attempt)
         {
@@ -4717,6 +4746,9 @@ std::pair<ManifestFilePtr, KvError> CloudStoreMgr::GetManifest(
                        << "promoted manifest file " << promoted_name
                        << " for table " << tbl_id << " : "
                        << ErrorString(up_err);
+            // The next access must not take the local copy for a manifest of
+            // this term.
+            DropLocalManifest(tbl_id);
             return {nullptr, up_err};
         }
         // Update manifest_branch_term_ to the promoted term/branch.
@@ -4766,6 +4798,126 @@ private:
 };
 }  // namespace
 
+KvError CloudStoreMgr::DownloadManifestToBuffer(const TableIdent &tbl_id,
+                                                uint64_t term,
+                                                DirectIoBuffer &buffer)
+{
+    KvTask *current_task = ThdTask();
+    ObjectStore::DownloadTask download_task(
+        &tbl_id, BranchManifestFileName(GetActiveBranch(), term));
+    download_task.SetKvTask(current_task);
+    KvError slot_err = AcquireLoadSlot(current_task);
+    if (slot_err != KvError::NoError)
+    {
+        return slot_err;
+    }
+    download_task.response_data_ = direct_io_buffer_pool_.Acquire();
+    obj_store_.SubmitTask(&download_task, shard);
+    current_task->WaitIo();
+
+    if (download_task.error_ != KvError::NoError)
+    {
+        RecycleBuffer(std::move(download_task.response_data_));
+        return download_task.error_;
+    }
+    buffer = std::move(download_task.response_data_);
+    return KvError::NoError;
+}
+
+KvError CloudStoreMgr::ListCloudManifests(const TableIdent &tbl_id,
+                                          std::vector<std::string> &suffixes)
+{
+    suffixes.clear();
+    const std::string remote_path =
+        tbl_id.ToString() + "/" + FileNameManifest + FileNameSeparator;
+    std::string continuation_token;
+    KvTask *current_task = ThdTask();
+    do
+    {
+        ObjectStore::ListTask list_task(remote_path);
+        // Flat manifest keys; no delimiter so the response cannot carry
+        // CommonPrefixes entries (see GetManifest).
+        list_task.SetRecursive(true);
+        list_task.SetContinuationToken(continuation_token);
+        list_task.SetKvTask(current_task);
+        KvError slot_err = AcquireLoadSlot(current_task);
+        if (slot_err != KvError::NoError)
+        {
+            return slot_err;
+        }
+        obj_store_.SubmitTask(&list_task, shard);
+        current_task->WaitIo();
+
+        if (list_task.error_ != KvError::NoError)
+        {
+            LOG(ERROR) << "CloudStoreMgr::ListCloudManifests: list objects "
+                          "failed for "
+                       << tbl_id << " : " << ErrorString(list_task.error_);
+            return list_task.error_;
+        }
+
+        std::vector<std::string> batch_files;
+        std::string next_token;
+        if (!obj_store_.ParseListObjectsResponse(
+                list_task.response_data_.view(),
+                list_task.json_data_,
+                &batch_files,
+                nullptr,
+                &next_token))
+        {
+            LOG(ERROR) << "CloudStoreMgr::ListCloudManifests: parse list "
+                          "response failed for table "
+                       << tbl_id;
+            return KvError::Corrupted;
+        }
+        suffixes.insert(suffixes.end(),
+                        std::make_move_iterator(batch_files.begin()),
+                        std::make_move_iterator(batch_files.end()));
+        continuation_token = std::move(next_token);
+    } while (!continuation_token.empty());
+    return KvError::NoError;
+}
+
+std::pair<uint64_t, KvError> CloudStoreMgr::FindNewestManifestTerm(
+    const TableIdent &tbl_id)
+{
+    std::vector<std::string> suffixes;
+    KvError err = ListCloudManifests(tbl_id, suffixes);
+    if (err != KvError::NoError)
+    {
+        return {0, err};
+    }
+
+    uint64_t best_term = 0;
+    bool found = false;
+    for (const std::string &name : suffixes)
+    {
+        if (name == CurrentTermFileName)
+        {
+            continue;
+        }
+        uint64_t term = 0;
+        std::string_view branch_name;
+        std::optional<std::string> tag;
+        if (!ParseManifestFileSuffix(name, branch_name, term, tag))
+        {
+            // Transient directory-style entry from a racing drop;
+            // see CloudStoreMgr::GetManifest for details.
+            LOG(WARNING) << "CloudStoreMgr::FindNewestManifestTerm: skip "
+                            "unrecognized entry under manifest prefix of "
+                            "table "
+                         << tbl_id << ": " << name;
+            continue;
+        }
+        if (!tag.has_value() && term >= best_term)
+        {
+            found = true;
+            best_term = term;
+        }
+    }
+    return {best_term, found ? KvError::NoError : KvError::NotFound};
+}
+
 std::pair<ManifestFilePtr, KvError> CloudStoreMgr::RefreshManifest(
     const TableIdent &tbl_id, std::string_view archive_tag)
 {
@@ -4781,119 +4933,30 @@ std::pair<ManifestFilePtr, KvError> CloudStoreMgr::RefreshManifest(
         uint64_t process_term = ProcessTerm();
         uint64_t selected_term = process_term;
         DirectIoBuffer buffer;
-        auto download_to_buffer = [&](uint64_t term) -> KvError
-        {
-            KvTask *current_task = ThdTask();
-            std::string filename =
-                BranchManifestFileName(GetActiveBranch(), term);
-            ObjectStore::DownloadTask download_task(&tbl_id, filename);
-            download_task.SetKvTask(current_task);
-            download_task.response_data_ =
-                std::move(direct_io_buffer_pool_.Acquire());
-            AcquireCloudSlot(current_task);
-            obj_store_.SubmitTask(&download_task, shard);
-            current_task->WaitIo();
-
-            if (download_task.error_ != KvError::NoError)
-            {
-                RecycleBuffer(std::move(download_task.response_data_));
-                return download_task.error_;
-            }
-            buffer = std::move(download_task.response_data_);
-            return KvError::NoError;
-        };
-
-        KvError dl_err = download_to_buffer(process_term);
+        KvError dl_err =
+            DownloadManifestToBuffer(tbl_id, selected_term, buffer);
         if (dl_err == KvError::NotFound)
         {
-            uint64_t best_term = 0;
-            bool found = false;
-            std::vector<std::string> cloud_files;
-            std::string remote_path =
-                tbl_id.ToString() + "/" + FileNameManifest + FileNameSeparator;
-
-            std::string continuation_token;
-            KvTask *current_task = ThdTask();
-            do
+            KvError find_err;
+            std::tie(selected_term, find_err) = FindNewestManifestTerm(tbl_id);
+            if (find_err != KvError::NoError)
             {
-                ObjectStore::ListTask list_task(remote_path);
-                // Flat manifest keys; no delimiter so the response cannot
-                // carry CommonPrefixes entries (see GetManifest).
-                list_task.SetRecursive(true);
-                list_task.SetContinuationToken(continuation_token);
-                list_task.SetKvTask(current_task);
-                AcquireCloudSlot(current_task);
-                obj_store_.SubmitTask(&list_task, shard);
-                current_task->WaitIo();
-
-                if (list_task.error_ != KvError::NoError)
-                {
-                    LOG(ERROR)
-                        << "CloudStoreMgr::RefreshManifest: list objects "
-                           "failed for "
-                        << tbl_id << " : " << ErrorString(list_task.error_);
-                    return {nullptr, list_task.error_};
-                }
-
-                std::vector<std::string> batch_files;
-                std::string next_token;
-                if (!obj_store_.ParseListObjectsResponse(
-                        list_task.response_data_.view(),
-                        list_task.json_data_,
-                        &batch_files,
-                        nullptr,
-                        &next_token))
-                {
-                    LOG(ERROR) << "CloudStoreMgr::RefreshManifest: parse list "
-                                  "response failed for table "
-                               << tbl_id;
-                    return {nullptr, KvError::Corrupted};
-                }
-
-                cloud_files.insert(cloud_files.end(),
-                                   std::make_move_iterator(batch_files.begin()),
-                                   std::make_move_iterator(batch_files.end()));
-                continuation_token = std::move(next_token);
-            } while (!continuation_token.empty());
-
-            if (cloud_files.empty() || (cloud_files.size() == 1 &&
-                                        cloud_files[0] == CurrentTermFileName))
-            {
-                return {nullptr, KvError::NotFound};
+                return {nullptr, find_err};
             }
-
-            for (const std::string &name : cloud_files)
+            dl_err = DownloadManifestToBuffer(tbl_id, selected_term, buffer);
+            if (dl_err == KvError::NotFound && selected_term != process_term)
             {
-                uint64_t term = 0;
-                std::string_view branch_name;
-                std::optional<std::string> tag;
-                if (!ParseManifestFileSuffix(name, branch_name, term, tag))
-                {
-                    // Transient directory-style entry from a racing drop;
-                    // see CloudStoreMgr::GetManifest for details.
-                    LOG(WARNING)
-                        << "CloudStoreMgr::RefreshManifest: skip unrecognized "
-                           "entry under manifest prefix of table "
-                        << tbl_id << ": " << name;
-                    continue;
-                }
-                if (tag.has_value())
-                {
-                    continue;
-                }
-                if (term >= best_term)
-                {
-                    found = true;
-                    best_term = term;
-                }
+                // As in GetManifest: replaced by the owner's manifest of this
+                // term since the listing.
+                selected_term = process_term;
+                dl_err =
+                    DownloadManifestToBuffer(tbl_id, selected_term, buffer);
             }
-
-            if (!found)
+            if (dl_err == KvError::NotFound)
             {
-                return {nullptr, KvError::NotFound};
+                // NotFound would drop the local copy of the partition.
+                dl_err = KvError::TryAgain;
             }
-            selected_term = best_term;
-            dl_err = download_to_buffer(selected_term);
         }
 
         if (dl_err != KvError::NoError)
@@ -4943,19 +5006,13 @@ std::pair<ManifestFilePtr, KvError> CloudStoreMgr::RefreshManifest(
 
         if (selected_term != process_term)
         {
-            std::string promoted_name =
-                BranchManifestFileName(GetActiveBranch(), process_term);
-            res = Rename(
-                dir_fd.FdPair(), manifest_name.c_str(), promoted_name.c_str());
-            if (res < 0)
+            KvError err =
+                PromoteLocalManifest(tbl_id, dir_fd.FdPair(), manifest_name);
+            if (err != KvError::NoError)
             {
-                return {nullptr, ToKvError(res)};
+                return {nullptr, err};
             }
-            res = Fdatasync(dir_fd.FdPair());
-            if (res < 0)
-            {
-                return {nullptr, ToKvError(res)};
-            }
+            return OpenPromotedManifest(tbl_id);
         }
 
         return IouringMgr::GetManifest(tbl_id);
@@ -5104,6 +5161,60 @@ std::tuple<uint64_t, std::string, KvError> CloudStoreMgr::ReadTermFile(
     }
 
     return {term, download_task.etag_, KvError::NoError};
+}
+
+std::pair<uint64_t, KvError> CloudStoreMgr::FindLargestTerm(
+    DsShardId ds_shard_id)
+{
+    auto [term, etag, read_err] = ReadTermFile(GetActiveBranch(), ds_shard_id);
+    if (read_err != KvError::NotFound)
+    {
+        return {term, read_err};
+    }
+
+    // No shard was attached to this data yet, or not by a version that keeps
+    // term files: look at the names of all files.
+    uint64_t largest_term = 0;
+    std::string continuation_token;
+    KvTask *current_task = ThdTask();
+    do
+    {
+        ObjectStore::ListTask list_task("");
+        list_task.SetRecursive(true);
+        list_task.SetContinuationToken(continuation_token);
+        list_task.SetKvTask(current_task);
+        AcquireCloudSlot(current_task);
+        obj_store_.SubmitTask(&list_task, shard);
+        current_task->WaitIo();
+        if (list_task.error_ != KvError::NoError)
+        {
+            return {0, list_task.error_};
+        }
+
+        std::vector<std::string> paths;
+        std::string next_token;
+        if (!obj_store_.ParseListObjectsResponse(
+                list_task.response_data_.view(),
+                list_task.json_data_,
+                &paths,
+                nullptr,
+                &next_token))
+        {
+            return {0, KvError::Corrupted};
+        }
+        for (std::string_view path : paths)
+        {
+            const size_t slash = path.find_last_of('/');
+            largest_term =
+                std::max(largest_term,
+                         TermOfFileName(slash == std::string_view::npos
+                                            ? path
+                                            : path.substr(slash + 1))
+                             .value_or(0));
+        }
+        continuation_token = std::move(next_token);
+    } while (!continuation_token.empty());
+    return {largest_term, KvError::NoError};
 }
 
 KvError CloudStoreMgr::UpsertTermFile(std::string_view branch_name,
@@ -5312,45 +5423,132 @@ KvError CloudStoreMgr::SwitchManifest(const TableIdent &tbl_id,
 
 KvError IouringMgr::DropManifest(const TableIdent &tbl_id)
 {
-    uint64_t process_term = ProcessTerm();
-    auto [dir_fd, dir_err] = OpenFD(tbl_id, LruFD::kDirectory, false, "", 0);
-    if (dir_err == KvError::NoError)
+    std::vector<std::string> names;
+    KvError err = FileGarbageCollector::ListLocalFiles(tbl_id, names, this);
+    CHECK_KV_ERR(err);
+    std::erase_if(names,
+                  [this](const std::string &name)
+                  {
+                      auto [type, suffix] = ParseFileName(name);
+                      return type != FileNameManifest ||
+                             !IsDroppedManifest(suffix);
+                  });
+    return UnlinkManifests(tbl_id, names);
+}
+
+bool IouringMgr::IsDroppedManifest(std::string_view suffix) const
+{
+    std::string_view branch_name;
+    uint64_t term = 0;
+    std::optional<std::string> tag;
+    return ParseManifestFileSuffix(suffix, branch_name, term, tag) &&
+           !tag.has_value() && branch_name == GetActiveBranch() &&
+           term <= ProcessTerm();
+}
+
+KvError IouringMgr::UnlinkManifests(const TableIdent &tbl_id,
+                                    std::span<const std::string> names)
+{
+    if (names.empty())
     {
-        const std::string manifest_name =
-            BranchManifestFileName(GetActiveBranch(), process_term);
-        int res = UnlinkAt(dir_fd.FdPair(), manifest_name.c_str(), false);
+        return KvError::NoError;
+    }
+    auto [dir_fd, dir_err] = OpenFD(tbl_id, LruFD::kDirectory, false, "", 0);
+    if (dir_err == KvError::NotFound)
+    {
+        return KvError::NoError;
+    }
+    if (dir_err != KvError::NoError)
+    {
+        LOG(ERROR) << "UnlinkManifests: failed to open dir for " << tbl_id
+                   << ": " << ErrorString(dir_err);
+        return dir_err;
+    }
+    KvError first_err = KvError::NoError;
+    for (const std::string &name : names)
+    {
+        const int res = UnlinkAt(dir_fd.FdPair(), name.c_str(), false);
         if (res < 0 && res != -ENOENT)
         {
-            LOG(ERROR) << "DropManifest: failed to unlink manifest for "
-                       << tbl_id.ToString() << ": " << strerror(-res);
-        }
-        KvError close_err = CloseFile(std::move(dir_fd));
-        if (close_err != KvError::NoError)
-        {
-            LOG(WARNING) << "DropManifest: failed to close dir for "
-                         << tbl_id.ToString() << ": " << ErrorString(close_err);
+            LOG(ERROR) << "UnlinkManifests: failed to unlink " << name << " of "
+                       << tbl_id << ": " << strerror(-res);
+            if (first_err == KvError::NoError)
+            {
+                first_err = ToKvError(res);
+            }
         }
     }
-    else if (dir_err != KvError::NotFound)
+    const KvError close_err = CloseFile(std::move(dir_fd));
+    if (close_err != KvError::NoError)
     {
-        LOG(WARNING) << "DropManifest: failed to open dir for "
-                     << tbl_id.ToString() << ": " << ErrorString(dir_err);
+        LOG(WARNING) << "UnlinkManifests: failed to close dir for " << tbl_id
+                     << ": " << ErrorString(close_err);
     }
-    return KvError::NoError;
+    return first_err;
+}
+
+KvError CloudStoreMgr::PromoteLocalManifest(const TableIdent &tbl_id,
+                                            FdIdx dir_fd,
+                                            const std::string &filename)
+{
+    const std::string promoted_name =
+        BranchManifestFileName(GetActiveBranch(), ProcessTerm());
+    const size_t manifest_size = EstimateFileSize(LruFD::kManifest);
+    FileKey key(tbl_id, promoted_name);
+    // Takes a cached file of that name out of the file cleaner's reach first:
+    // an eviction under way would delete the renamed file.
+    bool cached = DequeClosedFile(key);
+    if (!cached)
+    {
+        int res = ReserveCacheSpace(manifest_size);
+        if (res < 0)
+        {
+            return ToKvError(res);
+        }
+        used_local_space_ += manifest_size;
+    }
+    int res = Rename(dir_fd, filename.c_str(), promoted_name.c_str());
+    cached = cached || res >= 0;
+    if (res >= 0)
+    {
+        res = Fdatasync(dir_fd);
+    }
+    if (cached)
+    {
+        EnqueClosedFile(std::move(key));
+    }
+    else
+    {
+        used_local_space_ -= std::min(used_local_space_, manifest_size);
+    }
+    return res < 0 ? ToKvError(res) : KvError::NoError;
+}
+
+std::pair<ManifestFilePtr, KvError> CloudStoreMgr::OpenPromotedManifest(
+    const TableIdent &tbl_id)
+{
+    auto [manifest, err] = IouringMgr::GetManifest(tbl_id);
+    if (err == KvError::NotFound)
+    {
+        // The file cleaner was faster. The partition exists all the same.
+        err = KvError::TryAgain;
+    }
+    return {std::move(manifest), err};
 }
 
 KvError CloudStoreMgr::DropLocalManifest(const TableIdent &tbl_id)
 {
-    // 1. Delete local manifest file.
-    KvError err = IouringMgr::DropManifest(tbl_id);
+    // 1. Delete local manifest file. Copies of earlier terms' manifests are
+    // never opened (GetManifest asks the cloud), and the cache evicts them.
+    const std::string manifest_name =
+        BranchManifestFileName(GetActiveBranch(), ProcessTerm());
+    KvError err = UnlinkManifests(tbl_id, {&manifest_name, 1});
     if (err != KvError::NoError)
     {
         return err;
     }
 
     // 2. Remove from FileCleaner's closed-file tracking.
-    const std::string manifest_name =
-        BranchManifestFileName(GetActiveBranch(), ProcessTerm());
     if (DequeClosedFile(FileKey(tbl_id, manifest_name)))
     {
         const size_t manifest_size = options_->manifest_limit;
@@ -5362,6 +5560,194 @@ KvError CloudStoreMgr::DropLocalManifest(const TableIdent &tbl_id)
     return KvError::NoError;
 }
 
+void CloudStoreMgr::CollectPartitions(
+    std::unordered_set<TableIdent> &partitions) const
+{
+    IouringMgr::CollectPartitions(partitions);
+    for (const auto &[tbl_id, _] : closed_file_counts_)
+    {
+        partitions.insert(tbl_id);
+    }
+    for (const auto &[tbl_id, mapping] : branch_file_mapping_)
+    {
+        if (!mapping.empty())
+        {
+            partitions.insert(tbl_id);
+        }
+    }
+}
+
+KvError CloudStoreMgr::DropClosedFile(const FileKey &key)
+{
+    WaitForEvictingKey(key);
+    if (!closed_files_.contains(key))
+    {
+        return KvError::NoError;
+    }
+    // While the key is being evicted, a task that opens the file waits, and
+    // then downloads it again.
+    [[maybe_unused]] const bool started = StartEvictingKey(key);
+    assert(started);
+    fs::path path =
+        key.tbl_id_.StorePath(options_->store_path, options_->store_path_lut);
+    path /= key.filename_;
+    const KvError err = DeleteFiles({path.string()});
+    if (err == KvError::NoError || err == KvError::NotFound)
+    {
+        auto it = closed_files_.find(key);
+        CHECK(it != closed_files_.end());
+        it->second.Deque();
+        closed_files_.erase(it);
+        DecrementClosedFileCount(key.tbl_id_);
+        pending_gc_cleanup_.erase(key);
+        used_local_space_ -=
+            std::min(used_local_space_, EstimateFileSize(key.filename_));
+    }
+    FinishEvictingKey(key);
+    return err == KvError::NotFound ? KvError::NoError : err;
+}
+
+KvError CloudStoreMgr::DropGrowingFiles(const TableIdent &tbl_id)
+{
+    struct GrowingFile
+    {
+        TypedFileId file_id_;
+        std::string branch_name_;
+        uint64_t term_{0};
+    };
+    // Copied out first: the ranges may change while this task waits below.
+    std::vector<GrowingFile> files;
+    const BranchFileMapping &mapping = GetBranchFileMapping(tbl_id);
+    if (mapping.empty())
+    {
+        return KvError::NoError;
+    }
+    for (const TypedFileId file_id :
+         {DataFileKey(mapping.back().max_file_id_),
+          SegmentFileKey(mapping.back().max_segment_file_id_)})
+    {
+        GrowingFile file{file_id};
+        if (GetBranchNameAndTerm(
+                tbl_id, file_id, file.branch_name_, file.term_))
+        {
+            files.push_back(std::move(file));
+        }
+    }
+
+    KvError first_err = KvError::NoError;
+    for (const GrowingFile &file : files)
+    {
+        KvError err = KvError::NoError;
+        LruFD::Ref fd = GetOpenedFD(tbl_id, file.file_id_);
+        if (fd != nullptr && fd.Get()->term_ == file.term_ &&
+            fd.Get()->branch_name_ == file.branch_name_)
+        {
+            err = CloseFile(std::move(fd));
+        }
+        if (err == KvError::NoError)
+        {
+            err = DropClosedFile(
+                FileKey(tbl_id,
+                        file.file_id_.IsSegmentFile()
+                            ? SegmentFileName(file.file_id_.ToFileId(),
+                                              file.branch_name_,
+                                              file.term_)
+                            : BranchDataFileName(file.file_id_.ToFileId(),
+                                                 file.branch_name_,
+                                                 file.term_)));
+        }
+        if (err != KvError::NoError)
+        {
+            LOG(ERROR) << "Failed to drop the local copy of file "
+                       << file.file_id_.ToString() << " of " << tbl_id << ": "
+                       << ErrorString(err);
+            if (first_err == KvError::NoError)
+            {
+                first_err = err;
+            }
+        }
+    }
+    return first_err;
+}
+
+KvError CloudStoreMgr::RefreshGrowingFile(const TableIdent &tbl_id,
+                                          TypedFileId file_id,
+                                          std::string_view branch_name,
+                                          uint64_t term,
+                                          uint64_t offset)
+{
+    const FileKey key(
+        tbl_id,
+        file_id.IsSegmentFile()
+            ? SegmentFileName(file_id.ToFileId(), branch_name, term)
+            : BranchDataFileName(file_id.ToFileId(), branch_name, term));
+    WaitForEvictingKey(key);
+    // Waits for a task that is opening the file, which may be downloading it.
+    LruFD::Ref opened = GetOpenedFD(tbl_id, file_id);
+    const bool is_open = opened != nullptr && opened.Get()->term_ == term &&
+                         opened.Get()->branch_name_ == branch_name;
+    if (!is_open && !closed_files_.contains(key))
+    {
+        return KvError::NoError;
+    }
+    opened = nullptr;
+    // Hold the file open during the download, which moves it away for a
+    // moment: a task that needs it then shares this handle.
+    auto [fd, err] = OpenFD(tbl_id, file_id, true, branch_name, term);
+    CHECK_KV_ERR(err);
+    return DownloadFile(tbl_id, file_id, branch_name, term, true, offset);
+}
+
+std::pair<bool, KvError> CloudStoreMgr::ShouldPrewarm(const PrewarmFile &file,
+                                                      TypedFileId file_id)
+{
+    auto decide = [&](const BranchFileMapping &mapping)
+    {
+        std::string branch_name;
+        uint64_t term = 0;
+        return IsCompleteFile(mapping, file_id) &&
+               ::eloqstore::GetBranchNameAndTerm(
+                   mapping, file_id, branch_name, term) &&
+               branch_name == file.branch_name && term == file.term;
+    };
+
+    // A file that the loaded manifest does not refer to yet must not enter the
+    // cache: after a restart, only the last cached file of a term is taken for
+    // a growing one (RestoreFilesForTable).
+    const BranchFileMapping &loaded = GetBranchFileMapping(file.tbl_id);
+    if (!loaded.empty())
+    {
+        return {decide(loaded), KvError::NoError};
+    }
+    auto it = prewarm_file_ranges_.find(file.tbl_id);
+    if (it == prewarm_file_ranges_.end())
+    {
+        BranchFileMapping mapping;
+        auto [term, err] = FindNewestManifestTerm(file.tbl_id);
+        if (err == KvError::NoError)
+        {
+            DirectIoBuffer buffer;
+            err = DownloadManifestToBuffer(file.tbl_id, term, buffer);
+            if (err == KvError::NoError)
+            {
+                BufferManifest manifest(buffer.view());
+                Replayer replayer(options_);
+                err = replayer.Replay(&manifest);
+                RecycleBuffer(std::move(buffer));
+                mapping = std::move(replayer.branch_metadata_.file_ranges);
+            }
+        }
+        if (err != KvError::NoError && err != KvError::NotFound)
+        {
+            return {false, err};
+        }
+        it = prewarm_file_ranges_
+                 .insert_or_assign(file.tbl_id, std::move(mapping))
+                 .first;
+    }
+    return {decide(it->second), KvError::NoError};
+}
+
 KvError CloudStoreMgr::DropManifest(const TableIdent &tbl_id)
 {
     KvError err = DropLocalManifest(tbl_id);
@@ -5370,24 +5756,35 @@ KvError CloudStoreMgr::DropManifest(const TableIdent &tbl_id)
         return err;
     }
 
-    // Delete the manifest from cloud object storage. Only the partition
+    // Delete the manifests from cloud object storage. Only the partition
     // owner's Drop path may reach this; reopen / snapshot-install paths go
     // through DropLocalManifest and must never delete the cloud object they
     // are adopting state from.
-    const std::string manifest_name =
-        BranchManifestFileName(GetActiveBranch(), ProcessTerm());
-    std::string remote_path = tbl_id.ToString() + "/" + manifest_name;
+    std::vector<std::string> suffixes;
+    err = ListCloudManifests(tbl_id, suffixes);
+    CHECK_KV_ERR(err);
     KvTask *current_task = ThdTask();
-    ObjectStore::DeleteTask delete_task(remote_path);
-    delete_task.SetKvTask(current_task);
-    AcquireCloudSlot(current_task);
-    GetObjectStore().SubmitTask(&delete_task, shard);
-    current_task->WaitIo();
-    if (delete_task.error_ != KvError::NoError &&
-        delete_task.error_ != KvError::NotFound)
+    for (const std::string &suffix : suffixes)
     {
-        LOG(WARNING) << "DropManifest: failed to delete cloud manifest "
-                     << remote_path << ": " << ErrorString(delete_task.error_);
+        if (!IsDroppedManifest(suffix))
+        {
+            continue;
+        }
+        ObjectStore::DeleteTask delete_task(tbl_id.ToString() + "/" +
+                                            FileNameManifest +
+                                            FileNameSeparator + suffix);
+        delete_task.SetKvTask(current_task);
+        AcquireCloudSlot(current_task);
+        GetObjectStore().SubmitTask(&delete_task, shard);
+        current_task->WaitIo();
+        if (delete_task.error_ != KvError::NoError &&
+            delete_task.error_ != KvError::NotFound)
+        {
+            LOG(ERROR) << "DropManifest: failed to delete cloud manifest "
+                       << delete_task.remote_path_ << ": "
+                       << ErrorString(delete_task.error_);
+            return delete_task.error_;
+        }
     }
 
     return KvError::NoError;
@@ -6217,7 +6614,19 @@ KvError CloudStoreMgr::DownloadFile(const TableIdent &tbl_id,
     download_task.SetKvTask(current_task);
     download_task.response_data_ = AcquireCloudBuffer(current_task);
 
-    AcquireCloudSlot(current_task);
+    if (file_id == LruFD::kManifest || download_to_exist)
+    {
+        KvError slot_err = AcquireLoadSlot(current_task);
+        if (slot_err != KvError::NoError)
+        {
+            ReleaseCloudBuffer(std::move(download_task.response_data_));
+            return slot_err;
+        }
+    }
+    else
+    {
+        AcquireCloudSlot(current_task);
+    }
     obj_store_.SubmitTask(&download_task, shard);
     current_task->WaitIo();
 
@@ -6299,10 +6708,32 @@ void StandbyStoreMgr::WaitForStandbyTasksToDrain()
     }
 }
 
+std::pair<ManifestFilePtr, KvError> StandbyStoreMgr::OpenManifest(
+    const TableIdent &tbl_id)
+{
+    const fs::path path =
+        tbl_id.StorePath(options_->store_path, options_->store_path_lut) /
+        BranchManifestFileName(GetActiveBranch(), ProcessTerm());
+    // The manifest is opened by name, and its size is read by name afterwards.
+    // InstallCheckpoint can put another file there in between.
+    while (true)
+    {
+        struct stat before = {};
+        struct stat after = {};
+        const bool existed = stat(path.c_str(), &before) == 0;
+        auto result = IouringMgr::GetManifest(tbl_id);
+        const bool exists = stat(path.c_str(), &after) == 0;
+        if (existed == exists && before.st_ino == after.st_ino)
+        {
+            return result;
+        }
+    }
+}
+
 std::pair<ManifestFilePtr, KvError> StandbyStoreMgr::GetManifest(
     const TableIdent &tbl_id)
 {
-    auto [manifest, err] = IouringMgr::GetManifest(tbl_id);
+    auto [manifest, err] = OpenManifest(tbl_id);
     if (err != KvError::NotFound)
     {
         if (err != KvError::NoError)
@@ -6341,7 +6772,7 @@ std::pair<ManifestFilePtr, KvError> StandbyStoreMgr::GetManifest(
     DLOG(INFO) << "StandbyStoreMgr::GetManifest fallback prepared manifest_"
                << target_term << " from source term " << source_term << " for "
                << tbl_id;
-    return IouringMgr::GetManifest(tbl_id);
+    return OpenManifest(tbl_id);
 }
 
 std::string StandbyStoreMgr::BuildRemoteFilePath(

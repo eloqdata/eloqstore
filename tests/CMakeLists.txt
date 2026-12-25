@@ -5,7 +5,7 @@ set(UTEST_INCLUDE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR})
 
-# Tests that use GlobalRegisteredMemory with io_uring fixed-buffer registration
+# Tests that use GlobalRegisteredMemory or pinned memory chunks with io_uring fixed-buffer registration
 # need RLIMIT_MEMLOCK bumped to 2GB at process start.  They are built with
 # large_value_main.cpp (Catch2::Catch2, no bundled main) instead of
 # Catch2::Catch2WithMain.
@@ -16,6 +16,7 @@ set(LARGE_VALUE_SOURCES
     large_value_fault_injection.cpp
     large_value_benchmark.cpp
     large_value_gc.cpp
+    cloud_takeover.cpp
 )
 
 set(UTEST_SOURCES
@@ -35,6 +36,7 @@ set(UTEST_SOURCES
     store_path_lut.cpp
     write_task.cpp
     standby.cpp
+    checkpoint_push.cpp
     branch_filename_parsing.cpp
     branch_operations.cpp
     branch_gc.cpp

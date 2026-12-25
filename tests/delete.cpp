@@ -1,4 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -232,4 +236,100 @@ TEST_CASE("expire timestamp", "[TTL]")
             break;
         }
     }
+}
+
+namespace
+{
+/**
+ * Writes one key, deciding what has expired by a given clock.
+ * @param store The store.
+ * @param key The key's number.
+ * @param ts The write's timestamp.
+ * @param expire_ts The key's expire_ts; 0 for none.
+ * @param expiry_clock See BatchWriteRequest::expiry_clock_.
+ */
+void WriteAt(eloqstore::EloqStore *store,
+             uint64_t key,
+             uint64_t ts,
+             uint64_t expire_ts,
+             uint64_t expiry_clock)
+{
+    std::vector<eloqstore::WriteDataEntry> entries;
+    entries.emplace_back(
+        Key(key), Value(key, 100), ts, eloqstore::WriteOp::Upsert, expire_ts);
+    eloqstore::BatchWriteRequest req;
+    req.SetArgs(test_tbl_id, std::move(entries));
+    req.expiry_clock_ = expiry_clock;
+    store->ExecSync(&req);
+    REQUIRE(req.Error() == eloqstore::KvError::NoError);
+}
+
+/** @return Whether the store has the key, expired or not. */
+bool Stored(eloqstore::EloqStore *store, uint64_t key)
+{
+    eloqstore::ReadRequest req;
+    const std::string name = Key(key);
+    req.SetArgs(test_tbl_id, name);
+    store->ExecSync(&req);
+    REQUIRE((req.Error() == eloqstore::KvError::NoError ||
+             req.Error() == eloqstore::KvError::NotFound));
+    return req.Error() == eloqstore::KvError::NoError;
+}
+
+/** Waits up to 10 s for a TTL cleanup to drop the key. @return Whether it is.
+ */
+bool Dropped(eloqstore::EloqStore *store, uint64_t key)
+{
+    for (int i = 0; i < 1000 && Stored(store, key); ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return !Stored(store, key);
+}
+}  // namespace
+
+TEST_CASE("a caller's clock decides what has expired", "[TTL]")
+{
+    eloqstore::EloqStore *store = InitStore(mem_store_opts);
+    // By the machine's clock all of these expired long ago. The timestamps are
+    // newer than its time: a cleanup must drop the keys all the same.
+    constexpr uint64_t kTs = UINT64_MAX / 2;
+    WriteAt(store, 1, kTs, 100, 0);
+    WriteAt(store, 2, kTs, 200, 0);
+    // Far from the others, so on a page of its own in the end.
+    for (uint64_t key = 1000; key < 1200; ++key)
+    {
+        WriteAt(store, key, kTs, 0, 0);
+    }
+    WriteAt(store, 5000, kTs, 150, 0);
+    CHECK(Stored(store, 1));
+    CHECK(Stored(store, 2));
+    CHECK(Stored(store, 5000));
+
+    // The clock passes some of them.
+    WriteAt(store, 3, kTs, 0, 99);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(Stored(store, 1));
+    WriteAt(store, 3, kTs + 1, 0, 150);
+    CHECK(Dropped(store, 1));
+    CHECK(Dropped(store, 5000));
+    CHECK(Stored(store, 2));
+
+    // A write that has expired by the request's clock is a delete.
+    WriteAt(store, 3, kTs + 2, 160, 160);
+    CHECK(Dropped(store, 3));
+
+    // A clock that goes back, as with a new leader, drops nothing.
+    WriteAt(store, 4, kTs, 10, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(Stored(store, 4));
+    CHECK(Stored(store, 2));
+
+    // Without a clock of the caller's it is the machine's.
+    eloqstore::BatchWriteRequest req;
+    CHECK(req.expiry_clock_ == eloqstore::kMachineClock);
+    WriteAt(store, 1000, kTs + 1, 0, eloqstore::kMachineClock);
+    CHECK(Dropped(store, 2));
+    CHECK(Dropped(store, 4));
+    CHECK(Stored(store, 1000));
 }

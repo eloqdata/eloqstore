@@ -36,8 +36,12 @@ One write task per partition at a time (doc 04). `Apply()`:
 
 1. `MakeCowRoot` — private `CowRootMeta` with cloned mappers.
 2. Sort/dedup the batch; entries older (timestamp) than the stored version
-   are skipped. Deletes drop entries; TTL changes are mirrored into a
-   `ttl_batch_` applied to the TTL tree afterward.
+   are skipped. Deletes drop entries, and so does an `expire_ts` that has
+   passed; TTL changes are mirrored into a `ttl_batch_` applied to the TTL
+   tree afterward. What has passed is decided by the request's
+   `expiry_clock_`: the machine's clock unless the caller sets it. A caller
+   that recovers from a log of its own does, since the log may still have
+   updates for an expired entry.
 3. Merge into leaves page-by-page (`ApplyOnePage`), CoW-allocating
    replacement pages, maintaining the leaf doubly-linked list via the
    `leaf_triple_`, writing overflow pages / large-value segments as needed.
@@ -57,8 +61,10 @@ Failure at any point: `Abort()` — the CoW state is discarded, `AbortWrite`
 cancels buffered file writes, the published tree is untouched.
 
 `Truncate`, `Drop`, `CleanExpiredKeys` are alternate entry points on the same
-task class (drop deletes the manifest first, making deletion durable, then
-relies on GC for files).
+task class. Drop deletes the active branch's manifests first, making deletion
+durable, then relies on GC for files. It deletes those of earlier terms as well:
+after a change of owner, the current manifest keeps the earlier term's name
+until the new owner opens the partition.
 
 ## Background maintenance (`BackgroundWrite`)
 
@@ -75,9 +81,10 @@ requests in each `PendingWriteQueue`.
   `UpdateMeta(false)`; one `RunFileGc`. The segment pass is also part of the
   append-mode compaction pipeline; non-append segment compaction is not a
   supported mode.
-- **TTL cleanup** (`CleanExpiredKeys`): when `RootMeta::next_expire_ts_` has
-  passed, scan the TTL tree range `[0, now]`, delete expired keys from both
-  trees.
+- **TTL cleanup** (`CleanExpiredKeys`): queued by a batch write when
+  `RootMeta::next_expire_ts_` has passed by that request's `expiry_clock_`.
+  Scans the TTL tree range up to the same clock and deletes the expired keys
+  from both trees. A partition that is not written to is not cleaned.
 - **File GC** (append mode only) — `FileGcRequest` selects cloud or local
   collection from the store mode. It runs after amplification-triggered
   compaction and is queued after Drop only when `data_append_mode` is enabled.
@@ -123,7 +130,9 @@ Inputs assembled per run:
    archives beyond `num_retained_archives` are pruned (`DeleteOldArchives`).
 
 File identity is the (id, branch, term) triple — sibling branches can reuse
-ids (doc 06).
+ids (doc 06), and so can a term that starts after one which ended before its
+manifest was written. Open files are cached by id alone, so several files to
+delete can map to one open file; `IouringMgr::CloseFiles` closes it once.
 
 ## Prewarm (`src/tasks/prewarm_task.cpp`)
 
@@ -133,3 +142,12 @@ shard's bounded `prewarm_queue_`, and `prewarm_task_count` `Prewarmer` tasks
 per shard download them into the local cache until space or listing is
 exhausted; foreground load always preempts (prewarm runs only when the shard
 is otherwise idle — `NeedPrewarm`/`RunPrewarm` in the work loop).
+
+It downloads finished files only. Whether a file is finished, the partition's
+manifest tells: the loaded one, or else the newest one in the bucket, read
+once per partition and prewarm round without being cached
+(`CloudStoreMgr::ShouldPrewarm`). A partition's last data and segment files are
+left out, since the shard's owner may still append to them (doc 07), and so
+are manifests: a partition is opened from the newest manifest in the bucket,
+and one cached ahead of time would be used in its place. A partition with a
+single data file gets nothing prewarmed.
