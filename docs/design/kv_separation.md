@@ -1578,6 +1578,30 @@ What follows from that:
   with 1 KiB values it has about one entry per 130 to 250 keys where the
   classic layout has one per three. The per-write-task copy of the
   mapping table and the manifest snapshot shrink with it.
+- The write-buffer pool has to hold two buffers for every partition a shard
+  writes at the same time. The pool is `write_buffer_ratio` (5 percent) of
+  `buffer_pool_size` in buffers of `write_buffer_size` (1 MiB). When it is
+  empty, a task that needs a buffer for one stream first submits the partly
+  filled buffer of its other stream (see
+  [Append streams](#append-streams)), so the two streams take turns and the
+  writes get small. Measured on 2026-12-24 with `db_stress`, four partitions
+  written at a time per shard, values of 100 to 6,000 bytes, 30 seconds:
+
+  | Layout | `buffer_pool_size` (write buffers per shard) | Write requests | Mean size, data files | Mean size, value files | Written |
+  | --- | --- | --- | --- | --- | --- |
+  | Separated | 64 MiB (3) | 247,969 | 4.3 KB | 53.8 KB | 7.3 GB |
+  | Separated | 1 GiB (51) | 21,426 | 474 KB | 900 KB | 18.1 GB |
+  | Classic | 64 MiB (3) | 15,238 | 991 KB | none | 15.1 GB |
+
+  With three buffers nearly every key page is a write of its own and the
+  value stream is submitted about 54 KB at a time: about twelve times the
+  write requests of the large pool and 40 percent of its write rate. A classic
+  task holds one buffer and waits for it, so its writes stay whole. The
+  default `buffer_pool_size` of 128 MiB gives six buffers: enough for three
+  partitions written at once per shard, not more. Until the rule is changed
+  (a key page could be written without a buffer when the pool is empty, so
+  that the value stream keeps its buffer), a store with more partitions
+  written at once needs a larger pool or a larger `write_buffer_ratio`.
 
 ## Cost comparison
 
@@ -1699,6 +1723,31 @@ The model is unchanged.
   uses; the file then stays for the ancestor, as file GC already ensures.
 
 ## Observability
+
+**As implemented.** The list below is in the code as `KvSeparationStats`
+(`include/kv_separation_stats.h`): one counter block per shard, read with
+`EloqStore::GetKvSeparationStats()`, exported as `eloqstore_kvsep_*` metrics
+when the engine is built into the transaction service, and logged by
+`db_stress`. The field names and where each is counted are in
+`docs/architecture/11-kv-separation.md` ("Metrics"). Where the code differs
+from the list:
+
+- Reads of write tasks are counted by the type of the page read (key page,
+  index page, other), not by a reason code. In a separated partition all
+  three are expected to stay at zero while the key pages fit in the cache.
+- Written and live bytes are not kept per partition as metrics, which would
+  be a time series per partition. A shard has two gauges, the size and the
+  live bytes of the value files of its loaded partitions, and a counter of
+  the bytes written to value files.
+- The code keeps no dead list, only a count of the files that left the
+  table since file GC was last asked for (see
+  [Implementation status](#implementation-status)). The counters are the
+  files that died, the files and bytes file GC deleted, the passes, and how
+  many passes a commit asked for because dead files piled up; dead minus
+  deleted is what waits.
+- The round duration is a total in microseconds beside the number of rounds.
+
+The list as designed:
 
 - Key-page cache hits and misses, counted separately for the write path, the
   read path and GC.
@@ -1836,7 +1885,22 @@ The model is unchanged.
 - **Unknown value type.** A page with a combination of flag bits the binary
   does not know: a point read returns the status, a scan steps over the
   entry, and a write that must rewrite the page fails without changing it.
-- **Stress.** `db_stress` with the option on.
+- **Stress.** `db_stress` with the option on. As run on 2026-12-24 (debug
+  build, 16 partitions on 4 shards, 20,000 keys each, 1 MiB value files,
+  values of 100 to 6,000 bytes unless noted; every run ended with the tool's
+  full verification):
+
+  | Run | What it adds | Result |
+  | --- | --- | --- |
+  | Mixed reads, floors, scans and batches of 2,000 keys | the base case; 30 GB written, 206 GC rounds over 30,094 victim files | passed in 81 s (classic layout: 210 s) |
+  | Batched mode: 320,000 batches of 10 keys, scans that must see a batch whole | small commits, 13,536 GC rounds | passed in 260 s (classic: 290 s) |
+  | 2 MiB buffer pool | key pages evicted: 32,558 key-page misses on the write path, each one page read | passed |
+  | Values up to 40,960 bytes, no limit on compaction rounds | 2.6 million overflow values, 50,852 of them across a file boundary; GC reading outside its victims | passed |
+  | Kill points, 12 minutes in two loops | 37 crashes: 25 in buffered writes, 7 in GC after the relocation, 4 in the manifest write and sync, 1 at file creation | every restart verified |
+  | SIGKILL after 5 to 25 seconds, 5 minutes | 18 kills | every restart verified |
+  | Cloud mode, 4 partitions | uploads of both streams; 1,237 prefix reads of tail files | passed |
+
+  No round left a victim unreconciled in any run.
 - **Benchmarks.** Storage reads per page written during batch load, foreground
   read tail latency during batch writes, space amplification, GC write volume
   and GC efficiency, scan throughput before and after random updates, and
@@ -1905,16 +1969,24 @@ stores:
 - The key-page merge rule: a key page that a batch leaves shorter than a
   quarter of a page merges into its left neighbour or takes entries from
   it, under one index page.
+- The metrics under [Observability](#observability), the prefix-read
+  counters of cloud mode among them: `KvSeparationStats`, 58 counters and
+  gauges per shard.
+- A scan's read-ahead stops at the end key of the scan. The counters showed
+  the need: the stress tool's range scans read 5.0 data pages per entry
+  returned, 1.27 with the bound.
+- The separated layout in `db_stress` and its crash tests, with kill points
+  in the buffered write path and in data-page GC; see
+  [Testing](#testing) for what was run.
 
 Not in the code yet:
 
 - Standby replication of value files. The option is refused with a standby
   until then.
-- The prefix-read counters of cloud mode, with the other metrics below.
-- The metrics under [Observability](#observability). The benchmark tree
-  (`eloqstore_qos_kvsep`) has counters for device I/O by issuer, GC work and
-  scheduling, written for the benchmark and not ported.
-- The separated layout in `db_stress`.
+- Metrics per partition (the space gauges are per shard), and the benchmark
+  tree's counters of device I/O by issuer and of scheduling
+  (`eloqstore_qos_kvsep`), which were written for the benchmark and are not
+  ported.
 
 ## Alternatives considered
 
