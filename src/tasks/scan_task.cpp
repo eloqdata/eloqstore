@@ -321,6 +321,16 @@ KvError ScanIterator::ReadAhead(size_t ahead_entries, size_t ahead_bytes)
     size_t bytes = 0;
     do
     {
+        // The current entry is always inside the scan: the caller is taking
+        // it. Those after it are read ahead only up to the end of the scan.
+        if (entries > 0 && !end_key_.empty())
+        {
+            const int cmp = Comp()->Compare(walk.Key(), end_key_);
+            if (cmp > 0 || (cmp == 0 && !end_inclusive_))
+            {
+                break;
+            }
+        }
         if (walk.Kind() == ValueKind::Pointer)
         {
             ValuePointer ptr;
@@ -452,6 +462,7 @@ KvError ScanTask::Scan()
             }
         }
     } returned_counter{req, &iter};
+    iter.SetEndKey(req->EndKey(), req->end_inclusive_);
     KvError err = iter.Seek(req->BeginKey());
     if (err != KvError::NoError)
     {

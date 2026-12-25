@@ -61,6 +61,21 @@ public:
 
     MappingSnapshot *Mapping() const;
     /**
+     * @brief Tell the iterator where the scan ends, so that it reads no data
+     * page ahead for an entry past that key. Without it the read-ahead is
+     * bounded only by the limits passed to ResolveValue: a scan of a short
+     * key range with no entry limit would read the data pages of the rest
+     * of the key page.
+     * @param end_key The end of the scan; empty for no end. The bytes must
+     * stay valid while the iterator is used.
+     * @param inclusive Whether an entry with this key is part of the scan.
+     */
+    void SetEndKey(std::string_view end_key, bool inclusive)
+    {
+        end_key_ = end_key;
+        end_inclusive_ = inclusive;
+    }
+    /**
      * @brief Whether the partition is in the separated layout. Known once
      * Seek has found the partition's root.
      * @return true for a separated partition.
@@ -111,6 +126,10 @@ private:
     std::vector<FilePageId> read_ahead_positions_;
     /** The data pages read ahead, one after the other. */
     DirectIoBuffer read_ahead_buf_;
+    /** End of the scan (see SetEndKey); empty for no end. */
+    std::string_view end_key_;
+    /** Whether an entry whose key is end_key_ is part of the scan. */
+    bool end_inclusive_{false};
 
     /**
      * @brief Read the data pages that the pointer entries from the current
@@ -120,7 +139,8 @@ private:
      * ranges, and all ranges are read together. Right after a bulk load
      * neighbouring keys share data pages and most of them merge; after
      * random updates there is about one page per entry, but the reads no
-     * longer wait for each other.
+     * longer wait for each other. Entries past the end of the scan
+     * (SetEndKey) are not looked at.
      * @param ahead_entries Most entries to look at.
      * @param ahead_bytes Stop once the entries looked at hold this many
      * bytes; 0 for no bound.

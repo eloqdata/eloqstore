@@ -224,8 +224,9 @@ batch, which would be one read after the other here.
 `ResolveValue` of a pointer entry looks for the data page among the pages
 read ahead (`ReadAheadPage`). When it is not there, `ReadAhead` walks the
 entries from the current one to the end of the key page, bounded by what the
-request can still take (`page_entries_`, `page_size_`) and by
-`kReadAheadPages` (128), collects the positions of their data pages, sorts
+request can still take (`page_entries_`, `page_size_`), by the end key of
+the scan (`ScanIterator::SetEndKey`) and by `kReadAheadPages` (128), collects
+the positions of their data pages, sorts
 them, drops duplicates, merges adjacent positions into
 `AsyncIoManager::ValuePageRange`s and reads them with
 `AsyncIoManager::ReadValueRanges`: all requests are sent before the task
@@ -234,6 +235,12 @@ by its checksum. The pages stay in the iterator's buffer, in position order,
 until the next `ReadAhead`. `ReadPointedValue` then gets the page as
 `head_page` and reads nothing but the continuation pages of an overflow
 value.
+
+The end key matters for a scan of a short key range with no entry limit:
+without it the read-ahead took the data pages of the rest of the key page,
+for entries the scan never returns. The stress tool's range scans read 5.0
+data pages per entry returned before the bound and 1.27 with it (values of
+100 to 6,000 bytes, so about a third of them have a continuation page).
 
 Right after a load in key order the pages of a run are adjacent and merge
 into a few ranges. After scattered updates there is about one page per

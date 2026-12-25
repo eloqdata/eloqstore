@@ -2194,3 +2194,59 @@ TEST_CASE(
     REQUIRE(s[Stats::kWritePageReadsKey] > 0);
     REQUIRE(s[Stats::kFileGcPasses] >= 1);
 }
+
+TEST_CASE("kv separation: a scan reads no data page past its end key",
+          "[kv_separation][metrics][scan]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+
+    // One entry per data page: two values of 3,000 bytes do not share one.
+    verify.SetValueSize(3000);
+    verify.Upsert(0, 2000);
+
+    // A scan of ten keys with no limit on entries or bytes. The read-ahead
+    // looks at the entries that follow in the key page, up to 128 pages: it
+    // has to stop at the end key, or the scan reads the data pages of a
+    // hundred entries it never returns.
+    const Stats before = store->GetKvSeparationStats();
+    verify.Scan(100, 110);
+    const Stats ten = store->GetKvSeparationStats();
+    REQUIRE(Grew(ten, before, Stats::kScanEntriesReturned) == 10);
+    REQUIRE(Grew(ten, before, Stats::kValueReadPagesScan) == 10);
+
+    // The same with the end key included, and with the range starting after
+    // its begin key.
+    const std::string begin = test_util::Key(500, 7);
+    const std::string end = test_util::Key(520, 7);
+    for (bool end_inclusive : {false, true})
+    {
+        const Stats start = store->GetKvSeparationStats();
+        eloqstore::ScanRequest req;
+        req.SetArgs(test_tbl_id,
+                    std::string_view(begin),
+                    std::string_view(end),
+                    /*begin_inclusive=*/false,
+                    end_inclusive);
+        store->ExecSync(&req);
+        REQUIRE(req.Error() == KvError::NoError);
+        const size_t expected = end_inclusive ? 20 : 19;
+        REQUIRE(req.Entries().size() == expected);
+        const Stats done = store->GetKvSeparationStats();
+        REQUIRE(Grew(done, start, Stats::kScanEntriesReturned) == expected);
+        REQUIRE(Grew(done, start, Stats::kValueReadPagesScan) == expected);
+    }
+
+    // A scan to the end of the partition still reads ahead: far fewer
+    // requests than pages.
+    const Stats start = store->GetKvSeparationStats();
+    verify.Scan(1000, 2000);
+    const Stats done = store->GetKvSeparationStats();
+    REQUIRE(Grew(done, start, Stats::kScanEntriesReturned) == 1000);
+    REQUIRE(Grew(done, start, Stats::kValueReadPagesScan) == 1000);
+    REQUIRE(Grew(done, start, Stats::kValueReadRequestsScan) < 100);
+    verify.Validate();
+}
