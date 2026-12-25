@@ -1749,9 +1749,35 @@ void Shard::WorkOneRound()
             size_t local_space_used = io_mgr_->GetLocalSpaceUsed();
             meter->Collect(metrics::NAME_ELOQSTORE_LOCAL_SPACE_USED,
                            static_cast<double>(local_space_used));
+
+            CollectKvSeparationMetrics(meter);
         }
     }
 #endif
+}
+#endif
+
+#ifdef ELOQSTORE_WITH_TXSERVICE
+void Shard::CollectKvSeparationMetrics(metrics::Meter *meter)
+{
+    const std::vector<metrics::Name> &names =
+        metrics::KvSeparationMetricNames();
+    for (size_t i = 0; i < KvSeparationStats::kFieldCount; ++i)
+    {
+        const auto field = static_cast<KvSeparationStats::Field>(i);
+        const uint64_t value = kv_sep_counters_.Get(field);
+        if (KvSeparationStats::IsGauge(field))
+        {
+            meter->Collect(names[i], static_cast<double>(value));
+        }
+        else if (value != kv_sep_exported_[i])
+        {
+            // A counter metric takes increments.
+            meter->Collect(names[i],
+                           static_cast<double>(value - kv_sep_exported_[i]));
+            kv_sep_exported_[i] = value;
+        }
+    }
 }
 #endif
 

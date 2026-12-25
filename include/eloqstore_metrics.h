@@ -25,7 +25,9 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <vector>
 
+#include "kv_separation_stats.h"
 #include "meter.h"
 #include "metrics.h"
 
@@ -47,6 +49,32 @@ inline const Name NAME_ELOQSTORE_OPEN_FILE_LIMIT{"eloqstore_open_file_limit"};
 inline const Name NAME_ELOQSTORE_LOCAL_SPACE_USED{"eloqstore_local_space_used"};
 inline const Name NAME_ELOQSTORE_LOCAL_SPACE_LIMIT{
     "eloqstore_local_space_limit"};
+
+/**
+ * @brief Names of the metrics of the separated layout: one per
+ * eloqstore::KvSeparationStats field, in the order of the fields,
+ * "eloqstore_kvsep_" followed by the field's name (for example
+ * eloqstore_kvsep_value_gc_reclaimed_bytes). A field that is a gauge is
+ * exported as a gauge, every other one as a counter.
+ * @return The names, built on the first call.
+ */
+inline const std::vector<Name> &KvSeparationMetricNames()
+{
+    static const std::vector<Name> names = []
+    {
+        using Stats = eloqstore::KvSeparationStats;
+        std::vector<Name> list;
+        list.reserve(Stats::kFieldCount);
+        for (size_t i = 0; i < Stats::kFieldCount; ++i)
+        {
+            list.emplace_back(
+                "eloqstore_kvsep_" +
+                std::string(Stats::Name(static_cast<Stats::Field>(i))));
+        }
+        return list;
+    }();
+    return names;
+}
 
 // Collection interval for Phase 9-11 gauge metrics (index buffer pool, page
 // pool, open file, local space) These metrics are collected every N

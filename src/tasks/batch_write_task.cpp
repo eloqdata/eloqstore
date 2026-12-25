@@ -1279,7 +1279,7 @@ KvError BatchWriteTask::CombineWithLeftPage(DataPage &page,
                Comp()->Compare(changes.back().key_, page_key) < 0);
         changes.emplace_back(page_key, page.GetPageId(), WriteOp::Delete);
         removed = true;
-        shard->IndexManager()->IncrKeyPageMerged();
+        shard->KvSepCounters().Add(KvSeparationStats::kKeyPagesMerged);
         return KvError::NoError;
     }
 
@@ -1325,7 +1325,7 @@ KvError BatchWriteTask::CombineWithLeftPage(DataPage &page,
     changes.insert(
         pos, IndexOp{std::move(new_key), page.GetPageId(), WriteOp::Upsert});
     changes.emplace_back(page_key, page.GetPageId(), WriteOp::Delete);
-    shard->IndexManager()->IncrKeyPageEvened();
+    shard->KvSepCounters().Add(KvSeparationStats::kKeyPagesEvened);
     return KvError::NoError;
 }
 
@@ -1679,6 +1679,21 @@ KvError BatchWriteTask::RetireValue(ValueKind kind, std::string_view value)
     return KvError::Corrupted;
 }
 
+void BatchWriteTask::CountOverflowValue(FilePageId head_position,
+                                        uint64_t continuation_pages)
+{
+    const DataStream *stream = cow_meta_.data_stream_.get();
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::kOverflowValuesWritten);
+    counters.Add(KvSeparationStats::kOverflowContinuationPages,
+                 continuation_pages);
+    if (stream->FileOf(head_position) !=
+        stream->FileOf(head_position + continuation_pages))
+    {
+        counters.Add(KvSeparationStats::kOverflowValuesCrossingFile);
+    }
+}
+
 KvError BatchWriteTask::FinishValuePage()
 {
     if (!value_page_open_)
@@ -1785,6 +1800,7 @@ KvError BatchWriteTask::AppendValueEntry(
                 }
                 ptr.position_ = head_pos;
                 ptr.entry_size_ = head_size + continuation_pages * page_size;
+                CountOverflowValue(head_pos, continuation_pages);
                 appended = true;
                 break;
             }
@@ -2280,7 +2296,7 @@ KvError BatchWriteTask::Drop()
         meta.manifest_size_ = 0;
         meta.next_expire_ts_ = 0;
         meta.mapper_.reset();
-        meta.data_stream_.reset();
+        shard->IndexManager()->SetDataStream(meta, nullptr);
         meta.mapping_snapshots_.clear();
         meta.compression_.reset();
         root_meta_mgr->UpdateBytes(entry, 0);

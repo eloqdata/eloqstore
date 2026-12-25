@@ -107,6 +107,22 @@ public:
      */
     void TryRecycleCachedPage(MemCachedPage *page);
 
+    /**
+     * @brief Replace the committed data stream of a partition, keeping the
+     * shard's two space gauges in step (KvSeparationStats::kValueFileBytes
+     * and kValueLiveBytes): what the old stream counted is taken off and
+     * what the new one counts is added.
+     *
+     * Every change of RootMeta::data_stream_ goes through here: loading a
+     * partition, a commit, a drop, and the eviction of the partition's root.
+     * The gauges therefore cover the partitions whose root is in memory.
+     *
+     * @param[in,out] meta The partition's root.
+     * @param stream The new stream; null for a classic partition, a dropped
+     * one, or a root that is being evicted.
+     */
+    void SetDataStream(RootMeta &meta, std::unique_ptr<DataStream> stream);
+
     // Data-page cache effectiveness counters. Only meaningful when
     // KvOptions::enable_data_page_cache is on; bumped from LoadDataPage and
     // LoadDataPageForUpdate. Index-page cache traffic is not counted here.
@@ -136,36 +152,6 @@ public:
     void IncrDataCacheMiss()
     {
         data_cache_misses_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    /**
-     * @brief Number of key pages that a batch left short and whose entries
-     * moved into the left neighbour, the page being removed (separated
-     * layout). Written by the shard's thread only, read from any thread.
-     * @return The count since the shard started.
-     */
-    size_t KeyPagesMerged() const
-    {
-        return key_pages_merged_.load(std::memory_order_relaxed);
-    }
-    /**
-     * @brief Number of key pages that a batch left short and that took
-     * entries from a long left neighbour (separated layout).
-     * @return The count since the shard started.
-     */
-    size_t KeyPagesEvened() const
-    {
-        return key_pages_evened_.load(std::memory_order_relaxed);
-    }
-    /** @brief Count one short key page merged into its left neighbour. */
-    void IncrKeyPageMerged()
-    {
-        key_pages_merged_.fetch_add(1, std::memory_order_relaxed);
-    }
-    /** @brief Count one short key page evened out with its left neighbour. */
-    void IncrKeyPageEvened()
-    {
-        key_pages_evened_.fetch_add(1, std::memory_order_relaxed);
     }
 
 private:
@@ -206,9 +192,5 @@ private:
     bool shutdown_{false};
     std::atomic<size_t> data_cache_hits_{0};
     std::atomic<size_t> data_cache_misses_{0};
-    /// Short key pages merged into their left neighbour (see KeyPagesMerged).
-    std::atomic<size_t> key_pages_merged_{0};
-    /// Short key pages evened out with their left neighbour.
-    std::atomic<size_t> key_pages_evened_{0};
 };
 }  // namespace eloqstore

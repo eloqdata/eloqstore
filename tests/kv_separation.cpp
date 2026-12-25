@@ -20,7 +20,9 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -1713,4 +1715,482 @@ TEST_CASE("kv separation: merges and splits mixed at random",
     evened += store->KeyPagesEvened();
     INFO("key pages merged: " << merged << ", evened: " << evened);
     REQUIRE(merged > 0);
+}
+
+namespace
+{
+using Stats = eloqstore::KvSeparationStats;
+
+/**
+ * @brief How much one counter grew between two snapshots.
+ * @param after The later snapshot.
+ * @param before The earlier snapshot.
+ * @param field The counter.
+ * @return The difference.
+ */
+uint64_t Grew(const Stats &after, const Stats &before, Stats::Field field)
+{
+    return after[field] - before[field];
+}
+
+/**
+ * @brief Wait until the compaction a commit started in the background has
+ * finished: at least one data-page GC round and the file GC pass that ends
+ * a compaction, and then no counter of either moving for a while.
+ *
+ * A test that wants a round to collect every victim must wait like this and
+ * not send a compaction request of its own: a request for the partition is
+ * a waiting write, for which the running round ends early (as soon as the
+ * partition is back under the trigger threshold).
+ *
+ * @param store The store.
+ * @return The counters once the compaction has finished.
+ */
+Stats WaitForBackgroundGc(eloqstore::EloqStore *store)
+{
+    auto done = [](const Stats &s)
+    {
+        return s[Stats::kValueGcRounds] >= 1 &&
+               s[Stats::kFileGcPassesCompaction] >= 1;
+    };
+    auto same = [](const Stats &a, const Stats &b)
+    {
+        for (Stats::Field field : {Stats::kValueGcRounds,
+                                   Stats::kValueGcVictims,
+                                   Stats::kValueGcRelocatedBytes,
+                                   Stats::kFileGcPasses,
+                                   Stats::kValueFilesDeleted,
+                                   Stats::kMappedGcFiles})
+        {
+            if (a[field] != b[field])
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    Stats last = store->GetKvSeparationStats();
+    int quiet = 0;
+    for (int i = 0; i < 600 && quiet < 6; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const Stats now = store->GetKvSeparationStats();
+        quiet = done(now) && same(now, last) ? quiet + 1 : 0;
+        last = now;
+    }
+    REQUIRE(quiet >= 6);
+    return last;
+}
+}  // namespace
+
+TEST_CASE("kv separation: every counter has a name", "[kv_separation][metrics]")
+{
+    std::set<std::string_view> names;
+    for (size_t i = 0; i < Stats::kFieldCount; ++i)
+    {
+        const std::string_view name = Stats::Name(static_cast<Stats::Field>(i));
+        REQUIRE_FALSE(name.empty());
+        REQUIRE(names.insert(name).second);
+    }
+    REQUIRE(Stats::Name(Stats::kFieldCount).empty());
+
+    // The names are a table in the order of the fields: check it at the ends
+    // and at the first field of each group, where a missing line would show.
+    REQUIRE(Stats::Name(Stats::kKeyPageHitsWrite) == "key_page_hits_write");
+    REQUIRE(Stats::Name(Stats::kWritePageReadsKey) == "write_page_reads_key");
+    REQUIRE(Stats::Name(Stats::kUploadPrefixBytesValue) ==
+            "upload_prefix_bytes_value");
+    REQUIRE(Stats::Name(Stats::kOverflowValuesWritten) ==
+            "overflow_values_written");
+    REQUIRE(Stats::Name(Stats::kValueFileBytes) == "value_file_bytes");
+    REQUIRE(Stats::Name(Stats::kValueGcRounds) == "value_gc_rounds");
+    REQUIRE(Stats::Name(Stats::kValueGcReclaimedBytes) ==
+            "value_gc_reclaimed_bytes");
+    REQUIRE(Stats::Name(Stats::kMappedGcFiles) == "mapped_gc_files");
+    REQUIRE(Stats::Name(Stats::kValueFilesDead) == "value_files_dead");
+    REQUIRE(Stats::Name(Stats::kFileGcRequestsDeadFiles) ==
+            "file_gc_requests_dead_files");
+    REQUIRE(Stats::Name(Stats::kScanEntriesReturned) ==
+            "scan_entries_returned");
+    REQUIRE(Stats::Name(Stats::kKeyPagesEvened) == "key_pages_evened");
+
+    // The range-read counters are addressed by reader and counter.
+    REQUIRE(Stats::Name(
+                Stats::ValueReadField(Stats::kPointRead, Stats::kRequests)) ==
+            "value_read_requests_point");
+    REQUIRE(Stats::Name(Stats::ValueReadField(Stats::kScan, Stats::kPages)) ==
+            "value_read_pages_scan");
+    REQUIRE(Stats::Name(Stats::ValueReadField(Stats::kGc, Stats::kSplits)) ==
+            "value_read_splits_gc");
+    REQUIRE(Stats::Name(
+                Stats::ValueReadField(Stats::kOtherReader, Stats::kSplits)) ==
+            "value_read_splits_other");
+
+    REQUIRE(Stats::IsGauge(Stats::kValueFileBytes));
+    REQUIRE(Stats::IsGauge(Stats::kValueLiveBytes));
+    REQUIRE_FALSE(Stats::IsGauge(Stats::kValueBytesWritten));
+
+    // The two ratios of data-page GC, on the example of the design: a round
+    // that empties an 8 MiB victim by relocating 4 MiB of values and
+    // rewriting 6 MiB of key pages.
+    Stats example;
+    REQUIRE(example.ValueFileReclamationEfficiency() == 0.0);
+    REQUIRE(example.OverallGcEfficiency() == 0.0);
+    example.v_[Stats::kValueGcReclaimedBytes] = 8u << 20;
+    example.v_[Stats::kValueGcRelocatedBytes] = 4u << 20;
+    example.v_[Stats::kValueGcKeyPageBytes] = 6u << 20;
+    REQUIRE(example.ValueFileReclamationEfficiency() == 2.0);
+    REQUIRE(example.OverallGcEfficiency() == 0.8);
+}
+
+TEST_CASE("kv separation: counters of the write and read paths",
+          "[kv_separation][metrics]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+    const uint64_t page = opts.data_page_size;
+    const uint64_t file_bytes = opts.ValueFileSize();
+
+    // A store that just started counts from zero.
+    const Stats started = store->GetKvSeparationStats();
+    for (size_t i = 0; i < Stats::kFieldCount; ++i)
+    {
+        REQUIRE(started.v_[i] == 0);
+    }
+    REQUIRE(store->GetKvSeparationStats(
+                opts.num_threads)[Stats::kValueGcRounds] == 0);
+
+    // Values that fit in a page: data pages only, written in whole pages.
+    verify.SetValueSize(1000);
+    verify.Upsert(0, 1000);
+    const Stats loaded = store->GetKvSeparationStats();
+    REQUIRE(loaded[Stats::kValueBytesWritten] >= 1000 * 1000);
+    REQUIRE(loaded[Stats::kValueBytesWritten] % page == 0);
+    REQUIRE(loaded[Stats::kOverflowValuesWritten] == 0);
+    // The space gauges: the live bytes are the entries, never more than the
+    // pages that hold them, and the files count at their full size.
+    REQUIRE(loaded[Stats::kValueLiveBytes] >= 1000 * 1000);
+    REQUIRE(loaded[Stats::kValueLiveBytes] <=
+            loaded[Stats::kValueBytesWritten]);
+    REQUIRE(loaded[Stats::kValueFileBytes] % file_bytes == 0);
+    REQUIRE(loaded[Stats::kValueFileBytes] >= loaded[Stats::kValueLiveBytes]);
+    // The shard-level snapshots add up to the total.
+    Stats by_shard;
+    for (size_t i = 0; i < opts.num_threads; ++i)
+    {
+        by_shard += store->GetKvSeparationStats(i);
+    }
+    REQUIRE(by_shard[Stats::kValueBytesWritten] ==
+            loaded[Stats::kValueBytesWritten]);
+    REQUIRE(by_shard[Stats::kValueLiveBytes] == loaded[Stats::kValueLiveBytes]);
+
+    // A point read of such a value: the key page from the cache, then one
+    // request for one data page.
+    for (uint64_t key = 0; key < 1000; key += 20)
+    {
+        verify.Read(key);
+    }
+    const Stats read = store->GetKvSeparationStats();
+    REQUIRE(Grew(read, loaded, Stats::kValueReadRequestsPoint) == 50);
+    REQUIRE(Grew(read, loaded, Stats::kValueReadPagesPoint) == 50);
+    REQUIRE(Grew(read, loaded, Stats::kValueReadSplitsPoint) == 0);
+    REQUIRE(Grew(read, loaded, Stats::kKeyPageHitsRead) == 50);
+    REQUIRE(Grew(read, loaded, Stats::kKeyPageMissesRead) == 0);
+
+    // Values larger than a page: an overflow entry each, with two or three
+    // continuation pages, depending on how much room its data page had.
+    verify.SetValueSize(10000);
+    verify.Upsert(2000, 2010);
+    const Stats big = store->GetKvSeparationStats();
+    REQUIRE(Grew(big, read, Stats::kOverflowValuesWritten) == 10);
+    REQUIRE(Grew(big, read, Stats::kOverflowContinuationPages) >= 20);
+    REQUIRE(Grew(big, read, Stats::kOverflowContinuationPages) <= 30);
+    REQUIRE(Grew(big, read, Stats::kValueBytesWritten) >= 10 * 10000);
+    // Reading one takes its data page, then its continuation pages as one
+    // range (one more request if the range crosses into the next file).
+    verify.Read(2005);
+    const Stats big_read = store->GetKvSeparationStats();
+    const uint64_t splits = Grew(big_read, big, Stats::kValueReadSplitsPoint);
+    REQUIRE(splits <= 1);
+    REQUIRE(Grew(big_read, big, Stats::kValueReadRequestsPoint) == 2 + splits);
+    REQUIRE(Grew(big_read, big, Stats::kValueReadPagesPoint) >= 3);
+    REQUIRE(Grew(big_read, big, Stats::kValueReadPagesPoint) <= 4);
+
+    // A scan: every entry returned is counted. Loaded in key order, four
+    // entries of 1,000 bytes share a data page and the pages are adjacent,
+    // so the scan reads about a quarter as many pages as it returns entries,
+    // in far fewer requests.
+    verify.Scan(0, 1000);
+    const Stats scanned = store->GetKvSeparationStats();
+    REQUIRE(Grew(scanned, big_read, Stats::kScanEntriesReturned) == 1000);
+    const uint64_t scan_pages =
+        Grew(scanned, big_read, Stats::kValueReadPagesScan);
+    INFO("data pages read by the scan: " << scan_pages);
+    REQUIRE(scan_pages >= 250);
+    REQUIRE(scan_pages <= 300);
+    REQUIRE(Grew(scanned, big_read, Stats::kValueReadRequestsScan) <
+            scan_pages / 4);
+    REQUIRE(Grew(scanned, big_read, Stats::kValueReadRequestsPoint) == 0);
+
+    // A batch write decides everything from the cached key pages: it finds
+    // each one in the cache, reads no page of the tree, and nothing but
+    // reads, scans and GC ever reads the data stream.
+    verify.SetValueSize(1000);
+    verify.Upsert(0, 1000);
+    const Stats updated = store->GetKvSeparationStats();
+    REQUIRE(Grew(updated, scanned, Stats::kKeyPageHitsWrite) > 0);
+    REQUIRE(updated[Stats::kKeyPageMissesWrite] == 0);
+    REQUIRE(updated[Stats::kWritePageReadsKey] == 0);
+    REQUIRE(updated[Stats::kWritePageReadsIndex] == 0);
+    REQUIRE(updated[Stats::kWritePageReadsOther] == 0);
+    REQUIRE(updated[Stats::kValueReadRequestsOther] == 0);
+    REQUIRE(updated[Stats::kValueReadPagesOther] == 0);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: counters of data-page GC and file GC",
+          "[kv_separation][metrics][gc]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    REQUIRE(opts.file_amplify_factor == 2);
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+    const uint64_t page = opts.data_page_size;
+    const uint64_t file_bytes = opts.ValueFileSize();
+
+    // About 8 MiB in 1 MiB value files, then 70 percent of the values
+    // replaced all over the key space: every file of the load is about 30
+    // percent live and so a victim.
+    verify.SetValueSize(2000);
+    verify.Upsert(0, 4000);
+    REQUIRE(store->GetKvSeparationStats()[Stats::kValueGcRounds] == 0);
+    verify.WriteRnd(0, 4000, 0, 70);
+    // That commit starts a compaction in the background. Nothing waits for
+    // the partition, so its round collects every victim.
+    const Stats s = WaitForBackgroundGc(store);
+    verify.Validate();
+
+    REQUIRE(s[Stats::kValueGcRounds] >= 1);
+    REQUIRE(s[Stats::kValueGcRoundUs] > 0);
+    REQUIRE(s[Stats::kValueGcVictims] >= 5);
+    REQUIRE(s[Stats::kValueGcUnreconciled] == 0);
+    REQUIRE(s[Stats::kValueGcEntriesRelocated] > 0);
+    REQUIRE(s[Stats::kValueGcKeyPagesRewritten] > 0);
+    REQUIRE(s[Stats::kValueGcKeyPageBytes] ==
+            s[Stats::kValueGcKeyPagesRewritten] * page);
+    // The rounds read their victims and nothing else: the values fit in a
+    // page, so no value reaches into another file.
+    REQUIRE(s[Stats::kValueGcBytesRead] > 0);
+    REQUIRE(s[Stats::kValueGcBytesRead] <=
+            s[Stats::kValueGcVictims] * file_bytes);
+    REQUIRE(s[Stats::kValueGcBytesReadOutside] == 0);
+    REQUIRE(s[Stats::kValueReadPagesGc] * page >= s[Stats::kValueGcBytesRead]);
+    REQUIRE(s[Stats::kValueReadRequestsGc] > 0);
+    REQUIRE(s[Stats::kValueGcRelocatedBytes] > 0);
+    REQUIRE(s[Stats::kValueGcRelocatedBytes] % page == 0);
+    // Every victim reconciled, so every victim was emptied, and nothing
+    // else was: reclaimed is the victims at their full size.
+    REQUIRE(s[Stats::kValueGcReclaimedBytes] ==
+            s[Stats::kValueGcVictims] * file_bytes);
+    // Victims about 30 percent live: a round frees about three times what
+    // it writes to value files, a little less once the key pages count.
+    INFO("value-file reclamation efficiency "
+         << s.ValueFileReclamationEfficiency() << ", overall "
+         << s.OverallGcEfficiency());
+    REQUIRE(s.ValueFileReclamationEfficiency() > 1.5);
+    REQUIRE(s.OverallGcEfficiency() > 1.0);
+    REQUIRE(s.OverallGcEfficiency() < s.ValueFileReclamationEfficiency());
+
+    // File GC ran at the end of each compaction and deleted the emptied
+    // victims. Files that died without GC (all their values replaced) count
+    // as dead too.
+    REQUIRE(s[Stats::kFileGcPasses] >= 1);
+    REQUIRE(s[Stats::kFileGcPassesCompaction] >= 1);
+    REQUIRE(s[Stats::kFileGcPassesCompaction] <= s[Stats::kFileGcPasses]);
+    REQUIRE(s[Stats::kValueFilesDead] >= s[Stats::kValueGcVictims]);
+    REQUIRE(s[Stats::kValueFilesDeleted] >= s[Stats::kValueGcVictims]);
+    REQUIRE(s[Stats::kValueFilesDeleted] <= s[Stats::kValueFilesDead]);
+    REQUIRE(s[Stats::kValueFileBytesDeleted] ==
+            s[Stats::kValueFilesDeleted] * file_bytes);
+    // What is left: the files in the live table, on disk.
+    REQUIRE(s[Stats::kValueFileBytes] % file_bytes == 0);
+    REQUIRE(s[Stats::kValueFileBytes] / file_bytes <=
+            CountFiles(opts, "value_"));
+    REQUIRE(s[Stats::kValueLiveBytes] <= s[Stats::kValueFileBytes]);
+
+    // The space gauges follow the partitions in memory: nothing right after
+    // a restart, the same again once the partition is loaded.
+    Restart(store);
+    const Stats restarted = store->GetKvSeparationStats();
+    REQUIRE(restarted[Stats::kValueLiveBytes] == 0);
+    REQUIRE(restarted[Stats::kValueFileBytes] == 0);
+    REQUIRE(restarted[Stats::kValueGcRounds] == 0);
+    verify.Read(1);
+    const Stats reloaded = store->GetKvSeparationStats();
+    REQUIRE(reloaded[Stats::kValueLiveBytes] == s[Stats::kValueLiveBytes]);
+    REQUIRE(reloaded[Stats::kValueFileBytes] == s[Stats::kValueFileBytes]);
+    // The key page was not in the cache after the restart.
+    REQUIRE(reloaded[Stats::kKeyPageMissesRead] == 1);
+
+    // With the whole partition truncated nothing is live, and every file
+    // that was in the table is dead.
+    verify.Truncate(0, true);
+    const Stats truncated = store->GetKvSeparationStats();
+    REQUIRE(truncated[Stats::kValueLiveBytes] == 0);
+    REQUIRE(truncated[Stats::kValueFileBytes] == 0);
+    REQUIRE(truncated[Stats::kValueFilesDead] ==
+            reloaded[Stats::kValueFileBytes] / file_bytes);
+    verify.Validate();
+}
+
+TEST_CASE("kv separation: counters of overflow values in GC",
+          "[kv_separation][metrics][gc]")
+{
+    eloqstore::KvOptions opts = SeparatedOpts();
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+    const uint64_t page = opts.data_page_size;
+    const uint64_t file_bytes = opts.ValueFileSize();
+    // 300,000 bytes: an overflow entry with 73 or 74 continuation pages
+    // (4,079 payload bytes each), under a third of a 1 MiB value file.
+    constexpr uint32_t large_size = 300000;
+    constexpr uint64_t large_pages = 74;
+
+    // Small values, thirteen large ones, small values again. The large ones
+    // fill almost four value files, so some of them cross a file boundary.
+    verify.SetValueSize(1500);
+    verify.Upsert(0, 1500);
+    verify.SetValueSize(large_size);
+    verify.Upsert(4000, 4013);
+    verify.SetValueSize(1500);
+    verify.Upsert(5000, 5600);
+    const Stats loaded = store->GetKvSeparationStats();
+    REQUIRE(loaded[Stats::kOverflowValuesWritten] == 13);
+    REQUIRE(loaded[Stats::kOverflowContinuationPages] >=
+            13 * (large_pages - 1));
+    REQUIRE(loaded[Stats::kOverflowContinuationPages] <= 13 * large_pages);
+    REQUIRE(loaded[Stats::kOverflowValuesCrossingFile] >= 2);
+    REQUIRE(loaded[Stats::kOverflowValuesCrossingFile] <= 5);
+    REQUIRE(loaded[Stats::kValueGcRounds] == 0);
+
+    // One batch deletes nearly all the small values and all but every third
+    // large one. A file then holds at most one surviving large value and a
+    // part of another, under half of it: every sealed file is a victim or
+    // dead. Nothing waits for the partition, so the round the commit starts
+    // collects them all and relocates the five survivors.
+    uint64_t ts = uint64_t{1} << 40;
+    DeleteWhere(verify,
+                0,
+                6000,
+                7,
+                ts,
+                [](uint64_t key)
+                {
+                    if (key >= 4000 && key < 4013)
+                    {
+                        return (key - 4000) % 3 != 0;
+                    }
+                    return key % 50 != 0;
+                });
+    const Stats s = WaitForBackgroundGc(store);
+    verify.Validate();
+
+    INFO("victims " << s[Stats::kValueGcVictims] << ", bytes read "
+                    << s[Stats::kValueGcBytesRead] << ", of them outside "
+                    << s[Stats::kValueGcBytesReadOutside]);
+    REQUIRE(s[Stats::kValueGcUnreconciled] == 0);
+    // GC wrote the surviving large values again as overflow entries.
+    REQUIRE(Grew(s, loaded, Stats::kOverflowValuesWritten) == 5);
+    REQUIRE(Grew(s, loaded, Stats::kOverflowContinuationPages) >=
+            5 * (large_pages - 1));
+    REQUIRE(s[Stats::kValueGcRelocatedBytes] >= 5 * uint64_t{large_size});
+    REQUIRE(s[Stats::kValueGcRelocatedBytes] % page == 0);
+    // Every file a survivor has bytes in is a victim of the round, so no
+    // read left the victims.
+    REQUIRE(s[Stats::kValueGcBytesReadOutside] == 0);
+    // Reclaimed counts whole files: every victim reconciled and was emptied.
+    REQUIRE(s[Stats::kValueGcReclaimedBytes] ==
+            s[Stats::kValueGcVictims] * file_bytes);
+    REQUIRE(s.ValueFileReclamationEfficiency() > 1.0);
+
+    // Reading a relocated value takes its data page and its continuation
+    // pages.
+    for (uint64_t key : {4000, 4003, 4012})
+    {
+        verify.Read(key);
+    }
+    const Stats read = store->GetKvSeparationStats();
+    REQUIRE(Grew(read, s, Stats::kValueReadPagesPoint) >= 3 * large_pages);
+    REQUIRE(Grew(read, s, Stats::kValueReadPagesPoint) <=
+            3 * (large_pages + 1));
+}
+
+TEST_CASE(
+    "kv separation: a classic partition leaves the data stream counters "
+    "at zero",
+    "[kv_separation][metrics]")
+{
+    eloqstore::KvOptions opts = append_opts;
+    REQUIRE_FALSE(opts.kv_separation);
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+
+    verify.SetValueSize(2000);
+    verify.Upsert(0, 2000);
+    verify.WriteRnd(0, 2000, 0, 70);
+    verify.SetValueSize(10000);
+    verify.Upsert(3000, 3010);
+    for (uint64_t key = 0; key < 2000; key += 40)
+    {
+        verify.Read(key);
+    }
+    verify.Read(3005);
+    verify.Scan(0, 4000);
+    RunCompact(store, test_tbl_id);
+    verify.Validate();
+
+    const Stats s = store->GetKvSeparationStats();
+    // Nothing of the data stream exists in a classic partition.
+    for (Stats::Field field : {Stats::kValueBytesWritten,
+                               Stats::kValueFileBytes,
+                               Stats::kValueLiveBytes,
+                               Stats::kOverflowValuesWritten,
+                               Stats::kOverflowContinuationPages,
+                               Stats::kOverflowValuesCrossingFile,
+                               Stats::kValueGcRounds,
+                               Stats::kValueGcVictims,
+                               Stats::kValueGcBytesRead,
+                               Stats::kValueGcReclaimedBytes,
+                               Stats::kValueGcRelocatedBytes,
+                               Stats::kValueGcKeyPageBytes,
+                               Stats::kValueFilesDead,
+                               Stats::kValueFilesDeleted,
+                               Stats::kFileGcRequestsDeadFiles,
+                               Stats::kScanEntriesReturned,
+                               Stats::kKeyPagesMerged,
+                               Stats::kKeyPagesEvened})
+    {
+        INFO("counter " << Stats::Name(field));
+        REQUIRE(s[field] == 0);
+    }
+    for (Stats::ValueReader reader :
+         {Stats::kPointRead, Stats::kScan, Stats::kGc, Stats::kOtherReader})
+    {
+        REQUIRE(s[Stats::ValueReadField(reader, Stats::kRequests)] == 0);
+        REQUIRE(s[Stats::ValueReadField(reader, Stats::kPages)] == 0);
+    }
+    // The counters of shared code do count: without a leaf cache, a batch
+    // write of a classic partition reads the leaves it changes, and the
+    // overflow pages of the values it replaces.
+    REQUIRE(s[Stats::kWritePageReadsKey] > 0);
+    REQUIRE(s[Stats::kFileGcPasses] >= 1);
 }

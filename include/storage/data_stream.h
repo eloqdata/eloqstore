@@ -264,8 +264,14 @@ public:
      */
     uint64_t LiveBytes(FileId file_id) const;
 
-    /// Sum of the live bytes of all value files.
+    /// Sum of the live bytes of all value files. Kept up to date: O(1).
     uint64_t TotalLiveBytes() const;
+
+    /// Size of the value files in the live table, each at its full size.
+    uint64_t TotalFileBytes() const
+    {
+        return live_.size() * FileBytes();
+    }
 
     /// The file live table: value file id to live bytes, zero entries absent.
     const std::map<FileId, uint64_t> &LiveTable() const
@@ -334,6 +340,14 @@ public:
     bool TakeFileGcDue();
 
     /**
+     * @brief Number of value files that left the live table since this was
+     * last called, for the dead-file counter. A write task calls it when it
+     * commits, so the copy the next task starts from counts from zero.
+     * @return The count; it starts over.
+     */
+    uint64_t TakeNewlyDead();
+
+    /**
      * @brief Rebuild a stream from the snapshot section of a manifest.
      * @param section The section bytes, to the end of the payload.
      * @param[in,out] stream The stream to rebuild; its head and live table
@@ -397,6 +411,10 @@ private:
     std::set<FileId> quarantined_;
     /// Files that left the live table since file GC was last requested.
     uint64_t dead_since_gc_{0};
+    /// Files that left the live table since TakeNewlyDead (in memory only).
+    uint64_t newly_dead_{0};
+    /// Sum of live_, kept in step with it.
+    uint64_t total_live_{0};
 };
 
 }  // namespace eloqstore

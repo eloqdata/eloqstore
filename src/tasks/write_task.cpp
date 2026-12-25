@@ -344,6 +344,7 @@ KvError WriteTask::WritePage(DataPage &&page)
 {
     SetChecksum({page.PagePtr(), Options()->data_page_size});
     auto [pid, fp_id] = AllocatePage(page.GetPageId());
+    ++leaf_pages_written_;
 
     // The leaves of a partition in the separated layout are key pages, which
     // are always cached: a batch write decides everything from them.
@@ -847,6 +848,12 @@ KvError WriteTask::WriteValuePage(Page page, FilePageId position)
 {
     const KvOptions *opts = Options();
     SetChecksum({page.Ptr(), opts->data_page_size});
+    // Every page of the data stream is written here: by a batch write, or
+    // by a compaction task relocating live entries.
+    shard->KvSepCounters().Add(Type() == TaskType::BackgroundWrite
+                                   ? KvSeparationStats::kValueGcRelocatedBytes
+                                   : KvSeparationStats::kValueBytesWritten,
+                               opts->data_page_size);
     if (opts->data_append_mode && IoMgr()->HasWriteBufferPool())
     {
         return AppendWritePage(VarPage(std::move(page)), position, true);
@@ -1168,6 +1175,13 @@ KvError WriteTask::UpdateMeta(bool trigger_compact)
     const bool file_gc_due = trigger_compact &&
                              cow_meta_.data_stream_ != nullptr &&
                              cow_meta_.data_stream_->TakeFileGcDue();
+    if (cow_meta_.data_stream_ != nullptr)
+    {
+        // Value files that left the live table in this task: dead from this
+        // commit on.
+        shard->KvSepCounters().Add(KvSeparationStats::kValueFilesDead,
+                                   cow_meta_.data_stream_->TakeNewlyDead());
+    }
 
     // Keep the old snapshot past the move: it is where the pages this task
     // superseded are still cached.
@@ -1176,6 +1190,7 @@ KvError WriteTask::UpdateMeta(bool trigger_compact)
     RecycleSupersededPages(old_mapping.Get());
     if (file_gc_due)
     {
+        shard->KvSepCounters().Add(KvSeparationStats::kFileGcRequestsDeadFiles);
         shard->TryAddFileGc(tbl_ident_);
     }
     return KvError::NoError;
@@ -1252,6 +1267,7 @@ void WriteTask::TriggerTTL()
 
 KvError WriteTask::RunFileGc() const
 {
+    shard->KvSepCounters().Add(KvSeparationStats::kFileGcPasses);
     RetainedFiles retained_files;
     std::vector<MappingSnapshot::Ref> snapshot_array;
     KvError build_err = BuildRetainedFiles(

@@ -183,8 +183,18 @@ private:
      */
     void ClearRelocations();
 
+    /**
+     * @brief Count a read of the data stream by data-page GC: its bytes, and
+     * of them the bytes in files that are not victims of the round.
+     * @param position First position read.
+     * @param page_cnt Number of consecutive pages read.
+     */
+    void CountGcValueRead(FilePageId position, uint32_t page_cnt);
+
     /// The relocation batch of the current round; see relocating_.
     std::vector<WriteDataEntry> relocations_;
+    /// The victims the current round selected (for CountGcValueRead).
+    absl::flat_hash_set<FileId> gc_victims_;
     /// Live bytes found so far in each value file by the current round.
     std::map<FileId, uint64_t> gc_found_;
     /// Read buffer of the victim scan.

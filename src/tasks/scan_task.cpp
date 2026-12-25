@@ -433,6 +433,25 @@ KvError ScanTask::Scan()
 
     ScanIterator iter(
         tbl_id, prefetched_pages_, read_pages_, req->PrefetchPageNum());
+    /**
+     * Counts, on every way out, the entries the scan returns from a
+     * separated partition: with the data pages scans read, that gives the
+     * pages read per entry returned.
+     */
+    struct ReturnedCounter
+    {
+        const ScanRequest *req_;
+        const ScanIterator *iter_;
+        ~ReturnedCounter()
+        {
+            if (iter_->Separated() && req_->num_entries_ > 0)
+            {
+                shard->KvSepCounters().Add(
+                    KvSeparationStats::kScanEntriesReturned,
+                    req_->num_entries_);
+            }
+        }
+    } returned_counter{req, &iter};
     KvError err = iter.Seek(req->BeginKey());
     if (err != KvError::NoError)
     {

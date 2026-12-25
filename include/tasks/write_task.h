@@ -210,6 +210,12 @@ protected:
      * cached copies RecycleSupersededPages() reclaims at commit.
      */
     std::vector<PageId> superseded_pages_;
+    /**
+     * Leaves (key pages, in the separated layout) this task object has
+     * written. Never reset: a compaction task takes the difference around
+     * its relocation batch to count the key pages data-page GC rewrote.
+     */
+    uint64_t leaf_pages_written_{0};
     ManifestBuilder wal_builder_;
 
     KvError WritePage(DataPage &&page);

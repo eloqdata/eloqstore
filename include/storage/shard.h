@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <boost/context/pooled_fixedsize_stack.hpp>
 #include <boost/context/protected_fixedsize_stack.hpp>
 #include <cstdio>
@@ -14,6 +15,7 @@
 
 #include "circular_queue.h"
 #include "eloq_store.h"
+#include "kv_separation_stats.h"
 #include "storage/page_mapper.h"
 #include "tasks/task_manager.h"
 
@@ -97,6 +99,22 @@ public:
     TaskManager *TaskMgr();
     PagesPool *PagePool();
     GlobalRegisteredMemory *GlobalRegMem();
+
+    /**
+     * @brief The shard's counters of the separated layout. Written by the
+     * shard's thread; EloqStore::GetKvSeparationStats reads them from any
+     * thread.
+     * @return The counters.
+     */
+    KvSeparationCounters &KvSepCounters()
+    {
+        return kv_sep_counters_;
+    }
+    /** @copydoc KvSepCounters() */
+    const KvSeparationCounters &KvSepCounters() const
+    {
+        return kv_sep_counters_;
+    }
 
     // Microseconds the currently-running coroutine has held the worker thread
     // since its last resume (i.e. since its last yield). Long-running task
@@ -322,6 +340,8 @@ private:
     std::unique_ptr<AsyncIoManager> io_mgr_;
     GlobalRegisteredMemory *global_reg_mem_{nullptr};
     PageManager index_mgr_;
+    /// Counters of the separated layout (see KvSepCounters).
+    KvSeparationCounters kv_sep_counters_;
 #ifdef ELOQSTORE_WITH_TXSERVICE
     metrics::TimePoint finished_request_start_{};
 #endif
@@ -473,6 +493,15 @@ private:
     size_t work_one_round_count_{
         0};  // Counter for frequency-controlled metric collection (not atomic
              // since each Shard runs in single-threaded context)
+    /**
+     * @brief Export the counters of the separated layout to the shard's
+     * meter, with the gauges of WorkOneRound: a gauge as its current value,
+     * a counter as what it grew by since the last export.
+     * @param meter The shard's meter.
+     */
+    void CollectKvSeparationMetrics(metrics::Meter *meter);
+    /// Value of each counter of the separated layout at its last export.
+    std::array<uint64_t, KvSeparationStats::kFieldCount> kv_sep_exported_{};
 #endif
 
     // TSC frequency in cycles per microsecond (measured at initialization)

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <memory>  // for std::shared_ptr
 #include <string>
 
@@ -209,6 +210,7 @@ KvError BackgroundWrite::Compact()
     err = UpdateMeta(/*trigger_compact=*/false);
     CHECK_KV_ERR(err);
     moving_cached.Finish();
+    shard->KvSepCounters().Add(KvSeparationStats::kFileGcPassesCompaction);
     RunFileGc();
     LOG(INFO) << "finish compaction on " << tbl_ident_;
     return KvError::NoError;
@@ -273,6 +275,7 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
     move_batch_fp_ids.reserve(max_move_batch);
 
     KvError err = KvError::NoError;
+    KvSeparationCounters &counters = shard->KvSepCounters();
     auto it_low = fp_ids.begin();
     auto it_high = fp_ids.begin();
     FileId begin_file_id = fp_ids.front().first >> opts->pages_per_file_shift;
@@ -317,6 +320,7 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
         }
 
         // Compact this data file, copy all pages in this file to the back.
+        counters.Add(KvSeparationStats::kMappedGcFiles);
         for (auto it = it_low; it < it_high; it += max_move_batch)
         {
             YieldToLowPQ();
@@ -343,6 +347,10 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
                     auto [_, new_fp_id] = AllocatePage(page_id);
                     FilePageId src_fp_id = handle->GetFilePageId();
                     handle->SetFilePageId(new_fp_id);
+                    counters.Add(
+                        TypeOfPage(handle->PagePtr()) == PageType::Data
+                            ? KvSeparationStats::kMappedGcKeyPagesCached
+                            : KvSeparationStats::kMappedGcIndexPagesCached);
                     err = WritePage(handle, new_fp_id);
                     CHECK_KV_ERR(err);
                     moving_cached.Add(std::move(handle), src_fp_id);
@@ -371,6 +379,19 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
                     continue;
                 }
                 auto [_, new_fp_id] = AllocatePage(page_id);
+                switch (TypeOfPage(move_batch_buf[i].Ptr()))
+                {
+                case PageType::Data:
+                    counters.Add(KvSeparationStats::kMappedGcKeyPagesRead);
+                    break;
+                case PageType::NonLeafIndex:
+                case PageType::LeafIndex:
+                    counters.Add(KvSeparationStats::kMappedGcIndexPagesRead);
+                    break;
+                default:
+                    counters.Add(KvSeparationStats::kMappedGcOtherPagesRead);
+                    break;
+                }
                 err = WritePage(std::move(move_batch_buf[i]), new_fp_id);
                 CHECK_KV_ERR(err);
                 i++;
@@ -593,6 +614,7 @@ KvError BackgroundWrite::RelocateOverflowValue(
         KvError err = IoMgr()->ReadValuePages(
             tbl_ident_, src_pos, cnt, gc_value_buf_.data());
         CHECK_KV_ERR(err);
+        CountGcValueRead(src_pos, cnt);
         for (uint32_t i = 0; i < cnt; ++i)
         {
             const char *p =
@@ -668,6 +690,7 @@ KvError BackgroundWrite::RelocateOverflowValue(
         ++continuation_pages;
     }
 
+    CountOverflowValue(head_pos, continuation_pages);
     AddRelocation(
         key,
         old_ptr.position_,
@@ -706,6 +729,24 @@ KvError BackgroundWrite::DoCompactValueFiles()
     {
         return KvError::NoError;
     }
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::kValueGcRounds);
+    gc_victims_.clear();
+    gc_victims_.insert(victims.begin(), victims.end());
+    /** Adds the round's duration to the counters on every way out. */
+    struct RoundTimer
+    {
+        std::chrono::steady_clock::time_point start_{
+            std::chrono::steady_clock::now()};
+        ~RoundTimer()
+        {
+            shard->KvSepCounters().Add(
+                KvSeparationStats::kValueGcRoundUs,
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start_)
+                    .count());
+        }
+    } round_timer;
     int64_t excess = stream->AmplificationExcess(opts->file_amplify_factor);
     // Victims whose scan has finished, and the overflow entries relocated
     // from a victim that begins in the middle of their value (by the position
@@ -766,6 +807,7 @@ KvError BackgroundWrite::DoCompactValueFiles()
                 break;
             }
             CHECK_KV_ERR(err);
+            CountGcValueRead(pos, cnt);
 
             for (uint32_t i = 0; i < cnt && gc_found_[victim] < live; ++i)
             {
@@ -821,6 +863,7 @@ KvError BackgroundWrite::DoCompactValueFiles()
                         continue;
                     }
                     CHECK_KV_ERR(err);
+                    CountGcValueRead(head_fp, 1);
                     if (TypeOfPage(head_page.Ptr()) != PageType::Data)
                     {
                         continue;
@@ -935,10 +978,12 @@ KvError BackgroundWrite::DoCompactValueFiles()
             // waiting or another partition is waiting for one of the shard's
             // compaction rounds (KvOptions::max_compact_concurrency): the
             // round ends with the victims done so far.
+            counters.Add(KvSeparationStats::kValueGcRoundsEndedEarly);
             break;
         }
     }
     victims.resize(victims_done);
+    counters.Add(KvSeparationStats::kValueGcVictims, victims_done);
     err = PackRelocatedEntries(pending, /*final=*/true);
     CHECK_KV_ERR(err);
 
@@ -966,6 +1011,8 @@ KvError BackgroundWrite::DoCompactValueFiles()
     }
     if (!unreconciled.empty())
     {
+        counters.Add(KvSeparationStats::kValueGcUnreconciled,
+                     unreconciled.size());
         std::erase_if(
             relocations_,
             [&](const WriteDataEntry &entry) {
@@ -986,11 +1033,61 @@ KvError BackgroundWrite::DoCompactValueFiles()
         [cmp](const WriteDataEntry &lhs, const WriteDataEntry &rhs)
         { return cmp->Compare(lhs.key_, rhs.key_) < 0; });
     SetBatch(relocations_);
+    counters.Add(KvSeparationStats::kValueGcEntriesRelocated,
+                 relocations_.size());
+    const uint64_t leaves_before = leaf_pages_written_;
     relocating_ = true;
     err = ApplyBatch(cow_meta_.root_id_, /*update_ttl=*/false);
     relocating_ = false;
     ClearRelocations();
-    return err;
+    const uint64_t key_pages = leaf_pages_written_ - leaves_before;
+    counters.Add(KvSeparationStats::kValueGcKeyPagesRewritten, key_pages);
+    counters.Add(KvSeparationStats::kValueGcKeyPageBytes,
+                 key_pages * page_size);
+    CHECK_KV_ERR(err);
+
+    // What the round reclaimed: every file it took live bytes from that has
+    // none left now. Those are the victims that reconciled, and any other
+    // file that held nothing but the tail of a value relocated from one.
+    uint64_t emptied = 0;
+    for (const auto &[file_id, found] : gc_found_)
+    {
+        if (stream->LiveBytes(file_id) == 0)
+        {
+            ++emptied;
+        }
+    }
+    counters.Add(KvSeparationStats::kValueGcReclaimedBytes,
+                 emptied * stream->FileBytes());
+    return KvError::NoError;
+}
+
+void BackgroundWrite::CountGcValueRead(FilePageId position, uint32_t page_cnt)
+{
+    const DataStream *stream = cow_meta_.data_stream_.get();
+    const uint32_t page_size = stream->PageSize();
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::kValueGcBytesRead,
+                 uint64_t{page_cnt} * page_size);
+    uint64_t outside = 0;
+    while (page_cnt > 0)
+    {
+        const FileId file_id = stream->FileOf(position);
+        const FilePageId file_end = stream->FirstPositionOf(file_id + 1);
+        const uint32_t run = static_cast<uint32_t>(
+            std::min<uint64_t>(page_cnt, file_end - position));
+        if (!gc_victims_.contains(file_id))
+        {
+            outside += run;
+        }
+        position += run;
+        page_cnt -= run;
+    }
+    if (outside != 0)
+    {
+        counters.Add(KvSeparationStats::kValueGcBytesReadOutside,
+                     outside * page_size);
+    }
 }
 
 KvError BackgroundWrite::DoCompactSegmentFile()

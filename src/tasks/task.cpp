@@ -122,6 +122,37 @@ bool UseLeafCache(bool separated)
     return separated || Options()->enable_data_page_cache;
 }
 
+namespace
+{
+/**
+ * @brief Count a hit or a miss of the leaf cache for the path the running
+ * task is on: batch write, compaction, or read (reads, floors and scans).
+ * @param hit Whether the leaf was found in the cache.
+ */
+void CountLeafCache(bool hit)
+{
+    const KvTask *task = ThdTask();
+    const TaskType type = task != nullptr ? task->Type() : TaskType::Read;
+    KvSeparationStats::Field field;
+    switch (type)
+    {
+    case TaskType::BatchWrite:
+        field = hit ? KvSeparationStats::kKeyPageHitsWrite
+                    : KvSeparationStats::kKeyPageMissesWrite;
+        break;
+    case TaskType::BackgroundWrite:
+        field = hit ? KvSeparationStats::kKeyPageHitsGc
+                    : KvSeparationStats::kKeyPageMissesGc;
+        break;
+    default:
+        field = hit ? KvSeparationStats::kKeyPageHitsRead
+                    : KvSeparationStats::kKeyPageMissesRead;
+        break;
+    }
+    shard->KvSepCounters().Add(field);
+}
+}  // namespace
+
 std::pair<DataPage, KvError> LoadDataPage(MappingSnapshot *mapping,
                                           PageId page_id,
                                           bool use_cache)
@@ -139,10 +170,12 @@ std::pair<DataPage, KvError> LoadDataPage(MappingSnapshot *mapping,
         if (peek && !peek->IsDetached())
         {
             mgr->IncrDataCacheHit();
+            CountLeafCache(true);
         }
         else
         {
             mgr->IncrDataCacheMiss();
+            CountLeafCache(false);
         }
     }
     auto [handle, err] = mgr->FindPage(mapping, page_id);
@@ -167,6 +200,7 @@ std::pair<DataPage, KvError> LoadDataPageForUpdate(MappingSnapshot *mapping,
         if (handle && !handle->IsDetached())
         {
             shard->IndexManager()->IncrDataCacheHit();
+            CountLeafCache(true);
             Page fresh(true);
             std::memcpy(
                 fresh.Ptr(), handle->PagePtr(), Options()->data_page_size);
@@ -176,6 +210,7 @@ std::pair<DataPage, KvError> LoadDataPageForUpdate(MappingSnapshot *mapping,
         // to a direct storage read. Don't allocate a cache slot for a page
         // that's about to be overwritten.
         shard->IndexManager()->IncrDataCacheMiss();
+        CountLeafCache(false);
     }
     return LoadDataPageStorage(
         *mapping->tbl_ident_, page_id, mapping->ToFilePage(page_id));

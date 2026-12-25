@@ -127,6 +127,7 @@ set(ELOQ_STORE_SOURCES
         src/file_gc.cpp
         src/global_registered_memory.cpp
         src/kill_point.cpp
+        src/kv_separation_stats.cpp
         src/kv_options.cpp
         src/io_string_buffer.cpp
         src/replayer.cpp

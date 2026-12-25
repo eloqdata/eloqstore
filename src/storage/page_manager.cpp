@@ -19,6 +19,7 @@
 #include "storage/mem_cached_page.h"
 #include "storage/page_mapper.h"
 #include "storage/root_meta.h"
+#include "storage/shard.h"
 #include "tasks/task.h"
 #include "types.h"
 
@@ -149,6 +150,29 @@ bool PageManager::IsFull() const
     return current_size >= EffectiveBufferPoolLimitBytes(Options());
 }
 
+void PageManager::SetDataStream(RootMeta &meta,
+                                std::unique_ptr<DataStream> stream)
+{
+    // A page manager built outside a shard (unit tests) has no counters.
+    KvSeparationCounters *counters =
+        shard != nullptr ? &shard->KvSepCounters() : nullptr;
+    if (counters != nullptr && meta.data_stream_ != nullptr)
+    {
+        counters->Sub(KvSeparationStats::kValueFileBytes,
+                      meta.data_stream_->TotalFileBytes());
+        counters->Sub(KvSeparationStats::kValueLiveBytes,
+                      meta.data_stream_->TotalLiveBytes());
+    }
+    meta.data_stream_ = std::move(stream);
+    if (counters != nullptr && meta.data_stream_ != nullptr)
+    {
+        counters->Add(KvSeparationStats::kValueFileBytes,
+                      meta.data_stream_->TotalFileBytes());
+        counters->Add(KvSeparationStats::kValueLiveBytes,
+                      meta.data_stream_->TotalLiveBytes());
+    }
+}
+
 size_t PageManager::GetBufferPoolUsed() const
 {
     return cached_pages_.size() * Options()->data_page_size;
@@ -199,7 +223,7 @@ std::pair<RootMetaMgr::Handle, KvError> PageManager::FindRoot(
             meta->segment_mapping_snapshots_.insert(seg_mapping);
         }
         // Non-null only for a partition in the separated layout.
-        meta->data_stream_ = replayer.GetDataStream(IoMgr()->ProcessTerm());
+        SetDataStream(*meta, replayer.GetDataStream(IoMgr()->ProcessTerm()));
         if (meta->data_stream_ != nullptr)
         {
             mapping->value_files_ = meta->data_stream_->LiveFileIds();
@@ -438,7 +462,7 @@ void PageManager::UpdateRoot(const TableIdent &tbl_ident, CowRootMeta new_meta)
     }
     // Always replaced: a write task carries its copy of the stream, and an
     // installed snapshot may be of either layout.
-    meta.data_stream_ = std::move(new_meta.data_stream_);
+    SetDataStream(meta, std::move(new_meta.data_stream_));
     if (meta.data_stream_ != nullptr && meta.mapper_ != nullptr)
     {
         // The committed snapshot lists the value files it can point into, so

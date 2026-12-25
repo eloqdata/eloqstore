@@ -2741,6 +2741,18 @@ void EloqStore::InitializeMetrics(metrics::MetricsRegistry *metrics_registry,
                                      metrics::Type::Gauge);
         metrics_meters_[i]->Register(metrics::NAME_ELOQSTORE_LOCAL_SPACE_LIMIT,
                                      metrics::Type::Gauge);
+        // The counters of the separated layout: one metric per field.
+        const std::vector<metrics::Name> &kvsep_names =
+            metrics::KvSeparationMetricNames();
+        for (size_t field = 0; field < KvSeparationStats::kFieldCount; ++field)
+        {
+            metrics_meters_[i]->Register(
+                kvsep_names[field],
+                KvSeparationStats::IsGauge(
+                    static_cast<KvSeparationStats::Field>(field))
+                    ? metrics::Type::Gauge
+                    : metrics::Type::Counter);
+        }
     }
 
     enable_eloqstore_metrics_ = true;
@@ -2789,30 +2801,36 @@ size_t EloqStore::DataCacheMisses() const
     return total;
 }
 
-size_t EloqStore::KeyPagesMerged() const
+KvSeparationStats EloqStore::GetKvSeparationStats() const
 {
-    size_t total = 0;
+    KvSeparationStats total;
     for (const auto &shard : shards_)
     {
         if (shard != nullptr)
         {
-            total += shard->IndexManager()->KeyPagesMerged();
+            total += shard->KvSepCounters().Snapshot();
         }
     }
     return total;
 }
 
+KvSeparationStats EloqStore::GetKvSeparationStats(size_t shard_id) const
+{
+    if (shard_id >= shards_.size() || shards_[shard_id] == nullptr)
+    {
+        return {};
+    }
+    return shards_[shard_id]->KvSepCounters().Snapshot();
+}
+
+size_t EloqStore::KeyPagesMerged() const
+{
+    return GetKvSeparationStats()[KvSeparationStats::kKeyPagesMerged];
+}
+
 size_t EloqStore::KeyPagesEvened() const
 {
-    size_t total = 0;
-    for (const auto &shard : shards_)
-    {
-        if (shard != nullptr)
-        {
-            total += shard->IndexManager()->KeyPagesEvened();
-        }
-    }
-    return total;
+    return GetKvSeparationStats()[KvSeparationStats::kKeyPagesEvened];
 }
 
 void EloqStore::ResetDataCacheCounters()

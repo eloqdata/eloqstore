@@ -89,6 +89,85 @@ WriteTask *CurrentWriteTask()
     }
 }
 
+/**
+ * @brief Count one page a batch-write task read from a data file, by the
+ * type of the page. Nothing is counted for other tasks: reads and scans are
+ * expected to read, and compaction counts its reads itself.
+ * @param page The page that was read.
+ */
+void CountWriteTaskPageRead(const char *page)
+{
+    KvTask *task = ThdTask();
+    if (task == nullptr || task->Type() != TaskType::BatchWrite)
+    {
+        return;
+    }
+    KvSeparationStats::Field field = KvSeparationStats::kWritePageReadsOther;
+    switch (TypeOfPage(page))
+    {
+    case PageType::Data:
+        field = KvSeparationStats::kWritePageReadsKey;
+        break;
+    case PageType::NonLeafIndex:
+    case PageType::LeafIndex:
+        field = KvSeparationStats::kWritePageReadsIndex;
+        break;
+    default:
+        break;
+    }
+    shard->KvSepCounters().Add(field);
+}
+
+/**
+ * @brief Who the running task is, for the range-read counters of the data
+ * stream.
+ * @return The reader class of the running task.
+ */
+KvSeparationStats::ValueReader ThdValueReader()
+{
+    KvTask *task = ThdTask();
+    if (task == nullptr)
+    {
+        return KvSeparationStats::kOtherReader;
+    }
+    switch (task->Type())
+    {
+    case TaskType::Read:
+        return KvSeparationStats::kPointRead;
+    case TaskType::Scan:
+        return KvSeparationStats::kScan;
+    case TaskType::BackgroundWrite:
+        return KvSeparationStats::kGc;
+    default:
+        return KvSeparationStats::kOtherReader;
+    }
+}
+
+/**
+ * @brief Count one device read of the data stream: a run of pages inside one
+ * value file.
+ * @param reader Who issued it.
+ * @param pages Pages in the run.
+ * @param run_in_range Number of this run inside its range, from 1. The
+ * second run of a range marks the range as split at a file boundary.
+ */
+void CountValueRead(KvSeparationStats::ValueReader reader,
+                    uint32_t pages,
+                    uint32_t run_in_range)
+{
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::ValueReadField(
+        reader, KvSeparationStats::kRequests));
+    counters.Add(
+        KvSeparationStats::ValueReadField(reader, KvSeparationStats::kPages),
+        pages);
+    if (run_in_range == 2)
+    {
+        counters.Add(KvSeparationStats::ValueReadField(
+            reader, KvSeparationStats::kSplits));
+    }
+}
+
 }  // namespace
 
 char *VarPagePtr(const VarPage &page)
@@ -786,6 +865,7 @@ std::pair<Page, KvError> IouringMgr::ReadPage(const TableIdent &tbl_id,
         LOG(ERROR) << "corrupted " << tbl_id << " page " << fp_id;
         return {std::move(page), KvError::Corrupted};
     }
+    CountWriteTaskPageRead(page.Ptr());
     return {std::move(page), KvError::NoError};
 }
 
@@ -925,6 +1005,7 @@ KvError IouringMgr::ReadPages(const TableIdent &tbl_id,
     pages.reserve(page_ids.size());
     for (ReadReq &req : reqs)
     {
+        CountWriteTaskPageRead(req.page_.Ptr());
         pages.emplace_back(std::move(req.page_));
     }
     return KvError::NoError;
@@ -993,6 +1074,8 @@ KvError IouringMgr::ReadValuePages(const TableIdent &tbl_id,
     const uint32_t page_size = options_->data_page_size;
     const uint32_t pages_per_file = uint32_t{1}
                                     << options_->value_pages_per_file_shift;
+    const KvSeparationStats::ValueReader reader = ThdValueReader();
+    uint32_t runs = 0;
     while (page_cnt > 0)
     {
         auto [file_id, offset] = ConvFilePageId(position, /*value_file=*/true);
@@ -1017,6 +1100,7 @@ KvError IouringMgr::ReadValuePages(const TableIdent &tbl_id,
             err = KvError::ResourceMissing;
         }
         CHECK_KV_ERR(err);
+        CountValueRead(reader, run, ++runs);
 
         // One request for the run of pages inside this file; a short read is
         // continued where it stopped.
@@ -1124,10 +1208,12 @@ KvError IouringMgr::ReadValueRanges(const TableIdent &tbl_id,
     std::vector<RangeReq> reqs;
     reqs.reserve(ranges.size() + 1);
     char *out = dst;
+    const KvSeparationStats::ValueReader reader = ThdValueReader();
     for (const ValuePageRange &range : ranges)
     {
         FilePageId position = range.position_;
         uint32_t page_cnt = range.page_cnt_;
+        uint32_t runs = 0;
         while (page_cnt > 0)
         {
             auto [file_id, offset] =
@@ -1154,6 +1240,7 @@ KvError IouringMgr::ReadValueRanges(const TableIdent &tbl_id,
                 err = KvError::ResourceMissing;
             }
             CHECK_KV_ERR(err);
+            CountValueRead(reader, run, ++runs);
             RangeReq &req = reqs.emplace_back();
             req.task_ = ThdTask();
             req.fd_ref_ = std::move(fd_ref);
@@ -7329,6 +7416,19 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
         upload_buffer->resize(file_size);
         if (start_offset > 0)
         {
+            // The part of the tail file that earlier tasks wrote is not in
+            // the task's cloud buffer: it is read back from the local file.
+            if (is_data_file || is_value_file)
+            {
+                KvSeparationCounters &counters = shard->KvSepCounters();
+                counters.Add(is_value_file
+                                 ? KvSeparationStats::kUploadPrefixReadsValue
+                                 : KvSeparationStats::kUploadPrefixReadsData);
+                counters.Add(is_value_file
+                                 ? KvSeparationStats::kUploadPrefixBytesValue
+                                 : KvSeparationStats::kUploadPrefixBytesData,
+                             static_cast<uint64_t>(start_offset));
+            }
             KvError err;
             if (cached_fd.first >= 0)
             {

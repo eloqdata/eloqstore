@@ -302,6 +302,16 @@ protected:
     KvError FinishValuePage();
 
     /**
+     * @brief Count one overflow entry written to the data stream, by a batch
+     * write or by GC relocation: the entry, its continuation pages, and
+     * whether its pages are in more than one value file.
+     * @param head_position Position of the data page that holds the entry.
+     * @param continuation_pages Number of continuation pages after it.
+     */
+    void CountOverflowValue(FilePageId head_position,
+                            uint64_t continuation_pages);
+
+    /**
      * @brief Write a very large value to segment files.
      *
      * Dispatches on `entry.large_val_`'s active variant:

@@ -60,6 +60,15 @@ public:
     uint64_t Timestamp() const;
 
     MappingSnapshot *Mapping() const;
+    /**
+     * @brief Whether the partition is in the separated layout. Known once
+     * Seek has found the partition's root.
+     * @return true for a separated partition.
+     */
+    bool Separated() const
+    {
+        return separated_;
+    }
 
 private:
     struct IndexFrame

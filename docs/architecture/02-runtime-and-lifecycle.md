@@ -239,5 +239,8 @@ state:
 ## Metrics
 
 With `ELOQSTORE_WITH_TXSERVICE` defined, per-shard `metrics::Meter` objects
-record request latency/counters and round durations (`InitializeMetrics`).
-Without it, only the data-page-cache hit/miss counters on `EloqStore` exist.
+record request latency/counters and round durations (`InitializeMetrics`),
+and the counters of the separated layout as `eloqstore_kvsep_*` metrics.
+Without it, `EloqStore` has the data-page-cache hit/miss counters and
+`GetKvSeparationStats()`, a snapshot of the separated layout's counters
+(key-page cache, range reads, both collectors, file GC; doc 11, "Metrics").

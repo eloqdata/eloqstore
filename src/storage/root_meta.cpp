@@ -310,6 +310,8 @@ void RootMetaMgr::Erase(const TableIdent &tbl_id)
         meta.cached_pages_.clear();
     }
 
+    // The stream leaves memory with the root: take it off the space gauges.
+    owner_->SetDataStream(meta, nullptr);
     Dequeue(entry);
     used_bytes_ -= entry->bytes_;
     entries_.erase(it);
@@ -450,6 +452,8 @@ KvError RootMetaMgr::EvictIfNeeded()
         }
         LOG(INFO) << "Evicted root meta from LRU for table " << victim->tbl_id_
                   << " bytes " << victim->bytes_;
+        // As in Erase: the stream leaves memory with the root.
+        owner_->SetDataStream(victim->meta_, nullptr);
         Dequeue(victim);
         if (used_bytes_ >= victim->bytes_)
         {

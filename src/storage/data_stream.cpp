@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <utility>
 
 #include "coding.h"
 
@@ -125,6 +126,7 @@ void DataStream::AddLive(const ValuePointer &ptr)
                  [this](FileId file_id, uint64_t bytes)
                  {
                      live_[file_id] += bytes;
+                     total_live_ += bytes;
                      changed_.insert(file_id);
                  });
 }
@@ -144,10 +146,12 @@ void DataStream::RetireLive(const ValuePointer &ptr)
                          << ": retiring " << bytes << " bytes, have "
                          << (it == live_.end() ? 0 : it->second);
                      it->second -= bytes;
+                     total_live_ -= bytes;
                      if (it->second == 0)
                      {
                          live_.erase(it);
                          ++dead_since_gc_;
+                         ++newly_dead_;
                      }
                      changed_.insert(file_id);
                  });
@@ -160,7 +164,14 @@ void DataStream::RetireAll()
         changed_.insert(file_id);
     }
     dead_since_gc_ += live_.size();
+    newly_dead_ += live_.size();
     live_.clear();
+    total_live_ = 0;
+}
+
+uint64_t DataStream::TakeNewlyDead()
+{
+    return std::exchange(newly_dead_, 0);
 }
 
 bool DataStream::TakeFileGcDue()
@@ -182,12 +193,7 @@ uint64_t DataStream::LiveBytes(FileId file_id) const
 
 uint64_t DataStream::TotalLiveBytes() const
 {
-    uint64_t total = 0;
-    for (const auto &[file_id, bytes] : live_)
-    {
-        total += bytes;
-    }
-    return total;
+    return total_live_;
 }
 
 std::vector<FileId> DataStream::SelectVictims(uint32_t amplify_factor) const
@@ -262,14 +268,24 @@ std::shared_ptr<const std::vector<FileId>> DataStream::LiveFileIds() const
 
 void DataStream::SetLive(FileId file_id, uint64_t live_bytes)
 {
-    if (live_bytes == 0)
+    auto it = live_.find(file_id);
+    if (it != live_.end())
     {
-        live_.erase(file_id);
+        total_live_ -= it->second;
+        if (live_bytes == 0)
+        {
+            live_.erase(it);
+        }
+        else
+        {
+            it->second = live_bytes;
+        }
     }
-    else
+    else if (live_bytes != 0)
     {
-        live_[file_id] = live_bytes;
+        live_.emplace(file_id, live_bytes);
     }
+    total_live_ += live_bytes;
 }
 
 void DataStream::AppendSnapshotSection(std::string &dst,
@@ -342,6 +358,7 @@ bool DataStream::ReplaySnapshotSection(std::string_view section,
 
     stream.head_ = head;
     stream.live_.clear();
+    stream.total_live_ = 0;
     stream.changed_.clear();
     FileId file_id = 0;
     while (!table.empty())

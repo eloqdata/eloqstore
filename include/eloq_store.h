@@ -17,6 +17,7 @@
 
 #include "error.h"
 #include "kv_options.h"
+#include "kv_separation_stats.h"
 #include "types.h"
 
 #ifdef ELOQSTORE_WITH_TXSERVICE
@@ -1127,14 +1128,33 @@ public:
     void ResetDataCacheCounters();
 
     /**
+     * @brief Counters of the separated layout, summed over all shards: the
+     * key-page cache, the reads of write tasks, range reads of the data
+     * stream, overflow values, both garbage collectors and file GC.
+     *
+     * Callable from any thread while the store runs. The counters start at
+     * zero each time the store starts.
+     * @return The snapshot; all zero when the store is not started.
+     */
+    KvSeparationStats GetKvSeparationStats() const;
+    /**
+     * @brief Counters of the separated layout of one shard.
+     * @param shard_id Index of the shard, below KvOptions::num_threads.
+     * @return The snapshot; all zero for an index that is out of range.
+     */
+    KvSeparationStats GetKvSeparationStats(size_t shard_id) const;
+
+    /**
      * @brief Number of short key pages merged into their left neighbour and
-     * removed, summed over all shards (separated layout).
+     * removed, summed over all shards (separated layout). Shorthand for the
+     * kKeyPagesMerged field of GetKvSeparationStats().
      * @return The count since the store started.
      */
     size_t KeyPagesMerged() const;
     /**
      * @brief Number of short key pages that took entries from a long left
-     * neighbour, summed over all shards (separated layout).
+     * neighbour, summed over all shards (separated layout). Shorthand for
+     * the kKeyPagesEvened field of GetKvSeparationStats().
      * @return The count since the store started.
      */
     size_t KeyPagesEvened() const;

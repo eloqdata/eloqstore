@@ -5,7 +5,8 @@ Source: `include/storage/data_stream.h`, `src/storage/data_stream.cpp`,
 (`AppendValueEntry`, `RetireValue`), `src/tasks/task.cpp`
 (`ReadPointedValue`), `src/tasks/scan_task.cpp` (`ScanIterator::ReadAhead`),
 `src/tasks/background_write.cpp`
-(`DoCompactValueFiles`), `src/file_gc.cpp`, `tests/kv_separation.cpp`.
+(`DoCompactValueFiles`), `src/file_gc.cpp`, `include/kv_separation_stats.h`
+(the counters), `tests/kv_separation.cpp`.
 
 This doc describes what the code does. The design, its reasons and the parts
 not built yet are in `docs/design/kv_separation.md` (see "Implementation
@@ -13,9 +14,9 @@ status" there).
 
 ## What it is
 
-`KvOptions::kv_separation` (default off, requires `data_append_mode`, local
-stores only for now) makes every partition **created while it is on** use the
-separated layout. The layout is fixed for the life of the partition and is
+`KvOptions::kv_separation` (default off, requires `data_append_mode`; local
+and cloud stores, refused with a standby) makes every partition **created
+while it is on** use the separated layout. The layout is fixed for the life of the partition and is
 recorded in its manifest. Classic and separated partitions coexist in one
 store.
 
@@ -191,7 +192,8 @@ Invariants:
   batches. The TTL tree, classic partitions and the page cut by a partial
   truncate keep the classic rule. Index pages are never merged.
 
-`EloqStore::KeyPagesMerged()` and `KeyPagesEvened()` count the two outcomes.
+`EloqStore::KeyPagesMerged()` and `KeyPagesEvened()` count the two outcomes
+(the `key_pages_merged` and `key_pages_evened` counters, see Metrics).
 
 ## Read path
 
@@ -414,6 +416,44 @@ data files (doc 07). What is specific to a second append stream:
 
 Standby replication of value files is not implemented; `kv_separation` is
 refused with `enable_local_standby`.
+
+## Metrics
+
+`KvSeparationStats` (`include/kv_separation_stats.h`) is a plain snapshot of
+the counters of the layout. Each shard owns the atomics behind it
+(`Shard::KvSepCounters()`, one writer, relaxed) and every count is taken on
+the shard's thread at the place the work happens. They start at zero when the
+store starts.
+
+Where they come out:
+
+- `EloqStore::GetKvSeparationStats()` sums the shards;
+  `GetKvSeparationStats(shard_id)` gives one. Callable from any thread.
+- With `ELOQSTORE_WITH_TXSERVICE`, each field is a metric of the shard's
+  meter, named `eloqstore_kvsep_<field>` (`KvSeparationMetricNames`): a
+  counter, or a gauge for the two space gauges. `Shard::WorkOneRound` exports
+  them with the other gauges, every 1,000 rounds, a counter as its increase
+  since the last export.
+
+The fields, by group (`KvSeparationStats::Name` gives the exact names):
+
+| Group | Fields | Notes |
+| --- | --- | --- |
+| Key-page cache | `key_page_hits_*`, `key_page_misses_*` for `write`, `read`, `gc` | By the type of the running task: batch write, compaction, everything else. Counted in `LoadDataPage` and `LoadDataPageForUpdate`, so the leaves of a classic partition with `enable_data_page_cache` count too. |
+| Reads of batch writes | `write_page_reads_key`, `_index`, `_other` | Pages a batch-write task read from data files, by page type (`IouringMgr::ReadPage`, `ReadPages`). With the key pages cached all three stay at zero in a separated partition; a classic partition without a leaf cache reads every leaf it changes. |
+| Cloud tail uploads | `upload_prefix_reads_data`, `upload_prefix_bytes_data`, `..._value` | A commit uploads the tail file of each stream whole. The part earlier tasks wrote is not in the task's cloud buffer and is read back from the local file (`CloudStoreMgr::UploadFile`). |
+| Range reads of the data stream | `value_read_requests_*`, `value_read_pages_*`, `value_read_splits_*` for `point`, `scan`, `gc`, `other` | A request is one device read, a run of pages inside one value file; a split is a range that crossed a file boundary. `other` is any task that is not a read, a scan or a compaction: nothing is expected there. |
+| Overflow values | `overflow_values_written`, `overflow_continuation_pages`, `overflow_values_crossing_file` | Written by batch writes and by GC relocation alike. |
+| Space | `value_bytes_written`, gauges `value_file_bytes` and `value_live_bytes` | The gauges are the live tables of the partitions whose root is in memory, files at their full size. `PageManager::SetDataStream` is the one place a committed stream changes (load, commit, drop, eviction of the root) and keeps them in step. Their ratio is the live share of the value files. |
+| Data-page GC | `value_gc_rounds`, `_round_us`, `_victims`, `_rounds_ended_early`, `_unreconciled`, `_entries_relocated`, `_key_pages_rewritten`, `_bytes_read`, `_bytes_read_outside` | `_bytes_read_outside` is the part read from files that are not victims of the round: pieces of overflow values that reach into other files. |
+| GC efficiency | `value_gc_reclaimed_bytes`, `value_gc_relocated_bytes`, `value_gc_key_page_bytes` | Reclaimed is the size of the files a round emptied: every file it took live bytes from that has none left after the relocation batch. `ValueFileReclamationEfficiency()` is reclaimed over relocated; `OverallGcEfficiency()` adds the key pages to the divisor. A value-file ratio that stays at or under 1 means rounds rewrite value files without gaining space (see "Fresh files that are already victims" in the design). |
+| Mapped-page GC | `mapped_gc_files`, `mapped_gc_key_pages_cached`, `_index_pages_cached`, `_key_pages_read`, `_index_pages_read`, `_other_pages_read` | Both layouts. "Key pages" are leaves (`PageType::Data`). |
+| Dead files and file GC | `value_files_dead`, `value_files_deleted`, `value_file_bytes_deleted`, `file_gc_passes`, `file_gc_passes_compaction`, `file_gc_requests_dead_files` | A file is dead when it leaves the live table in a committed write (`DataStream::TakeNewlyDead`). Dead minus deleted is what waits for file GC. In cloud mode the files counted as deleted are the objects. |
+| Scans | `scan_entries_returned` | Entries returned from separated partitions. With `value_read_pages_scan` it gives the data pages read per entry. |
+| Short key pages | `key_pages_merged`, `key_pages_evened` | See Short key pages. |
+
+Per-partition numbers are not exported: a metric per partition would be a
+time series per partition. The two space gauges are the per-shard sums.
 
 ## Binaries without the layout
 

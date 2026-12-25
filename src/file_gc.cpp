@@ -1578,6 +1578,14 @@ KvError DeleteUnreferencedLocalValueFiles(
         }
         DLOG(INFO) << "ExecuteLocalGC: deleted " << files_to_delete.size()
                    << " unreferenced value files";
+        // In cloud mode the files counted are the objects (see
+        // DeleteUnreferencedCloudValueFiles); here only the cached copies go.
+        KvSeparationCounters &counters = shard->KvSepCounters();
+        counters.Add(KvSeparationStats::kValueFilesDeleted,
+                     files_to_delete.size());
+        counters.Add(
+            KvSeparationStats::kValueFileBytesDeleted,
+            files_to_delete.size() * io_mgr->options_->ValueFileSize());
     }
     return KvError::NoError;
 }
@@ -1779,6 +1787,10 @@ KvError DeleteUnreferencedCloudValueFiles(
             return task.error_;
         }
         deleted_filenames.emplace_back(std::move(names_to_delete[i]));
+        KvSeparationCounters &counters = shard->KvSepCounters();
+        counters.Add(KvSeparationStats::kValueFilesDeleted);
+        counters.Add(KvSeparationStats::kValueFileBytesDeleted,
+                     cloud_mgr->options_->ValueFileSize());
     }
 
     return KvError::NoError;
