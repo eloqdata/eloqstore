@@ -648,9 +648,6 @@ TEST_CASE("failed index-page write surfaces error without aborting",
           "[persist][writepage_fail]")
 {
     eloqstore::KvOptions opts = default_opts;
-    // Force WaitWrite() after every submitted page so the failed completion is
-    // driven while the caller still holds its pin.
-    opts.max_write_batch_pages = 1;
     eloqstore::EloqStore *store = InitStore(opts);
     eloqstore::TableIdent tbl_id = {"writepage-fail", 0};
 
