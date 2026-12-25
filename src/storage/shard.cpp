@@ -1861,10 +1861,9 @@ void Shard::WorkOneRound()
 
     req_queue_size_.fetch_sub(nreqs, std::memory_order_relaxed);
 
-    if (DurationMicroseconds(ts_) < FLAGS_max_processing_time_microseconds)
-    {
-        ExecuteReadyTasks();
-    }
+    // Runs at least one ready task even when submitting and polling already
+    // took the whole budget, so that a small budget cannot starve the tasks.
+    ExecuteReadyTasks();
     // Issue what this round prepared before handing the thread back to the
     // embedding runtime: the next round is an external scheduling decision
     // and may be far away, so leaving SQEs for it would idle the device for
