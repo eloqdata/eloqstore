@@ -8,6 +8,7 @@
 
 #include "coding.h"
 #include "global_registered_memory.h"
+#include "kill_point.h"
 #include "storage/data_stream.h"
 #include "storage/mem_cached_page.h"
 #include "storage/page_manager.h"
@@ -986,6 +987,8 @@ KvError BackgroundWrite::DoCompactValueFiles()
     counters.Add(KvSeparationStats::kValueGcVictims, victims_done);
     err = PackRelocatedEntries(pending, /*final=*/true);
     CHECK_KV_ERR(err);
+    // The live entries are copied; no key page points at a copy yet.
+    TEST_KILL_POINT("ValueGc:Relocated")
 
     // Reconcile each victim: the bytes of the live entries found in it must
     // equal its live bytes in the table. A shortfall means it holds live
@@ -1045,6 +1048,8 @@ KvError BackgroundWrite::DoCompactValueFiles()
     counters.Add(KvSeparationStats::kValueGcKeyPageBytes,
                  key_pages * page_size);
     CHECK_KV_ERR(err);
+    // The key pages are rewritten; the round is not in the manifest yet.
+    TEST_KILL_POINT("ValueGc:KeyPages")
 
     // What the round reclaimed: every file it took live bytes from that has
     // none left now. Those are the victims that reconciled, and any other

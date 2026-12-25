@@ -148,6 +148,11 @@ def randomize_dynamic_params():
         # "coroutine_stack_size": lambda: random.choice([1<<13, 1<<14, 1<<15]),
         "file_amplify_factor": random.choice([2]),
         "reserve_space_ratio": random.choice([50, 100, 150, 200]),
+        # Compaction rounds per shard (0 = no limit). A runtime option, so it
+        # may differ between two runs over the same data. The layout options
+        # (kv_separation, value_pages_per_file_shift) are permanent: pass them
+        # on the command line, never pick them at random here.
+        "max_compact_concurrency": random.choice([0, 1, 2]),
     }
 
 def init_csv_file(test_type):
@@ -246,12 +251,18 @@ cleanup_cmd = "../build/db_stress/clean_up"
 
 
 # Total test duration and interval between crashes, consider removing duration
+# A run is killed after a random time between interval_lower and interval
+# seconds.
 blackbox_default_params = {
     "interval": 600,
+    "interval_lower": 1000,
 }
 
+# Each run draws its kill odds between kill_odds_lower and kill_odds: a kill
+# point crashes the process once in (odds * weight of the point) passes.
 whitebox_default_params={
     "kill_odds":800000,
+    "kill_odds_lower":400000,
 }
 
 def finalize_and_sanitize(src_params):
@@ -306,6 +317,8 @@ def gen_cmd(params, unknown_params):
                 "print_stderr_separately",
                 "verify_timeout",
                 "use_random_params",
+                "interval_lower",
+                "kill_odds_lower",
             }
             and v is not None
         ]
@@ -386,7 +399,12 @@ def blackbox_crash_main(args, unknown_args):
         cmd_str = " ".join(cmd)
         running_time = round((time.time() - start_time) / 3600, 2)  # 转换为小时
         print(f"crash_test running time: {running_time} hours")
-        interval=random.randint(1000, cmd_params["interval"])
+        # The upper bound is raised to the lower one when it is below it, so
+        # that either option can be given alone.
+        interval_lower = cmd_params["interval_lower"]
+        interval=random.randint(
+            interval_lower, max(interval_lower, cmd_params["interval"])
+        )
 
         # Record start time of each test    
         test_start_time = time.time()
@@ -429,9 +447,11 @@ def whitebox_crash_main(args, unknown_args):
         print(f"crash_test running time: {running_time} hours")        
         # Generate kill_odds randomly for each loop
         kill_odds_upper = cmd_params["kill_odds"]
-        kill_odds_lower = 400000
+        kill_odds_lower = cmd_params["kill_odds_lower"]
         if kill_odds_upper != 0:
-            odd = random.randint(kill_odds_lower, kill_odds_upper)
+            odd = random.randint(
+                min(kill_odds_lower, kill_odds_upper), kill_odds_upper
+            )
         else:
             odd = 0
         

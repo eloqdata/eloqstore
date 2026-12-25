@@ -57,6 +57,10 @@ DECLARE_uint64(local_space_limit);
 DECLARE_uint32(reserve_space_ratio);
 DECLARE_uint32(overflow_pointers);
 DECLARE_bool(data_append_mode);
+DECLARE_bool(kv_separation);
+DECLARE_uint32(value_pages_per_file_shift);
+DECLARE_uint32(max_compact_concurrency);
+DECLARE_uint32(kv_separation_stats_interval_secs);
 DECLARE_string(cloud_store_path);
 
 constexpr int KB = 1024;

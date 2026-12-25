@@ -65,6 +65,13 @@ SYSTEM_TYPE_PARAM_COMBINATIONS=(
     "--data_append_mode=true  --file_amplify_factor=2 --throughput_report_interval_secs=10 --n_tables=10 --n_partitions=10 --max_key=10000 --shortest_value=1024 --longest_value=40960 --active_width=10000 --keys_per_batch=2000 --max_verify_ops_per_write=0 --write_percent=100"
     "--data_append_mode=true  --file_amplify_factor=3 --throughput_report_interval_secs=10 --n_tables=10 --n_partitions=10 --max_key=10000 --shortest_value=1024 --longest_value=40960 --active_width=10000 --keys_per_batch=2000 --max_verify_ops_per_write=0 --write_percent=100"
     "--data_append_mode=true  --file_amplify_factor=4 --throughput_report_interval_secs=10 --n_tables=10 --n_partitions=10 --max_key=10000 --shortest_value=1024 --longest_value=40960 --active_width=10000 --keys_per_batch=2000 --max_verify_ops_per_write=0 --write_percent=100"
+
+    # Separated layout (key-value separation). 1 MiB value files, so that
+    # data-page GC and file GC run often. Values from 100 bytes to 40 KB mix
+    # entries inside a data page with overflow values that span value files.
+    "--data_append_mode=true --kv_separation=true --value_pages_per_file_shift=8 --num_threads=1 --throughput_report_interval_secs=10 --kv_separation_stats_interval_secs=60 --n_tables=10 --n_partitions=10 --max_key=10000 --shortest_value=100 --longest_value=40960 --active_width=10000 --keys_per_batch=2000 --max_verify_ops_per_write=0 --write_percent=75"
+    "--data_append_mode=true --kv_separation=true --value_pages_per_file_shift=8 --num_threads=8 --throughput_report_interval_secs=10 --kv_separation_stats_interval_secs=60 --n_tables=10 --n_partitions=10 --max_key=10000 --shortest_value=100 --longest_value=40960 --active_width=10000 --keys_per_batch=2000 --max_verify_ops_per_write=15 --write_percent=75"
+    "--data_append_mode=true --kv_separation=true --value_pages_per_file_shift=8 --cloud_store_path=db-stress/db-stress/ --fd_limit=1000 --num_threads=2 --throughput_report_interval_secs=10 --kv_separation_stats_interval_secs=60 --n_tables=2 --n_partitions=2 --max_key=10000 --shortest_value=100 --longest_value=40960 --active_width=10000 --keys_per_batch=4000 --max_verify_ops_per_write=0 --write_percent=75"
 )
 calculate_theoretical_disk_usage() {
     local param_args="$1"

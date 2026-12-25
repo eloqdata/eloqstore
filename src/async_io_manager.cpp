@@ -1650,6 +1650,11 @@ KvError IouringMgr::SubmitMergedWrite(const TableIdent &tbl_id,
         tbl_id, file_id, true, true, branch, term, skip_cloud_lookup);
     CHECK_KV_ERR(err);
     fd_ref.Get()->dirty_ = true;
+    // In append mode every page of a data file or a value file is written
+    // from a write buffer, through here: a crash at this point leaves a task
+    // with part of its pages written and no manifest record. A task passes
+    // here many times for each manifest record it writes, hence the weight.
+    TEST_KILL_POINT_WEIGHT("WriteBuffer", 300)
 
     auto *req =
         merged_write_req_pool_->Alloc(static_cast<WriteTask *>(ThdTask()),

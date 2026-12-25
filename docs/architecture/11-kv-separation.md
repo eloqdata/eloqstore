@@ -6,7 +6,8 @@ Source: `include/storage/data_stream.h`, `src/storage/data_stream.cpp`,
 (`ReadPointedValue`), `src/tasks/scan_task.cpp` (`ScanIterator::ReadAhead`),
 `src/tasks/background_write.cpp`
 (`DoCompactValueFiles`), `src/file_gc.cpp`, `include/kv_separation_stats.h`
-(the counters), `tests/kv_separation.cpp`.
+(the counters), `tests/kv_separation.cpp`, `db_stress/` (stress and crash
+tests with `--kv_separation`).
 
 This doc describes what the code does. The design, its reasons and the parts
 not built yet are in `docs/design/kv_separation.md` (see "Implementation
@@ -441,6 +442,8 @@ Where they come out:
   counter, or a gauge for the two space gauges. `Shard::WorkOneRound` exports
   them with the other gauges, every 1,000 rounds, a counter as its increase
   since the last export.
+- `db_stress` logs the fields that are not zero as one `kv_separation stats:`
+  line (see Stress and crash tests).
 
 The fields, by group (`KvSeparationStats::Name` gives the exact names):
 
@@ -461,6 +464,38 @@ The fields, by group (`KvSeparationStats::Name` gives the exact names):
 
 Per-partition numbers are not exported: a metric per partition would be a
 time series per partition. The two space gauges are the per-shard sums.
+
+## Stress and crash tests
+
+`db_stress` (`db_stress/README.md`) runs on the layout with
+`--kv_separation=true` (`--data_append_mode=true` is required);
+`--value_pages_per_file_shift` and `--max_compact_concurrency` set the other
+two options. `crash_test.py` passes the flags through; the layout options are
+permanent, so they go on the command line and are never picked at random
+between two runs over the same data.
+
+What the tool checks is the same as for a classic partition: every read,
+floor and scan against the expected values, and after a kill the whole
+database against the state the tool recorded. Its batched mode writes ten
+keys per batch and checks with a scan that all ten carry the same value, so a
+scan must never see half of a batch.
+
+Kill points (debug builds, `TEST_KILL_POINT`) that the layout's write path
+passes:
+
+| Kill point | Where | State left behind |
+| --- | --- | --- |
+| `WriteBuffer` | `IouringMgr::SubmitMergedWrite`: every page written in append mode, of either stream | part of a task's pages on disk, no manifest record |
+| `OpenOrCreateFD:CreateFile` | a new data or value file | an empty, preallocated file |
+| `ValueGc:Relocated` | `DoCompactValueFiles`, after the live entries are copied | copies in new value files that no key page points to |
+| `ValueGc:KeyPages` | after the relocation batch | key pages pointing at the copies, written but not in the manifest |
+| `AppendManifest:Write`, `:Sync` | the commit | everything of the task written, the record missing or torn |
+
+In each case the manifest decides: without the record the head of the data
+stream and the live table are the old ones, and no key page of the committed
+tree points at a page written past that head. The next task writes over
+those pages, or, where the restart leaves the tail file (another term, in
+cloud mode), they stay in it as garbage the live table never counted.
 
 ## Binaries without the layout
 

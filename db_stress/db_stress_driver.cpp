@@ -3,11 +3,14 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,6 +23,7 @@
 #include "error.h"
 #include "kill_point.h"
 #include "kv_options.h"
+#include "kv_separation_stats.h"
 #include "non_batched_ops_stress.h"
 
 namespace StressTest
@@ -101,6 +105,32 @@ void print_test_params()
     LOG(INFO) << "The data DB contains would be about " << storage << " GB.";
 }
 
+/**
+ * @brief Log the counters of the separated layout, summed over the shards:
+ * every field that is not zero, then the two efficiency ratios of data-page
+ * GC. One line, so that a run's log shows which paths it exercised (GC
+ * rounds, overflow values, merged key pages, deleted value files).
+ * @param store The running store.
+ */
+void LogKvSeparationStats(const eloqstore::EloqStore &store)
+{
+    using Stats = eloqstore::KvSeparationStats;
+    const Stats stats = store.GetKvSeparationStats();
+    std::ostringstream line;
+    for (size_t i = 0; i < Stats::kFieldCount; ++i)
+    {
+        const auto field = static_cast<Stats::Field>(i);
+        if (stats[field] != 0)
+        {
+            line << ' ' << Stats::Name(field) << '=' << stats[field];
+        }
+    }
+    LOG(INFO) << "kv_separation stats:" << line.str()
+              << " value_file_reclamation_efficiency="
+              << stats.ValueFileReclamationEfficiency()
+              << " overall_gc_efficiency=" << stats.OverallGcEfficiency();
+}
+
 void RunStressTest(int argc, char **argv)
 {
     gflags::ParseCommandLineFlags(&argc, &argv, true);
@@ -144,6 +174,14 @@ void RunStressTest(int argc, char **argv)
         opts.reserve_space_ratio = FLAGS_reserve_space_ratio;
         opts.overflow_pointers = FLAGS_overflow_pointers;
         opts.data_append_mode = FLAGS_data_append_mode;
+        opts.kv_separation = FLAGS_kv_separation;
+        opts.value_pages_per_file_shift =
+            static_cast<uint8_t>(FLAGS_value_pages_per_file_shift);
+        opts.max_compact_concurrency = FLAGS_max_compact_concurrency;
+        if (opts.kv_separation && !opts.data_append_mode)
+        {
+            LOG(FATAL) << "--kv_separation requires --data_append_mode=true";
+        }
     }
 
     eloqstore::KillPoint::GetInstance().kill_odds_ = FLAGS_kill_odds;
@@ -189,6 +227,31 @@ void RunStressTest(int argc, char **argv)
 
     StressTest::StartThroughputMonitoring();
 
+    // The counters of the separated layout: logged at the end, and at an
+    // interval when asked, which is what a run that is killed leaves behind.
+    std::atomic<bool> stop_stats{false};
+    std::thread stats_thread;
+    if (store.Options().kv_separation &&
+        FLAGS_kv_separation_stats_interval_secs > 0)
+    {
+        stats_thread = std::thread(
+            [&store, &stop_stats]()
+            {
+                const auto interval = std::chrono::seconds(
+                    FLAGS_kv_separation_stats_interval_secs);
+                auto next = std::chrono::steady_clock::now() + interval;
+                while (!stop_stats.load(std::memory_order_relaxed))
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    if (std::chrono::steady_clock::now() >= next)
+                    {
+                        LogKvSeparationStats(store);
+                        next += interval;
+                    }
+                }
+            });
+    }
+
     for (size_t i = 0; i < stress.size(); ++i)
     {
         stress[i]->Start();
@@ -200,6 +263,15 @@ void RunStressTest(int argc, char **argv)
     }
 
     StressTest::StopThroughputMonitoring();
+    stop_stats.store(true, std::memory_order_relaxed);
+    if (stats_thread.joinable())
+    {
+        stats_thread.join();
+    }
+    if (store.Options().kv_separation)
+    {
+        LogKvSeparationStats(store);
+    }
     store.Stop();
 
     LOG(INFO) << "StressTest ends.";
