@@ -92,6 +92,85 @@ WriteTask *CurrentWriteTask()
     }
 }
 
+/**
+ * @brief Count one page a batch-write task read from a data file, by the
+ * type of the page. Nothing is counted for other tasks: reads and scans are
+ * expected to read, and compaction counts its reads itself.
+ * @param page The page that was read.
+ */
+void CountWriteTaskPageRead(const char *page)
+{
+    KvTask *task = ThdTask();
+    if (task == nullptr || task->Type() != TaskType::BatchWrite)
+    {
+        return;
+    }
+    KvSeparationStats::Field field = KvSeparationStats::kWritePageReadsOther;
+    switch (TypeOfPage(page))
+    {
+    case PageType::Data:
+        field = KvSeparationStats::kWritePageReadsKey;
+        break;
+    case PageType::NonLeafIndex:
+    case PageType::LeafIndex:
+        field = KvSeparationStats::kWritePageReadsIndex;
+        break;
+    default:
+        break;
+    }
+    shard->KvSepCounters().Add(field);
+}
+
+/**
+ * @brief Who the running task is, for the range-read counters of the data
+ * stream.
+ * @return The reader class of the running task.
+ */
+KvSeparationStats::ValueReader ThdValueReader()
+{
+    KvTask *task = ThdTask();
+    if (task == nullptr)
+    {
+        return KvSeparationStats::kOtherReader;
+    }
+    switch (task->Type())
+    {
+    case TaskType::Read:
+        return KvSeparationStats::kPointRead;
+    case TaskType::Scan:
+        return KvSeparationStats::kScan;
+    case TaskType::BackgroundWrite:
+        return KvSeparationStats::kGc;
+    default:
+        return KvSeparationStats::kOtherReader;
+    }
+}
+
+/**
+ * @brief Count one device read of the data stream: a run of pages inside one
+ * value file.
+ * @param reader Who issued it.
+ * @param pages Pages in the run.
+ * @param run_in_range Number of this run inside its range, from 1. The
+ * second run of a range marks the range as split at a file boundary.
+ */
+void CountValueRead(KvSeparationStats::ValueReader reader,
+                    uint32_t pages,
+                    uint32_t run_in_range)
+{
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::ValueReadField(
+        reader, KvSeparationStats::kRequests));
+    counters.Add(
+        KvSeparationStats::ValueReadField(reader, KvSeparationStats::kPages),
+        pages);
+    if (run_in_range == 2)
+    {
+        counters.Add(KvSeparationStats::ValueReadField(
+            reader, KvSeparationStats::kSplits));
+    }
+}
+
 }  // namespace
 
 char *VarPagePtr(const VarPage &page)
@@ -789,6 +868,7 @@ std::pair<Page, KvError> IouringMgr::ReadPage(const TableIdent &tbl_id,
         LOG(ERROR) << "corrupted " << tbl_id << " page " << fp_id;
         return {std::move(page), KvError::Corrupted};
     }
+    CountWriteTaskPageRead(page.Ptr());
     return {std::move(page), KvError::NoError};
 }
 
@@ -928,6 +1008,7 @@ KvError IouringMgr::ReadPages(const TableIdent &tbl_id,
     pages.reserve(page_ids.size());
     for (ReadReq &req : reqs)
     {
+        CountWriteTaskPageRead(req.page_.Ptr());
         pages.emplace_back(std::move(req.page_));
     }
     return KvError::NoError;
@@ -976,10 +1057,306 @@ KvError IouringMgr::WritePage(const TableIdent &tbl_id,
                               FilePageId file_page_id)
 {
     auto [file_id, offset] = ConvFilePageId(file_page_id);
+    return WritePageTo(tbl_id, DataFileKey(file_id), offset, std::move(page));
+}
+
+KvError IouringMgr::WriteValuePage(const TableIdent &tbl_id,
+                                   VarPage page,
+                                   FilePageId position)
+{
+    auto [file_id, offset] = ConvFilePageId(position, /*value_file=*/true);
+    return WritePageTo(tbl_id, ValueFileKey(file_id), offset, std::move(page));
+}
+
+KvError IouringMgr::ReadValuePages(const TableIdent &tbl_id,
+                                   FilePageId position,
+                                   uint32_t page_cnt,
+                                   char *dst,
+                                   bool verify_checksum)
+{
+    const uint32_t page_size = options_->data_page_size;
+    const uint32_t pages_per_file = uint32_t{1}
+                                    << options_->value_pages_per_file_shift;
+    const KvSeparationStats::ValueReader reader = ThdValueReader();
+    uint32_t runs = 0;
+    while (page_cnt > 0)
+    {
+        auto [file_id, offset] = ConvFilePageId(position, /*value_file=*/true);
+        const uint32_t page_in_file =
+            static_cast<uint32_t>(position & (pages_per_file - 1));
+        const uint32_t run = std::min(page_cnt, pages_per_file - page_in_file);
+
+        std::string branch_name;
+        uint64_t term;
+        if (!GetBranchNameAndTerm(
+                tbl_id, ValueFileKey(file_id), branch_name, term))
+        {
+            LOG(WARNING) << "ReadValuePages missing branch/term for position "
+                         << position << ", value file " << file_id
+                         << " in table " << tbl_id;
+            return KvError::ResourceMissing;
+        }
+        auto [fd_ref, err] =
+            OpenFD(tbl_id, ValueFileKey(file_id), true, branch_name, term);
+        if (err == KvError::NotFound)
+        {
+            err = KvError::ResourceMissing;
+        }
+        CHECK_KV_ERR(err);
+        CountValueRead(reader, run, ++runs);
+
+        // One request for the run of pages inside this file; a short read is
+        // continued where it stopped.
+        const size_t len = static_cast<size_t>(run) * page_size;
+        // A destination in the registered page pool takes a fixed read, for
+        // which the kernel does not pin the buffer again. The page of a
+        // point read is such a destination.
+        const uint16_t buf_index =
+            LookupPoolBufIndex(registered_buf_base_,
+                               registered_buf_shift_,
+                               registered_buf_count_,
+                               registered_last_slice_size_,
+                               dst,
+                               len);
+        const bool fixed_buf =
+            buf_index != std::numeric_limits<uint16_t>::max();
+        size_t done = 0;
+        while (done < len)
+        {
+            auto [fd, registered] = fd_ref.FdPair();
+            io_uring_sqe *sqe = GetSQE(UserDataType::KvTask, ThdTask());
+            if (registered)
+            {
+                sqe->flags |= IOSQE_FIXED_FILE;
+            }
+            if (fixed_buf)
+            {
+                io_uring_prep_read_fixed(sqe,
+                                         fd,
+                                         dst + done,
+                                         static_cast<unsigned>(len - done),
+                                         static_cast<uint64_t>(offset) + done,
+                                         buf_index);
+            }
+            else
+            {
+                io_uring_prep_read(sqe,
+                                   fd,
+                                   dst + done,
+                                   static_cast<unsigned>(len - done),
+                                   static_cast<uint64_t>(offset) + done);
+            }
+            int res = ThdTask()->WaitIoResult();
+            if (res == 0)
+            {
+                LOG(ERROR) << "read value pages failed, reach end of file, "
+                           << "value file " << file_id << ", offset "
+                           << static_cast<uint64_t>(offset) + done;
+                return KvError::EndOfFile;
+            }
+            if (res < 0)
+            {
+                KvError read_err = ToKvError(res);
+                if (read_err == KvError::TryAgain)
+                {
+                    continue;
+                }
+                return read_err;
+            }
+            done += static_cast<size_t>(res);
+        }
+
+        if (verify_checksum && !options_->skip_verify_checksum)
+        {
+            for (uint32_t i = 0; i < run; ++i)
+            {
+                if (!ValidateChecksum(
+                        {dst + static_cast<size_t>(i) * page_size, page_size}))
+                {
+                    LOG(ERROR) << "corrupted " << tbl_id << " data stream page "
+                               << position + i;
+                    return KvError::Corrupted;
+                }
+            }
+        }
+        dst += len;
+        position += run;
+        page_cnt -= run;
+    }
+    return KvError::NoError;
+}
+
+KvError IouringMgr::ReadValueRanges(const TableIdent &tbl_id,
+                                    std::span<const ValuePageRange> ranges,
+                                    char *dst)
+{
+    /** One request: a run of pages inside one value file. */
+    struct RangeReq : BaseReq
+    {
+        LruFD::Ref fd_ref_;
+        char *dst_{nullptr};
+        size_t len_{0};
+        size_t done_{0};  ///< Bytes read so far; a short read continues.
+        uint64_t offset_{0};
+        FilePageId position_{0};
+        bool sent_{false};
+        bool finished_{false};
+    };
+
+    const uint32_t page_size = options_->data_page_size;
+    const uint32_t pages_per_file = uint32_t{1}
+                                    << options_->value_pages_per_file_shift;
+    // Every request is prepared before the first one is sent: the completion
+    // loop holds pointers into this vector.
+    std::vector<RangeReq> reqs;
+    reqs.reserve(ranges.size() + 1);
+    char *out = dst;
+    const KvSeparationStats::ValueReader reader = ThdValueReader();
+    for (const ValuePageRange &range : ranges)
+    {
+        FilePageId position = range.position_;
+        uint32_t page_cnt = range.page_cnt_;
+        uint32_t runs = 0;
+        while (page_cnt > 0)
+        {
+            auto [file_id, offset] =
+                ConvFilePageId(position, /*value_file=*/true);
+            const uint32_t page_in_file =
+                static_cast<uint32_t>(position & (pages_per_file - 1));
+            const uint32_t run =
+                std::min(page_cnt, pages_per_file - page_in_file);
+            std::string branch_name;
+            uint64_t term;
+            if (!GetBranchNameAndTerm(
+                    tbl_id, ValueFileKey(file_id), branch_name, term))
+            {
+                LOG(WARNING)
+                    << "ReadValueRanges missing branch/term for position "
+                    << position << ", value file " << file_id << " in table "
+                    << tbl_id;
+                return KvError::ResourceMissing;
+            }
+            auto [fd_ref, err] =
+                OpenFD(tbl_id, ValueFileKey(file_id), true, branch_name, term);
+            if (err == KvError::NotFound)
+            {
+                err = KvError::ResourceMissing;
+            }
+            CHECK_KV_ERR(err);
+            CountValueRead(reader, run, ++runs);
+            RangeReq &req = reqs.emplace_back();
+            req.task_ = ThdTask();
+            req.fd_ref_ = std::move(fd_ref);
+            req.dst_ = out;
+            req.len_ = static_cast<size_t>(run) * page_size;
+            req.offset_ = offset;
+            req.position_ = position;
+            out += req.len_;
+            position += run;
+            page_cnt -= run;
+        }
+    }
+
+    // Send every request, then wait; a short or interrupted read is sent
+    // again for the rest.
+    KvError failure = KvError::NoError;
+    while (true)
+    {
+        bool all_finished = true;
+        for (RangeReq &req : reqs)
+        {
+            if (req.finished_)
+            {
+                continue;
+            }
+            if (req.sent_)
+            {
+                const int res = req.res_;
+                if (res == 0)
+                {
+                    LOG(ERROR)
+                        << "read value pages failed, reach end of file, "
+                        << "position " << req.position_ << " of " << tbl_id;
+                    failure = KvError::EndOfFile;
+                }
+                else if (res < 0)
+                {
+                    const KvError read_err = ToKvError(res);
+                    if (read_err != KvError::TryAgain)
+                    {
+                        failure = read_err;
+                    }
+                }
+                else
+                {
+                    req.done_ += static_cast<size_t>(res);
+                }
+                if (failure != KvError::NoError)
+                {
+                    break;
+                }
+                if (req.done_ >= req.len_)
+                {
+                    req.finished_ = true;
+                    continue;
+                }
+            }
+            auto [fd, registered] = req.fd_ref_.FdPair();
+            io_uring_sqe *sqe = GetSQE(UserDataType::BaseReq, &req);
+            if (registered)
+            {
+                sqe->flags |= IOSQE_FIXED_FILE;
+            }
+            io_uring_prep_read(sqe,
+                               fd,
+                               req.dst_ + req.done_,
+                               static_cast<unsigned>(req.len_ - req.done_),
+                               req.offset_ + req.done_);
+            req.sent_ = true;
+            req.res_ = 0;
+            all_finished = false;
+        }
+        if (failure != KvError::NoError || all_finished)
+        {
+            break;
+        }
+        ThdTask()->WaitIo();
+    }
+    if (failure != KvError::NoError)
+    {
+        // The requests still in flight point into reqs: let them complete
+        // before it goes away.
+        ThdTask()->WaitIo();
+        return failure;
+    }
+
+    if (!options_->skip_verify_checksum)
+    {
+        for (const RangeReq &req : reqs)
+        {
+            for (size_t off = 0; off < req.len_; off += page_size)
+            {
+                if (!ValidateChecksum({req.dst_ + off, page_size}))
+                {
+                    LOG(ERROR) << "corrupted " << tbl_id << " data stream page "
+                               << req.position_ + off / page_size;
+                    return KvError::Corrupted;
+                }
+            }
+        }
+    }
+    return KvError::NoError;
+}
+
+KvError IouringMgr::WritePageTo(const TableIdent &tbl_id,
+                                TypedFileId file_key,
+                                uint32_t offset,
+                                VarPage page)
+{
     uint64_t term = ProcessTerm();
     std::string_view branch = GetActiveBranch();
     auto [fd_ref, err] =
-        OpenOrCreateFD(tbl_id, DataFileKey(file_id), true, true, branch, term);
+        OpenOrCreateFD(tbl_id, file_key, true, true, branch, term);
     CHECK_KV_ERR(err);
     fd_ref.Get()->dirty_ = true;
     TEST_KILL_POINT_WEIGHT("WritePage", 1000)
@@ -990,6 +1367,10 @@ KvError IouringMgr::WritePage(const TableIdent &tbl_id,
     if (registered)
     {
         sqe->flags |= IOSQE_FIXED_FILE;
+    }
+    if (AppendsToPreallocated(file_key))
+    {
+        sqe->flags |= IOSQE_ASYNC;
     }
 
     char *ptr = req->PagePtr();
@@ -1272,6 +1653,11 @@ KvError IouringMgr::SubmitMergedWrite(const TableIdent &tbl_id,
         tbl_id, file_id, true, true, branch, term, skip_cloud_lookup);
     CHECK_KV_ERR(err);
     fd_ref.Get()->dirty_ = true;
+    // In append mode every page of a data file or a value file is written
+    // from a write buffer, through here: a crash at this point leaves a task
+    // with part of its pages written and no manifest record. A task passes
+    // here many times for each manifest record it writes, hence the weight.
+    TEST_KILL_POINT_WEIGHT("WriteBuffer", 300)
 
     auto *req =
         merged_write_req_pool_->Alloc(static_cast<WriteTask *>(ThdTask()),
@@ -1296,6 +1682,10 @@ KvError IouringMgr::SubmitMergedWrite(const TableIdent &tbl_id,
     if (registered)
     {
         sqe->flags |= IOSQE_FIXED_FILE;
+    }
+    if (AppendsToPreallocated(file_id))
+    {
+        sqe->flags |= IOSQE_ASYNC;
     }
     if (use_fixed)
     {
@@ -1743,9 +2133,19 @@ std::pair<IouringMgr::LruFD::Ref, KvError> IouringMgr::OpenOrCreateFD(
     }
     else
     {
+        // A data, value or segment file is never created by this open: a
+        // missing one is created by CreateFile below, which preallocates it
+        // where appends go to it. Opened with O_CREAT here, the file would
+        // exist after this call, CreateFile would be skipped, and every
+        // append would extend the file. An extending direct write holds the
+        // file's lock in the kernel until the device has finished, and reads
+        // of that file wait for it.
+        const bool create_here =
+            create && file_id.value_ >= TypedFileId::kMinReserved;
         uint64_t flags =
-            O_RDWR | (direct ? O_DIRECT : 0) | (create ? O_CREAT : 0);
-        uint64_t mode = create ? 0644 : 0;
+            O_RDWR | (direct ? O_DIRECT : 0) | (create_here ? O_CREAT : 0);
+        // openat2 rejects a mode without O_CREAT.
+        uint64_t mode = create_here ? 0644 : 0;
         fd = OpenFile(
             tbl_id, file_id, flags, mode, branch_name, term, skip_cloud_lookup);
         if (fd == -ENOENT && create)
@@ -1830,6 +2230,7 @@ void IouringMgr::SetBranchFileIdTerm(const TableIdent &tbl_id,
     auto &mapping = branch_file_mapping_[tbl_id];
     const FileId raw_id = file_id.ToFileId();
     const bool is_segment = file_id.IsSegmentFile();
+    const bool is_value = file_id.IsValueFile();
 
     if (!mapping.empty() && mapping.back().branch_name_ == branch_name &&
         mapping.back().term_ == term)
@@ -1844,6 +2245,13 @@ void IouringMgr::SetBranchFileIdTerm(const TableIdent &tbl_id,
                    "for the same branch and term";
             back.max_segment_file_id_ = raw_id;
         }
+        else if (is_value)
+        {
+            CHECK(raw_id >= back.max_value_file_id_)
+                << "value file_id must be allocated in ascending order for "
+                   "the same branch and term";
+            back.max_value_file_id_ = raw_id;
+        }
         else
         {
             CHECK(raw_id >= back.max_file_id_)
@@ -1854,7 +2262,7 @@ void IouringMgr::SetBranchFileIdTerm(const TableIdent &tbl_id,
         return;
     }
 
-    // New (branch, term) — inherit the *other* class's running max from
+    // New (branch, term) — inherit the *other* classes' running maxima from
     // the previous entry so the per-field non-decreasing invariants hold.
     BranchFileRange entry;
     entry.branch_name_ = std::string(branch_name);
@@ -1863,10 +2271,15 @@ void IouringMgr::SetBranchFileIdTerm(const TableIdent &tbl_id,
     {
         entry.max_file_id_ = mapping.back().max_file_id_;
         entry.max_segment_file_id_ = mapping.back().max_segment_file_id_;
+        entry.max_value_file_id_ = mapping.back().max_value_file_id_;
     }
     if (is_segment)
     {
         entry.max_segment_file_id_ = raw_id;
+    }
+    else if (is_value)
+    {
+        entry.max_value_file_id_ = raw_id;
     }
     else
     {
@@ -1884,7 +2297,8 @@ void IouringMgr::SetBranchFileMapping(const TableIdent &tbl_id,
 void IouringMgr::RollbackBranchFileTail(const TableIdent &tbl_id,
                                         size_t pre_size,
                                         FileId pre_max_file_id,
-                                        FileId pre_max_segment_file_id)
+                                        FileId pre_max_segment_file_id,
+                                        FileId pre_max_value_file_id)
 {
     auto it = branch_file_mapping_.find(tbl_id);
     if (it == branch_file_mapping_.end())
@@ -1905,6 +2319,7 @@ void IouringMgr::RollbackBranchFileTail(const TableIdent &tbl_id,
     {
         mapping.back().max_file_id_ = pre_max_file_id;
         mapping.back().max_segment_file_id_ = pre_max_segment_file_id;
+        mapping.back().max_value_file_id_ = pre_max_value_file_id;
     }
 }
 
@@ -1932,6 +2347,40 @@ const BranchFileMapping &IouringMgr::GetBranchFileMapping(
     return it->second;
 }
 
+uint16_t IouringMgr::LookupPoolBufIndex(const char *base,
+                                        uint8_t slice_shift,
+                                        uint16_t slice_cnt,
+                                        size_t last_slice_size,
+                                        const char *ptr,
+                                        size_t len)
+{
+    constexpr uint16_t not_found = std::numeric_limits<uint16_t>::max();
+    if (base == nullptr || slice_cnt == 0 || len == 0)
+    {
+        return not_found;
+    }
+    // Compared as integers: the range may be memory unrelated to the pool.
+    const uintptr_t pool_begin = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+    const size_t pool_bytes =
+        ((size_t{slice_cnt} - 1) << slice_shift) + last_slice_size;
+    if (begin < pool_begin)
+    {
+        return not_found;
+    }
+    const size_t diff = begin - pool_begin;
+    if (diff >= pool_bytes || len > pool_bytes - diff)
+    {
+        return not_found;
+    }
+    const size_t idx = diff >> slice_shift;
+    if (((diff + len - 1) >> slice_shift) != idx)
+    {
+        return not_found;
+    }
+    return static_cast<uint16_t>(idx);
+}
+
 inline uint16_t IouringMgr::LookupRegisteredBufferIndex(const char *ptr) const
 {
     DCHECK(buffers_registered_);
@@ -1953,13 +2402,13 @@ inline uint16_t IouringMgr::LookupRegisteredBufferIndex(const char *ptr) const
     return static_cast<uint16_t>(idx);
 }
 
-std::pair<FileId, uint32_t> IouringMgr::ConvFilePageId(
-    FilePageId file_page_id) const
+std::pair<FileId, uint32_t> IouringMgr::ConvFilePageId(FilePageId file_page_id,
+                                                       bool value_file) const
 {
-    FileId file_id = file_page_id >> options_->pages_per_file_shift;
-    uint32_t offset =
-        (file_page_id & ((1 << options_->pages_per_file_shift) - 1)) *
-        options_->data_page_size;
+    const uint8_t shift = options_->PagesPerFileShift(value_file);
+    FileId file_id = file_page_id >> shift;
+    uint32_t offset = (file_page_id & ((uint64_t{1} << shift) - 1)) *
+                      options_->data_page_size;
     assert(!(offset & (page_align - 1)));
     return {file_id, offset};
 }
@@ -2155,6 +2604,16 @@ int IouringMgr::MakeDir(FdIdx dir_fd, const char *path)
     return OpenAt(dir_fd, path, oflags_dir, 0, false);
 }
 
+bool IouringMgr::AppendsToPreallocated(TypedFileId file_id) const
+{
+    // The files CreateFile preallocates for appending: data and value files
+    // in append mode. Segment files are preallocated too, but their writes
+    // are left as they were.
+    return options_->data_append_mode &&
+           file_id.value_ < TypedFileId::kMinReserved &&
+           !file_id.IsSegmentFile();
+}
+
 int IouringMgr::CreateFile(LruFD::Ref dir_fd,
                            TypedFileId file_id,
                            std::string_view branch_name,
@@ -2162,10 +2621,7 @@ int IouringMgr::CreateFile(LruFD::Ref dir_fd,
 {
     assert(file_id.value_ < TypedFileId::kMinReserved);
     uint64_t flags = O_CREAT | O_RDWR | O_DIRECT;
-    FileId real_id = file_id.ToFileId();
-    std::string filename = file_id.IsSegmentFile()
-                               ? SegmentFileName(real_id, branch_name, term)
-                               : BranchDataFileName(real_id, branch_name, term);
+    std::string filename = TypedFileName(file_id, branch_name, term);
     int fd = OpenAt(dir_fd.FdPair(), filename.c_str(), flags, 0644);
     if (fd >= 0)
     {
@@ -2184,7 +2640,9 @@ int IouringMgr::CreateFile(LruFD::Ref dir_fd,
         {
             // Avoid update metadata (file size) of file frequently in append
             // write mode.
-            Fallocate({fd, true}, options_->DataFileSize());
+            Fallocate({fd, true},
+                      file_id.IsValueFile() ? options_->ValueFileSize()
+                                            : options_->DataFileSize());
         }
     }
     return fd;
@@ -2209,15 +2667,7 @@ int IouringMgr::OpenFile(const TableIdent &tbl_id,
         // Data/segment file is always opened with O_DIRECT.
         assert((flags & O_DIRECT) == O_DIRECT);
         assert(file_id.value_ < TypedFileId::kMinReserved);
-        FileId real_id = file_id.ToFileId();
-        if (file_id.IsSegmentFile())
-        {
-            path.append(SegmentFileName(real_id, branch_name, term));
-        }
-        else
-        {
-            path.append(BranchDataFileName(real_id, branch_name, term));
-        }
+        path.append(TypedFileName(file_id, branch_name, term));
     }
     FdIdx root_fd = GetRootFD(tbl_id);
     return OpenAt(root_fd, path.c_str(), flags, mode);
@@ -3604,8 +4054,14 @@ CloudStoreMgr::CloudStoreMgr(const KvOptions *opts,
     {
         prewarmers_.emplace_back(std::make_unique<Prewarmer>(this));
     }
-    DirectIoBuffer::UpdateDefaultReserve(
-        std::max(options_->DataFileSize(), static_cast<size_t>(8 * MB)));
+    // A cloud buffer holds one whole file of either append stream.
+    size_t buffer_size =
+        std::max(options_->DataFileSize(), static_cast<size_t>(8 * MB));
+    if (options_->kv_separation)
+    {
+        buffer_size = std::max(buffer_size, options_->ValueFileSize());
+    }
+    DirectIoBuffer::UpdateDefaultReserve(buffer_size);
 }
 
 CloudStoreMgr::~CloudStoreMgr()
@@ -3666,15 +4122,14 @@ void CloudStoreMgr::OnFileRangeWritePrepared(const TableIdent &tbl_id,
     {
         filename = BranchManifestFileName(branch_name, term);
     }
-    else if (file_id.IsSegmentFile())
-    {
-        filename = SegmentFileName(file_id.ToFileId(), branch_name, term);
-    }
     else
     {
-        filename = BranchDataFileName(file_id.ToFileId(), branch_name, term);
+        filename = TypedFileName(file_id, branch_name, term);
     }
-    WriteTask::UploadState &state = owner->MutableUploadState();
+    // One state per append stream: a separated partition's task writes its
+    // data file and its value file in turns.
+    const bool value_stream = file_id.IsValueFile();
+    WriteTask::UploadState &state = owner->MutableUploadState(value_stream);
     if (state.invalid)
     {
         LOG(ERROR) << "WriteTask upload state already invalid, table=" << tbl_id
@@ -3728,7 +4183,7 @@ void CloudStoreMgr::OnFileRangeWritePrepared(const TableIdent &tbl_id,
                    << " filename=" << filename << " end_offset=" << new_end;
         return;
     }
-    owner->EnsureUploadStateBuffer();
+    owner->EnsureUploadStateBuffer(value_stream);
     state.buffer.resize(static_cast<size_t>(new_end));
     std::memcpy(state.buffer.data() + static_cast<size_t>(offset),
                 data.data(),
@@ -3743,10 +4198,7 @@ KvError CloudStoreMgr::OnDataFileSealed(const TableIdent &tbl_id,
     WriteTask *owner = CurrentWriteTask();
     const uint64_t term = ProcessTerm();
     const std::string_view branch = GetActiveBranch();
-    const std::string filename =
-        file_id.IsSegmentFile()
-            ? SegmentFileName(file_id.ToFileId(), branch, term)
-            : BranchDataFileName(file_id.ToFileId(), branch, term);
+    const std::string filename = TypedFileName(file_id, branch, term);
     KvError err = UploadFile(
         tbl_id, filename, owner, {}, owner == nullptr, fd_ref.FdPair());
     if (err != KvError::NoError)
@@ -4037,10 +4489,11 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
     std::vector<CachedFileInfo> cached_files;
     cached_files.reserve(64);
 
-    // The last file of each class, branch and term, as an index into
-    // cached_files. It may have grown since it was downloaded, and after a
-    // crash it may miss the last writes. All files before it are complete.
-    std::map<std::tuple<bool, std::string, uint64_t>, size_t> last_files;
+    // The last file of each class (data, segment or value), branch and term, as
+    // an index into cached_files. It may have grown since it was downloaded,
+    // and after a crash it may miss the last writes. All files before it are
+    // complete.
+    std::map<std::tuple<std::string, std::string, uint64_t>, size_t> last_files;
 
     fs::directory_iterator end;
     for (; file_it != end; file_it.increment(ec))
@@ -4085,7 +4538,9 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
         bool is_data_file = prefix == FileNameData;
         bool is_manifest_file = prefix == FileNameManifest;
         bool is_segment_file = prefix == FileNameSegment;
-        if (!is_data_file && !is_manifest_file && !is_segment_file)
+        bool is_value_file = prefix == FileNameValue;
+        if (!is_data_file && !is_manifest_file && !is_segment_file &&
+            !is_value_file)
         {
             LOG(ERROR) << "Unknown cached file type " << file_it->path() << " ("
                        << filename << ") encountered during cache restore";
@@ -4118,16 +4573,19 @@ KvError CloudStoreMgr::RestoreFilesForTable(const TableIdent &tbl_id,
         const bool parsed =
             is_data_file
                 ? ParseDataFileSuffix(suffix, info.file_id, branch_name, term)
-                : ParseSegmentFileSuffix(
-                      suffix, info.file_id, branch_name, term);
+            : is_segment_file
+                ? ParseSegmentFileSuffix(
+                      suffix, info.file_id, branch_name, term)
+                : ParseValueFileSuffix(suffix, info.file_id, branch_name, term);
         if (!parsed)
         {
-            LOG(ERROR) << "Invalid data or segment file name " << info.path
-                       << " encountered during cache restore";
+            LOG(ERROR) << "Invalid data, segment or value file name "
+                       << info.path << " encountered during cache restore";
             return KvError::InvalidArgs;
         }
         auto [last_it, first_file] = last_files.try_emplace(
-            std::make_tuple(is_segment_file, std::string(branch_name), term),
+            std::make_tuple(
+                std::string(prefix), std::string(branch_name), term),
             cached_files.size());
         if (!first_file && info.file_id > cached_files[last_it->second].file_id)
         {
@@ -5624,7 +6082,8 @@ KvError CloudStoreMgr::DropGrowingFiles(const TableIdent &tbl_id)
     }
     for (const TypedFileId file_id :
          {DataFileKey(mapping.back().max_file_id_),
-          SegmentFileKey(mapping.back().max_segment_file_id_)})
+          SegmentFileKey(mapping.back().max_segment_file_id_),
+          ValueFileKey(mapping.back().max_value_file_id_)})
     {
         GrowingFile file{file_id};
         if (GetBranchNameAndTerm(
@@ -5646,15 +6105,9 @@ KvError CloudStoreMgr::DropGrowingFiles(const TableIdent &tbl_id)
         }
         if (err == KvError::NoError)
         {
-            err = DropClosedFile(
-                FileKey(tbl_id,
-                        file.file_id_.IsSegmentFile()
-                            ? SegmentFileName(file.file_id_.ToFileId(),
-                                              file.branch_name_,
-                                              file.term_)
-                            : BranchDataFileName(file.file_id_.ToFileId(),
-                                                 file.branch_name_,
-                                                 file.term_)));
+            err = DropClosedFile(FileKey(
+                tbl_id,
+                TypedFileName(file.file_id_, file.branch_name_, file.term_)));
         }
         if (err != KvError::NoError)
         {
@@ -5676,11 +6129,7 @@ KvError CloudStoreMgr::RefreshGrowingFile(const TableIdent &tbl_id,
                                           uint64_t term,
                                           uint64_t offset)
 {
-    const FileKey key(
-        tbl_id,
-        file_id.IsSegmentFile()
-            ? SegmentFileName(file_id.ToFileId(), branch_name, term)
-            : BranchDataFileName(file_id.ToFileId(), branch_name, term));
+    const FileKey key(tbl_id, TypedFileName(file_id, branch_name, term));
     WaitForEvictingKey(key);
     // Waits for a task that is opening the file, which may be downloading it.
     LruFD::Ref opened = GetOpenedFD(tbl_id, file_id);
@@ -5991,6 +6440,15 @@ KvError CloudStoreMgr::DeleteBranchFiles(const TableIdent &tbl_id,
             data_prefix,
             [&](const std::string &suffix)
             { return suffix.find(branch_marker) != std::string::npos; });
+        // 4. The same for the branch's value files,
+        //    value_<file_id>_<branch>_<term> (separated layout).
+        std::string value_prefix = tbl_id.ToString() + "/" +
+                                   std::string(FileNameValue) +
+                                   std::string(1, FileNameSeparator);
+        list_and_collect(
+            value_prefix,
+            [&](const std::string &suffix)
+            { return suffix.find(branch_marker) != std::string::npos; });
     }
 
     KvTask *current_task = ThdTask();
@@ -6050,8 +6508,7 @@ int CloudStoreMgr::CreateFile(LruFD::Ref dir_fd,
                               std::string_view branch_name,
                               uint64_t term)
 {
-    size_t size = file_id.IsSegmentFile() ? options_->SegmentFileSize()
-                                          : options_->DataFileSize();
+    size_t size = EstimateFileSize(file_id);
     int res = ReserveCacheSpace(size);
     if (res < 0)
     {
@@ -6078,13 +6535,9 @@ int CloudStoreMgr::OpenFile(const TableIdent &tbl_id,
     {
         filename = BranchManifestFileName(branch_name, term);
     }
-    else if (file_id.IsSegmentFile())
-    {
-        filename = SegmentFileName(file_id.ToFileId(), branch_name, term);
-    }
     else
     {
-        filename = BranchDataFileName(file_id.ToFileId(), branch_name, term);
+        filename = TypedFileName(file_id, branch_name, term);
     }
     FileKey key{tbl_id, filename};
     pending_gc_cleanup_.erase(key);
@@ -6158,14 +6611,7 @@ KvError CloudStoreMgr::SyncFile(LruFD::Ref fd)
         else
         {
             std::string_view branch = fd.Get()->branch_name_;
-            if (file_id.IsSegmentFile())
-            {
-                filename = SegmentFileName(file_id.ToFileId(), branch, term);
-            }
-            else
-            {
-                filename = BranchDataFileName(file_id.ToFileId(), branch, term);
-            }
+            filename = TypedFileName(file_id, branch, term);
             DLOG(INFO) << "SyncFile data, tbl=" << tbl_id
                        << " file_id=" << file_id.ToString()
                        << " fd_branch=" << branch << " fd_term=" << term
@@ -6228,7 +6674,11 @@ KvError CloudStoreMgr::SyncFiles(const TableIdent &tbl_id,
     if (options_->data_append_mode && HasWriteBufferPool() &&
         CurrentWriteTask() != nullptr)
     {
+        // The same holds for each append stream by itself: a separated
+        // partition's task leaves at most one dirty data file and one dirty
+        // value file, the two tails.
         size_t dirty_data_files = 0;
+        size_t dirty_value_files = 0;
         for (LruFD::Ref fd : fds)
         {
             TypedFileId file_id = fd.Get()->file_id_;
@@ -6236,12 +6686,17 @@ KvError CloudStoreMgr::SyncFiles(const TableIdent &tbl_id,
             {
                 ++dirty_data_files;
             }
+            else if (file_id.IsValueFile())
+            {
+                ++dirty_value_files;
+            }
         }
-        if (dirty_data_files > 1)
+        if (dirty_data_files > 1 || dirty_value_files > 1)
         {
-            LOG(ERROR) << "SyncFiles found more than one dirty data file in a "
-                          "single write task, table="
-                       << tbl_id << " dirty_data_files=" << dirty_data_files;
+            LOG(ERROR) << "SyncFiles found more than one dirty file of a "
+                          "stream in a single write task, table="
+                       << tbl_id << " dirty_data_files=" << dirty_data_files
+                       << " dirty_value_files=" << dirty_value_files;
             return KvError::Corrupted;
         }
     }
@@ -6262,16 +6717,7 @@ KvError CloudStoreMgr::SyncFiles(const TableIdent &tbl_id,
             else
             {
                 std::string_view branch = fd.Get()->branch_name_;
-                if (file_id.IsSegmentFile())
-                {
-                    filename =
-                        SegmentFileName(file_id.ToFileId(), branch, term);
-                }
-                else
-                {
-                    filename =
-                        BranchDataFileName(file_id.ToFileId(), branch, term);
-                }
+                filename = TypedFileName(file_id, branch, term);
             }
             files.emplace_back(std::move(filename), fd.FdPair());
         }
@@ -6319,15 +6765,9 @@ FileKey CloudStoreMgr::BuildFileKey(const LruFD &fd) const
     {
         filename = BranchManifestFileName(fd.branch_name_, fd.term_);
     }
-    else if (fd.file_id_.IsSegmentFile())
-    {
-        filename =
-            SegmentFileName(fd.file_id_.ToFileId(), fd.branch_name_, fd.term_);
-    }
     else
     {
-        filename = BranchDataFileName(
-            fd.file_id_.ToFileId(), fd.branch_name_, fd.term_);
+        filename = TypedFileName(fd.file_id_, fd.branch_name_, fd.term_);
     }
     return FileKey(*fd.tbl_->tbl_id_, std::move(filename));
 }
@@ -6352,6 +6792,10 @@ size_t CloudStoreMgr::EstimateFileSize(TypedFileId file_id) const
     {
         return options_->SegmentFileSize();
     }
+    else if (file_id.IsValueFile())
+    {
+        return options_->ValueFileSize();
+    }
     else
     {
         assert(file_id.value_ < TypedFileId::kMinReserved);
@@ -6367,6 +6811,8 @@ size_t CloudStoreMgr::EstimateFileSize(std::string_view filename) const
         return options_->DataFileSize();
     case 's':  // segment_xxx
         return options_->SegmentFileSize();
+    case 'v':  // value_xxx
+        return options_->ValueFileSize();
     case 'm':  // manifest or manifest_xxx
         return options_->manifest_limit;
     default:
@@ -6388,13 +6834,7 @@ FileKey CloudStoreMgr::EvictingPathKey(const TableIdent &tbl_id,
     {
         return FileKey(tbl_id, BranchManifestFileName(branch_name, term));
     }
-    if (file_id.IsSegmentFile())
-    {
-        return FileKey(tbl_id,
-                       SegmentFileName(file_id.ToFileId(), branch_name, term));
-    }
-    return FileKey(tbl_id,
-                   BranchDataFileName(file_id.ToFileId(), branch_name, term));
+    return FileKey(tbl_id, TypedFileName(file_id, branch_name, term));
 }
 
 void CloudStoreMgr::WaitForEvictingPath(const TableIdent &tbl_id,
@@ -6599,13 +7039,9 @@ KvError CloudStoreMgr::DownloadFile(const TableIdent &tbl_id,
     {
         filename = BranchManifestFileName(branch_name, term);
     }
-    else if (file_id.IsSegmentFile())
-    {
-        filename = SegmentFileName(file_id.ToFileId(), branch_name, term);
-    }
     else
     {
-        filename = BranchDataFileName(file_id.ToFileId(), branch_name, term);
+        filename = TypedFileName(file_id, branch_name, term);
     }
 
     ObjectStore::DownloadTask download_task(&tbl_id, filename);
@@ -6943,6 +7379,39 @@ std::pair<ManifestFilePtr, KvError> StandbyStoreMgr::RefreshManifest(
     return IouringMgr::GetManifest(tbl_id);
 }
 
+void CloudStoreMgr::AcquireUploadStateBuffers(KvTask *task,
+                                              std::span<DirectIoBuffer> buffers)
+{
+    CHECK(task != nullptr);
+    const size_t count = buffers.size();
+    const size_t pool = options_->direct_io_buffer_pool_size;
+    if (pool != 0)
+    {
+        // Upload states never take the reserve: it is for the requests that
+        // give their buffer back by themselves (downloads, uploads in
+        // flight), which a task holding upload buffers may be waiting for.
+        const size_t share = pool - options_->CloudBufferReserve();
+        while (upload_state_buffers_ + count > share ||
+               inflight_cloud_buffers_ + count > pool)
+        {
+            cloud_buffer_waiting_.Wait(task);
+        }
+    }
+    upload_state_buffers_ += count;
+    inflight_cloud_buffers_ += count;
+    for (DirectIoBuffer &buffer : buffers)
+    {
+        buffer = direct_io_buffer_pool_.Acquire();
+    }
+}
+
+void CloudStoreMgr::ReleaseUploadStateBuffer(DirectIoBuffer buffer)
+{
+    CHECK_GT(upload_state_buffers_, 0);
+    --upload_state_buffers_;
+    ReleaseCloudBuffer(std::move(buffer));
+}
+
 DirectIoBuffer CloudStoreMgr::AcquireCloudBuffer(KvTask *task)
 {
     CHECK(task != nullptr);
@@ -6963,7 +7432,16 @@ void CloudStoreMgr::ReleaseCloudBuffer(DirectIoBuffer buffer)
     }
     CHECK_GT(inflight_cloud_buffers_, 0);
     --inflight_cloud_buffers_;
-    cloud_buffer_waiting_.WakeOne();
+    if (options_->kv_separation)
+    {
+        // The waiters differ in what they wait for (one buffer or two, with
+        // or without the upload states' share): each checks for itself.
+        cloud_buffer_waiting_.WakeAll();
+    }
+    else
+    {
+        cloud_buffer_waiting_.WakeOne();
+    }
 }
 
 void CloudStoreMgr::RecycleBuffers(std::vector<DirectIoBuffer> &buffers)
@@ -6991,11 +7469,24 @@ KvError IouringMgr::ReadFile(const TableIdent &tbl_id,
     auto [type, id_term_view] = ParseFileName(filename);
     const bool is_data_file = type == FileNameData;
     const bool is_segment_file = type == FileNameSegment;
+    const bool is_value_file = type == FileNameValue;
 
-    if (!is_data_file && !is_segment_file && type != FileNameManifest)
+    if (!is_data_file && !is_segment_file && !is_value_file &&
+        type != FileNameManifest)
     {
         LOG(ERROR) << "Unsupported file for upload: " << filename;
         return KvError::InvalidArgs;
+    }
+    if (is_value_file)
+    {
+        FileId file_id = 0;
+        std::string_view branch_name;
+        uint64_t term = 0;
+        if (!ParseValueFileSuffix(id_term_view, file_id, branch_name, term))
+        {
+            LOG(ERROR) << "Invalid value file name: " << filename;
+            return KvError::InvalidArgs;
+        }
     }
 
     if (is_data_file)
@@ -7147,6 +7638,7 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
     auto [prefix, suffix] = ParseFileName(upload_task->filename_);
     const bool is_data_file = (prefix == FileNameData);
     const bool is_segment_file = (prefix == FileNameSegment);
+    const bool is_value_file = (prefix == FileNameValue);
     if (is_data_file)
     {
         FileId file_id = 0;
@@ -7155,6 +7647,18 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
         if (!ParseDataFileSuffix(suffix, file_id, branch_name, term))
         {
             LOG(ERROR) << "Invalid data filename for upload: "
+                       << upload_task->filename_;
+            return KvError::InvalidArgs;
+        }
+    }
+    else if (is_value_file)
+    {
+        FileId file_id = 0;
+        std::string_view branch_name;
+        uint64_t term = 0;
+        if (!ParseValueFileSuffix(suffix, file_id, branch_name, term))
+        {
+            LOG(ERROR) << "Invalid value filename for upload: "
                        << upload_task->filename_;
             return KvError::InvalidArgs;
         }
@@ -7183,14 +7687,17 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
     uint64_t end_offset = 0;
     bool has_buffered_range = false;
 
+    // The upload state of the file's stream; the other stream's state keeps
+    // what it has buffered.
+    const bool value_stream = is_value_file;
     if (owner != nullptr)
     {
-        WriteTask::UploadState &state = owner->MutableUploadState();
+        WriteTask::UploadState &state = owner->MutableUploadState(value_stream);
         if (state.invalid)
         {
             LOG(ERROR) << "WriteTask upload state is invalid, table=" << tbl_id
                        << " filename=" << state.filename;
-            owner->ResetUploadState();
+            owner->ResetUploadState(value_stream);
             return KvError::InvalidArgs;
         }
         if (state.initialized && state.filename != upload_task->filename_)
@@ -7198,10 +7705,10 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
             LOG(ERROR) << "WriteTask upload state filename mismatch, table="
                        << tbl_id << " state=" << state.filename
                        << " upload=" << upload_task->filename_;
-            owner->ResetUploadState();
+            owner->ResetUploadState(value_stream);
             return KvError::Corrupted;
         }
-        owner->EnsureUploadStateBuffer();
+        owner->EnsureUploadStateBuffer(value_stream);
         upload_buffer = &state.buffer;
         has_buffered_range = state.initialized;
         start_offset = state.start_offset;
@@ -7217,7 +7724,7 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
     {
         if (owner != nullptr)
         {
-            owner->ResetUploadState();
+            owner->ResetUploadState(value_stream);
         }
         else
         {
@@ -7239,6 +7746,10 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
         if (is_data_file)
         {
             file_size = options_->DataFileSize();
+        }
+        else if (is_value_file)
+        {
+            file_size = options_->ValueFileSize();
         }
         else if (is_segment_file)
         {
@@ -7298,6 +7809,19 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
         upload_buffer->resize(file_size);
         if (start_offset > 0)
         {
+            // The part of the tail file that earlier tasks wrote is not in
+            // the task's cloud buffer: it is read back from the local file.
+            if (is_data_file || is_value_file)
+            {
+                KvSeparationCounters &counters = shard->KvSepCounters();
+                counters.Add(is_value_file
+                                 ? KvSeparationStats::kUploadPrefixReadsValue
+                                 : KvSeparationStats::kUploadPrefixReadsData);
+                counters.Add(is_value_file
+                                 ? KvSeparationStats::kUploadPrefixBytesValue
+                                 : KvSeparationStats::kUploadPrefixBytesData,
+                             static_cast<uint64_t>(start_offset));
+            }
             KvError err;
             if (cached_fd.first >= 0)
             {
@@ -7331,7 +7855,7 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
     upload_task->data_buffer_ = std::move(*upload_buffer);
     if (owner != nullptr)
     {
-        owner->ResetUploadState();
+        owner->ResetUploadState(value_stream);
     }
 
     AcquireCloudSlot(current_task);
@@ -7348,7 +7872,15 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
 
     current_task->WaitIo();
     KvError upload_err = upload_task->error_;
-    ReleaseCloudBuffer(std::move(upload_task->data_buffer_));
+    if (owner != nullptr)
+    {
+        // The buffer came from the owner's upload state.
+        ReleaseUploadStateBuffer(std::move(upload_task->data_buffer_));
+    }
+    else
+    {
+        ReleaseCloudBuffer(std::move(upload_task->data_buffer_));
+    }
     return upload_err;
 }
 

@@ -347,27 +347,31 @@ void StressTest::Reader::VerifyGet(ThreadState *thread_state_)
         CHECK(scan_req_.Error() == eloqstore::KvError::NoError ||
               scan_req_.Error() == eloqstore::KvError::NotFound);
         partition_->verify_cnt++;
-        if (scan_req_.Entries().empty())
-            return;
-
-        std::vector<std::string> v_res;
-        for (auto [k, v, ts, _] : scan_req_.Entries())
+        // An empty result (the key group was deleted, or never written) is
+        // a finished read like any other: the reader must become free again
+        // and take part in the end-of-test accounting below. Returning here
+        // left it reading forever, and the test never ended.
+        if (!scan_req_.Entries().empty())
         {
-            assert(!k.empty());
-            assert(!v.empty());
-            // Last char of key == last char of value
-            CHECK(k.back() == v.back());
-            // make value0~0 to value (rm the suffix)
-            v.pop_back();
-            // and then push to v_res(vector<string>)
-            v_res.emplace_back(v);
-        }
+            std::vector<std::string> v_res;
+            for (auto [k, v, ts, _] : scan_req_.Entries())
+            {
+                assert(!k.empty());
+                assert(!v.empty());
+                // Last char of key == last char of value
+                CHECK(k.back() == v.back());
+                // make value0~0 to value (rm the suffix)
+                v.pop_back();
+                // and then push to v_res(vector<string>)
+                v_res.emplace_back(v);
+            }
 
-        CHECK_EQ(v_res.size(), 10);
-        for (int i = 0; i < 10; ++i)
-        {
-            // check all value are same
-            CHECK(v_res[i] == v_res[0]);
+            CHECK_EQ(v_res.size(), 10);
+            for (int i = 0; i < 10; ++i)
+            {
+                // check all value are same
+                CHECK(v_res[i] == v_res[0]);
+            }
         }
 
         IsReading = false;  // set IsReading = false when finishing verify

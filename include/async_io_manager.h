@@ -125,6 +125,103 @@ public:
                               VarPage page,
                               FilePageId file_page_id) = 0;
 
+    /**
+     * @brief Read consecutive pages of a partition's data stream into one
+     * buffer (separated layout).
+     *
+     * The data stream is the sequence of pages of the partition's value
+     * files. One request is issued for the run of pages inside one value
+     * file; a range that crosses a file boundary is split there. Each page
+     * is verified by its checksum.
+     *
+     * A run whose destination lies in the registered page pool, as the page
+     * a point read reads its data page into does, is a fixed read. Any other
+     * destination is read with a plain request.
+     *
+     * @param tbl_id The partition.
+     * @param position Position in the data stream of the first page.
+     * @param page_cnt Number of pages to read.
+     * @param[out] dst Buffer for @p page_cnt pages, aligned for direct I/O.
+     * @param verify_checksum Whether to verify each page's checksum. Data-page
+     * GC passes false when it scans a file whose unwritten pages it must tell
+     * from data pages by itself.
+     * @return KvError::NoError; KvError::Corrupted if a page fails its
+     * checksum; otherwise the error of the read.
+     */
+    virtual KvError ReadValuePages(const TableIdent &tbl_id,
+                                   FilePageId position,
+                                   uint32_t page_cnt,
+                                   char *dst,
+                                   bool verify_checksum = true)
+    {
+        (void) tbl_id;
+        (void) position;
+        (void) page_cnt;
+        (void) dst;
+        (void) verify_checksum;
+        return KvError::InvalidArgs;
+    }
+
+    /** A run of consecutive pages of a partition's data stream. */
+    struct ValuePageRange
+    {
+        FilePageId position_{0};  ///< Position of the first page.
+        uint32_t page_cnt_{0};    ///< Number of pages.
+    };
+
+    /**
+     * @brief Read several runs of pages of a partition's data stream into
+     * one buffer, with all the requests in flight together (separated
+     * layout). A scan uses it for the data pages its next entries point to.
+     *
+     * The pages of the runs are stored one after the other in @p dst, in the
+     * order of @p ranges. As in ReadValuePages there is one request per run
+     * of pages inside one value file, and every page is verified by its
+     * checksum.
+     *
+     * @param tbl_id The partition.
+     * @param ranges The runs to read.
+     * @param[out] dst Buffer for all the pages, aligned for direct I/O.
+     * @return KvError::NoError; KvError::Corrupted if a page fails its
+     * checksum; otherwise the error of a read.
+     */
+    virtual KvError ReadValueRanges(const TableIdent &tbl_id,
+                                    std::span<const ValuePageRange> ranges,
+                                    char *dst)
+    {
+        // Without a way to issue them together: one run after the other.
+        const uint32_t page_size = options_->data_page_size;
+        for (const ValuePageRange &range : ranges)
+        {
+            KvError err =
+                ReadValuePages(tbl_id, range.position_, range.page_cnt_, dst);
+            if (err != KvError::NoError)
+            {
+                return err;
+            }
+            dst += static_cast<size_t>(range.page_cnt_) * page_size;
+        }
+        return KvError::NoError;
+    }
+
+    /**
+     * @brief Write one page of a partition's data stream (separated layout)
+     * without aggregation. The write is asynchronous, like WritePage.
+     * @param tbl_id The partition.
+     * @param page The page to write; kept alive until the write completes.
+     * @param position Position of the page in the data stream.
+     * @return KvError::NoError if the write was submitted.
+     */
+    virtual KvError WriteValuePage(const TableIdent &tbl_id,
+                                   VarPage page,
+                                   FilePageId position)
+    {
+        (void) tbl_id;
+        (void) page;
+        (void) position;
+        return KvError::InvalidArgs;
+    }
+
     virtual GlobalRegisteredMemory *GetGlobalRegisteredMemory() const
     {
         return nullptr;
@@ -281,6 +378,32 @@ public:
     {
         (void) buffer;
     }
+    /**
+     * @brief Take cloud buffers for the upload states of a write task, all
+     * of them in one step (cloud mode).
+     *
+     * Waits until that many are free and the upload states of the shard
+     * stay within their share of the pool, which is the pool less
+     * KvOptions::CloudBufferReserve. A task that waits here has taken none
+     * of them yet.
+     * @param task The task that waits.
+     * @param[out] buffers One buffer per upload state.
+     */
+    virtual void AcquireUploadStateBuffers(KvTask *task,
+                                           std::span<DirectIoBuffer> buffers)
+    {
+        (void) task;
+        (void) buffers;
+    }
+    /**
+     * @brief Give back a buffer taken with AcquireUploadStateBuffers. It may
+     * have travelled with an upload in the meantime.
+     * @param buffer The buffer.
+     */
+    virtual void ReleaseUploadStateBuffer(DirectIoBuffer buffer)
+    {
+        (void) buffer;
+    }
 
     // Append-mode write buffer pool helpers (default no-op).
     virtual char *AcquireWriteBuffer(uint16_t &buf_index)
@@ -300,6 +423,17 @@ public:
     virtual bool HasWriteBufferPool() const
     {
         return false;
+    }
+    /**
+     * @brief Whether AcquireWriteBuffer would return without waiting.
+     *
+     * A write task that appends to two streams checks this before it asks
+     * for a buffer: it must not wait for one while it holds a buffer it has
+     * not submitted.
+     */
+    virtual bool HasFreeWriteBuffer() const
+    {
+        return true;
     }
     virtual bool WriteBufferUseFixed() const
     {
@@ -504,12 +638,14 @@ public:
     virtual void RollbackBranchFileTail(const TableIdent &tbl_id,
                                         size_t pre_size,
                                         FileId pre_max_file_id,
-                                        FileId pre_max_segment_file_id)
+                                        FileId pre_max_segment_file_id,
+                                        FileId pre_max_value_file_id)
     {
         (void) tbl_id;
         (void) pre_size;
         (void) pre_max_file_id;
         (void) pre_max_segment_file_id;
+        (void) pre_max_value_file_id;
     }
 
     /**
@@ -585,6 +721,21 @@ public:
     KvError WritePage(const TableIdent &tbl_id,
                       VarPage page,
                       FilePageId file_page_id) override;
+    KvError ReadValuePages(const TableIdent &tbl_id,
+                           FilePageId position,
+                           uint32_t page_cnt,
+                           char *dst,
+                           bool verify_checksum = true) override;
+    KvError ReadValueRanges(const TableIdent &tbl_id,
+                            std::span<const ValuePageRange> ranges,
+                            char *dst) override;
+    KvError WriteValuePage(const TableIdent &tbl_id,
+                           VarPage page,
+                           FilePageId position) override;
+    bool HasFreeWriteBuffer() const override
+    {
+        return write_buf_free_ != nullptr;
+    }
 
     KvError ReadSegments(const TableIdent &tbl_id,
                          std::span<const FilePageId> segment_ids,
@@ -652,7 +803,8 @@ public:
     void RollbackBranchFileTail(const TableIdent &tbl_id,
                                 size_t pre_size,
                                 FileId pre_max_file_id,
-                                FileId pre_max_segment_file_id) override;
+                                FileId pre_max_segment_file_id,
+                                FileId pre_max_value_file_id) override;
 
     void SetActiveBranch(std::string_view branch) override
     {
@@ -776,14 +928,13 @@ public:
         static constexpr TypedFileId kDirectory{MaxFileId};
         static constexpr TypedFileId kManifest{MaxFileId - 1};
         // Largest raw FileId that can encode to a non-sentinel TypedFileId.
-        // DataFileKey/SegmentFileKey shift left by 1 (SegmentFileKey also sets
-        // the LSB), so both encodings of any FileId <= kMaxDataFile stay
-        // strictly below kManifest (MaxFileId - 1):
-        //   DataFileKey(kMaxDataFile)    = MaxFileId - 3
-        //   SegmentFileKey(kMaxDataFile) = MaxFileId - 2
-        // SegmentFileKey is the binding constraint (it's the larger of the two
-        // by 1), so this is the largest value for which both hold.
-        static constexpr FileId kMaxDataFile = (MaxFileId >> 1) - 1;
+        // DataFileKey/SegmentFileKey/ValueFileKey shift left by
+        // TypedFileId::kClassBits and put the file class (0, 1 or 2) in the
+        // low bits, so every encoding of any FileId <= kMaxDataFile stays
+        // strictly below kManifest (MaxFileId - 1): the largest is
+        //   (kMaxDataFile << kClassBits) | 3 = MaxFileId - 4.
+        static constexpr FileId kMaxDataFile =
+            (MaxFileId >> TypedFileId::kClassBits) - 1;
 
         static constexpr int FdEmpty = -1;
 
@@ -879,8 +1030,27 @@ public:
                                UserDataType type);
     /**
      * @brief Convert file page id to <file_id, file_offset>
+     * @param file_page_id A position of the mapped stream (data files) or of
+     * the data stream (value files).
+     * @param value_file true when the position is of the data stream: value
+     * files have their own size (KvOptions::value_pages_per_file_shift).
+     * @return The file id and the byte offset in that file.
      */
-    std::pair<FileId, uint32_t> ConvFilePageId(FilePageId file_page_id) const;
+    std::pair<FileId, uint32_t> ConvFilePageId(FilePageId file_page_id,
+                                               bool value_file = false) const;
+    /**
+     * @brief Submit the write of one page at an offset of a data or value
+     * file, opening or creating the file under the active branch and term.
+     * @param tbl_id The partition.
+     * @param file_key Typed id of the file.
+     * @param offset Byte offset of the page in the file.
+     * @param page The page to write; kept alive until the write completes.
+     * @return KvError::NoError if the write was submitted.
+     */
+    KvError WritePageTo(const TableIdent &tbl_id,
+                        TypedFileId file_key,
+                        uint32_t offset,
+                        VarPage page);
     std::pair<FileId, uint32_t> ConvFileSegmentId(
         FilePageId file_segment_id) const;
 
@@ -914,10 +1084,41 @@ public:
     virtual int WriteSnapshot(LruFD::Ref dir_fd,
                               std::string_view name,
                               std::string_view content);
+    /**
+     * @brief Create a data, value or segment file and preallocate it where
+     * it will be appended to (segment files always; data and value files in
+     * append mode): its blocks are reserved and its length is the full file
+     * size from the start. Every new file of these kinds is created here;
+     * OpenOrCreateFD never creates one by opening it.
+     *
+     * Appends then fill space the file already has. Without preallocation
+     * each append extends the file, and for an extending direct write the
+     * kernel (ext4) holds the file's lock until the device has finished, so
+     * a read of that file waits for the write.
+     * @param dir_fd The partition directory; marked dirty.
+     * @param file_id The file to create.
+     * @param branch_name Branch of the file name.
+     * @param term Term of the file name.
+     * @return The file descriptor, or a negative errno.
+     */
     virtual int CreateFile(LruFD::Ref dir_fd,
                            TypedFileId file_id,
                            std::string_view branch_name,
                            uint64_t term);
+    /**
+     * @brief Whether writes to a file are appends into preallocated space
+     * that are handed to io_uring's worker threads (IOSQE_ASYNC).
+     *
+     * io_uring tries such a write on the submitting thread first, and there
+     * the write can wait inside the file system: ext4 journals the file's
+     * timestamp update and waits when that buffer is being committed. On the
+     * shard thread this holds up every request of the shard. A worker thread
+     * may wait. Appends that extend a file were always run by the workers, so
+     * this keeps the threading the store had before files were preallocated.
+     * @param file_id The file written to.
+     * @return true for data and value files in append mode.
+     */
+    bool AppendsToPreallocated(TypedFileId file_id) const;
     virtual int OpenFile(const TableIdent &tbl_id,
                          TypedFileId file_id,
                          uint64_t flags,
@@ -1189,6 +1390,34 @@ public:
         const char *ptr);
 
     /**
+     * @brief Index of the registered slice of the page pool that holds a
+     * range of memory, for a fixed read or write of that range.
+     *
+     * The page pool is registered as consecutive slices of
+     * `1 << slice_shift` bytes, the last one possibly shorter, and slice `i`
+     * is registered buffer `i`. A fixed request must stay inside one
+     * registered buffer, so a range that crosses two slices has no index.
+     * A pure function, so that the lookup can be unit-tested without
+     * standing up a full IouringMgr.
+     *
+     * @param base Start of the registered page pool, or nullptr when the
+     * pool is not registered.
+     * @param slice_shift log2 of the size of a slice.
+     * @param slice_cnt Number of slices.
+     * @param last_slice_size Size of the last slice, in bytes.
+     * @param ptr Start of the range.
+     * @param len Length of the range, in bytes.
+     * @return The buffer index, or UINT16_MAX if the range is empty or not
+     * wholly inside one slice.
+     */
+    static uint16_t LookupPoolBufIndex(const char *base,
+                                       uint8_t slice_shift,
+                                       uint16_t slice_cnt,
+                                       size_t last_slice_size,
+                                       const char *ptr,
+                                       size_t len);
+
+    /**
      * @brief Locate the pinned chunk containing @p ptr and return its
      * bounds + buf_index. See AsyncIoManager::PinnedChunkFor.
      */
@@ -1253,7 +1482,7 @@ public:
         std::unordered_set<TableIdent> &partitions) const override;
     /**
      * @brief Deletes the local copies of a partition's growing files: the last
-     * data file and the last segment file of the manifest this node loaded.
+     * data, segment and value file of the manifest this node loaded.
      *
      * Another node may have appended to them since they were downloaded, under
      * the same names. Call it before a newer manifest is installed for a
@@ -1271,7 +1500,7 @@ public:
      * that tasks that have it open see the new content.
      *
      * @param tbl_id The partition.
-     * @param file_id The data or segment file.
+     * @param file_id The data, segment or value file.
      * @param branch_name The file's branch.
      * @param term The file's term.
      * @param offset Where the content that may be missing starts.
@@ -1354,6 +1583,9 @@ public:
     }
     DirectIoBuffer AcquireCloudBuffer(KvTask *task) override;
     void ReleaseCloudBuffer(DirectIoBuffer buffer) override;
+    void AcquireUploadStateBuffers(KvTask *task,
+                                   std::span<DirectIoBuffer> buffers) override;
+    void ReleaseUploadStateBuffer(DirectIoBuffer buffer) override;
     PrewarmStats &GetPrewarmStats()
     {
         return prewarm_stats_;
@@ -1492,8 +1724,8 @@ private:
                                      uint64_t term,
                                      DirectIoBuffer &buffer);
     /**
-     * @brief Says whether the prewarmer may cache a file: only a data or
-     * segment file that the partition's manifest refers to and that cannot
+     * @brief Says whether the prewarmer may cache a file: only a data, segment
+     * or value file that the partition's manifest refers to and that cannot
      * grow any more.
      *
      * Uses the file ranges of the manifest this node loaded, or, for a
@@ -1745,6 +1977,11 @@ private:
     size_t inflight_cloud_slots_{0};
     WaitingZone cloud_slot_waiting_;
     size_t inflight_cloud_buffers_{0};
+    /**
+     * Of inflight_cloud_buffers_, those taken for upload states of write
+     * tasks and not given back yet (AcquireUploadStateBuffers).
+     */
+    size_t upload_state_buffers_{0};
     WaitingZone cloud_buffer_waiting_;
 
     friend class Prewarmer;

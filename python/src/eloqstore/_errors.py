@@ -20,6 +20,7 @@ STATUS_NAMES = {
     15: "ExpiredTerm",
     16: "OssInsufficientStorage",
     17: "AlreadyExists",
+    18: "UnsupportedFormat",
 }
 
 

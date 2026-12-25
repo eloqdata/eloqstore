@@ -144,7 +144,7 @@ disk has one owner.
   them. Hosting more than one shard needs the filter; `AttachShard` refuses
   a second shard without it. The cached copies of finished files stay and a
   later attach reuses them: a file is only appended to while it is the last
-  data or segment file of its partition. That last file is dropped with the
+  data, segment or value file of its partition. That last file is dropped with the
   manifest (cloud mode), because this node may only have cached it while
   another one, the shard's owner, kept appending to it (doc 07).
 - **`FindLargestTerm(id)`** tells an embedder which term the shard's data was
@@ -234,8 +234,10 @@ state:
 
 - **Persisted-after-first-use options** (the struct marks them explicitly):
   `store_path`, `cloud_store_path`, `data_page_size`, `pages_per_file_shift`,
-  `overflow_pointers`, `data_append_mode`, `enable_compression`, etc. Changing
-  them on an existing store is invalid.
+  `value_pages_per_file_shift` (value files of the separated layout, 8 MiB by
+  default; see `11-kv-separation.md`), `overflow_pointers`,
+  `data_append_mode`, `enable_compression`, etc. Changing them on an existing
+  store is invalid.
 - **Topology**: `num_threads` (shards), `fd_limit`, `io_queue_size`,
   `buffer_pool_size` (index-page cache per shard; data pages share it only if
   `enable_data_page_cache`), `root_meta_cache_size` (global RootMeta LRU).
@@ -246,7 +248,8 @@ state:
   `reserve_space_ratio` (cache budget), `max_cloud_concurrency`,
   `cloud_request_threads`, `allow_reuse_local_caches`, `prewarm_cloud_cache`.
 - **Compaction/GC**: `file_amplify_factor`, `segment_file_amplify_factor`,
-  `num_retained_archives`, `archive_interval_secs`.
+  `max_compact_concurrency` (compaction rounds one shard runs at a time,
+  default 1; doc 04), `num_retained_archives`, `archive_interval_secs`.
 - **Zero-copy / large values** (doc 09): `segment_size`,
   `global_registered_memories` XOR `pinned_memory_chunks`,
   `gc_global_mem_size_per_shard`, `pinned_tail_scratch_slots`,
@@ -260,5 +263,8 @@ state:
 ## Metrics
 
 With `ELOQSTORE_WITH_TXSERVICE` defined, per-shard `metrics::Meter` objects
-record request latency/counters and round durations (`InitializeMetrics`).
-Without it, only the data-page-cache hit/miss counters on `EloqStore` exist.
+record request latency/counters and round durations (`InitializeMetrics`),
+and the counters of the separated layout as `eloqstore_kvsep_*` metrics.
+Without it, `EloqStore` has the data-page-cache hit/miss counters and
+`GetKvSeparationStats()`, a snapshot of the separated layout's counters
+(key-page cache, range reads, both collectors, file GC; doc 11, "Metrics").

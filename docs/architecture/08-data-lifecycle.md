@@ -29,6 +29,9 @@ via their next-links, prefetching up to `prefetch_page_num` leaves per batch
 entry/byte pagination limit; `HasRemaining()` tells the caller to resubmit
 from the last key. Holding the mapping snapshot for the whole scan page keeps
 the view consistent; very large values abort with `LargeValueUnsupported`.
+In a separated partition the leaves are key pages, taken from the page cache,
+and the data pages their entries point to are read ahead a run of entries at
+a time (doc 11, "Scans").
 
 ## Batch write (`BatchWriteTask`)
 
@@ -71,7 +74,10 @@ until the new owner opens the partition.
 All run through the same per-partition write queue, so they serialize with
 user writes. Scheduled via shard pending-sets
 (`AddPendingCompact/TTL/FileGc/LocalGc`) which enqueue the embedded singleton
-requests in each `PendingWriteQueue`.
+requests in each `PendingWriteQueue`. Compaction is limited further: a shard
+runs at most `max_compact_concurrency` internally triggered rounds at a time
+(default 1), and a partition that asks beyond that waits without its request
+being queued, so its writes go on (doc 04).
 
 - **Compaction** (`Compact()`, append mode only): one `MakeCowRoot`; rewrite
   pass over under-utilized data files (live pages re-written to the tail,
@@ -100,7 +106,21 @@ ending at its detach (doc 02, "Data store shards"). Each archive is one
 `GlobalArchiveRequest` for the shard's partitions, bounded by
 `max_archive_tasks`.
 
+For a partition in the separated layout (doc 11), `Compact` first runs
+data-page GC (`DoCompactValueFiles`), which relocates the live entries of
+under-used value files and rewrites their key pages through the leaf merge
+(`BackgroundWrite` is a `BatchWriteTask` for that), then waits for those
+writes before the pass over the data files. That pass takes a cached page
+only through the task's own mapping and only at the selected position, so a
+key page rewritten earlier in the task is never moved in its old version.
+
 ## File garbage collection (`include/file_gc.h`, `src/file_gc.cpp`)
+
+Value files (doc 11) are a third class here: retained while a live mapping
+snapshot or a branch or archive manifest lists them in its live table,
+protected by the in-flight guard from the data stream head's file on, and
+otherwise closed and deleted (`DeleteUnreferencedLocalValueFiles`).
+
 
 Deletes data/segment files no longer referenced by any manifest, archive, or
 in-flight write. Two drivers, same rules:
@@ -146,8 +166,8 @@ is otherwise idle — `NeedPrewarm`/`RunPrewarm` in the work loop).
 It downloads finished files only. Whether a file is finished, the partition's
 manifest tells: the loaded one, or else the newest one in the bucket, read
 once per partition and prewarm round without being cached
-(`CloudStoreMgr::ShouldPrewarm`). A partition's last data and segment files are
-left out, since the shard's owner may still append to them (doc 07), and so
+(`CloudStoreMgr::ShouldPrewarm`). A partition's last data, segment and value
+files are left out, since the shard's owner may still append to them (doc 07), and so
 are manifests: a partition is opened from the newest manifest in the bucket,
 and one cached ahead of time would be used in its place. A partition with a
 single data file gets nothing prewarmed.

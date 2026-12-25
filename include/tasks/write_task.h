@@ -56,16 +56,41 @@ public:
      */
     void WritePageCallback(VarPage page, KvError err);
 
-    UploadState &MutableUploadState()
+    /**
+     * @brief The upload state of one of the task's append streams (cloud
+     * mode): what the task has appended to that stream's tail file since the
+     * file's last upload.
+     * @param value_stream true for the data stream (value files of a
+     * separated partition); false for the mapped stream (data files), whose
+     * state also carries the manifest once the data file is uploaded.
+     * @return The state.
+     */
+    UploadState &MutableUploadState(bool value_stream = false)
     {
-        return upload_state_;
+        return value_stream ? value_upload_state_ : upload_state_;
     }
-    const UploadState &GetUploadState() const
+    /**
+     * @brief Read-only access to an upload state.
+     * @param value_stream As in MutableUploadState.
+     * @return The state.
+     */
+    const UploadState &GetUploadState(bool value_stream = false) const
     {
-        return upload_state_;
+        return value_stream ? value_upload_state_ : upload_state_;
     }
+    /** @brief Clear both upload states and give their buffers back. */
     void ResetUploadState();
-    void EnsureUploadStateBuffer();
+    /**
+     * @brief Clear one upload state and give its buffer back.
+     * @param value_stream As in MutableUploadState.
+     */
+    void ResetUploadState(bool value_stream);
+    /**
+     * @brief Make sure an upload state has its buffer, taking one from the
+     * cloud buffer pool if not. May wait for the pool.
+     * @param value_stream As in MutableUploadState.
+     */
+    void EnsureUploadStateBuffer(bool value_stream = false);
     void AddInflightUploadTask();
     void CompletePendingUploadTask(ObjectStore::UploadTask *task);
     void AddPendingUploadTask(std::unique_ptr<ObjectStore::UploadTask> task)
@@ -159,11 +184,52 @@ protected:
     std::string_view TaskTypeName() const;
     void FreePage(PageId page_id);
 
+    /**
+     * @brief Note that this task rewrote or freed a page of the old mapping.
+     *
+     * The cached copy under the old mapping is reclaimed at commit, by
+     * RecycleSupersededPages(). The exception is a partition that has no
+     * committed root yet, where the old mapping is the task's own: there the
+     * copy is reclaimed right away.
+     *
+     * @param page_id Logical page inside the old mapping's table.
+     */
+    void SupersedeCachedPage(PageId page_id);
+
+    /**
+     * @brief Reclaim the cache slots of the pages this task superseded.
+     *
+     * A page this task rewrote or freed stays cached under the old mapping
+     * snapshot, and that snapshot is the live root until the task commits:
+     * every read in between resolves the page through it. Recycling the
+     * cached copy at the moment it is superseded would send each of those
+     * reads to storage for a page that is still current to them. In the
+     * separated layout that is a leaf miss on the read path for every key
+     * page a batch touches, for the rest of the batch. So the slots are
+     * reclaimed here, once the new root is installed; a page some reader
+     * still pins is left to the LRU.
+     *
+     * @param old_mapping The snapshot the committed root replaced; null when
+     * the partition had none.
+     */
+    void RecycleSupersededPages(MappingSnapshot *old_mapping);
+
     FilePageId ToFilePage(PageId page_id);
 
     TableIdent tbl_ident_;
 
     CowRootMeta cow_meta_;
+    /**
+     * Logical pages of the old mapping this task rewrote or freed, whose
+     * cached copies RecycleSupersededPages() reclaims at commit.
+     */
+    std::vector<PageId> superseded_pages_;
+    /**
+     * Leaves (key pages, in the separated layout) this task object has
+     * written. Never reset: a compaction task takes the difference around
+     * its relocation batch to count the key pages data-page GC rewrote.
+     */
+    uint64_t leaf_pages_written_{0};
     ManifestBuilder wal_builder_;
 
     KvError WritePage(DataPage &&page);
@@ -171,8 +237,41 @@ protected:
     KvError WritePage(MemCachedPage::Handle &page);
     KvError WritePage(MemCachedPage::Handle &page, FilePageId file_page_id);
     KvError WritePage(VarPage page, FilePageId file_page_id);
-    KvError AppendWritePage(VarPage page, FilePageId file_page_id);
+    /**
+     * @brief Append a page to one of the task's two append streams through
+     * that stream's write buffer aggregator.
+     * @param page The page to write.
+     * @param file_page_id Position of the page: in the data files for the
+     * mapped stream, in the value files for the data stream.
+     * @param value_stream true for the data stream of a partition in the
+     * separated layout (value files), false for the mapped stream (data
+     * files).
+     */
+    KvError AppendWritePage(VarPage page,
+                            FilePageId file_page_id,
+                            bool value_stream = false);
+    /// Submit the buffered pages of both append streams.
     void FlushAppendWrites();
+    /**
+     * @brief Submit the buffered pages of one append stream.
+     * @param value_stream Which stream; see AppendWritePage.
+     */
+    void FlushAppendStream(bool value_stream);
+
+    /**
+     * @brief Take the next position of the partition's data stream
+     * (separated layout), and record the branch and term of the value file
+     * it falls in when that file is new.
+     * @return The position taken.
+     */
+    FilePageId AllocateValuePage();
+    /**
+     * @brief Write one page of the data stream. Sets the page checksum.
+     * @param page The page; a data page or a continuation page.
+     * @param position Its position, from AllocateValuePage. Positions must
+     * be written in the order they were allocated.
+     */
+    KvError WriteValuePage(Page page, FilePageId position);
     // Build this task's CoW root and snapshot the branch-file-mapping tail in
     // one step: forwards to PageManager::MakeCowRoot, and on success captures
     // the tail (before any allocation can advance it) so Abort() can roll the
@@ -185,9 +284,34 @@ protected:
     void SnapshotBranchTail();
     KvError WaitPendingUploads();
     KvError ConsumePendingUploadResults();
-    std::pair<FileId, uint32_t> ConvFilePageId(FilePageId file_page_id) const;
+    /**
+     * @brief Split a position into file id and byte offset in that file.
+     * @param file_page_id A position of the mapped stream or the data stream.
+     * @param value_file true for a position of the data stream: value files
+     * have their own size.
+     * @return The file id and the offset.
+     */
+    std::pair<FileId, uint32_t> ConvFilePageId(FilePageId file_page_id,
+                                               bool value_file = false) const;
     virtual DirectIoBuffer AcquireUploadStateBuffer();
     virtual void ReleaseUploadStateBuffer(DirectIoBuffer buffer);
+    /**
+     * @brief Take the upload buffers a separated partition's task needs
+     * before it takes a write buffer (cloud mode).
+     *
+     * The task writes two streams, each with an upload state. It takes the
+     * buffers of both in one step, so that a task waiting for them holds
+     * none, and before its write buffer, so that submitting a write buffer
+     * never waits for the cloud pool. After a seal the sealed file's buffer
+     * travels with the upload, and the task takes a replacement here while
+     * it holds the other stream's buffer; the pool's reserve covers that
+     * wait. A write buffer of the other stream that is not submitted yet is
+     * submitted first: the task never waits for a cloud buffer while it
+     * holds one. Does nothing for a classic partition, which takes its one
+     * buffer at its first write as before.
+     * @param value_stream The stream about to take a write buffer.
+     */
+    void EnsureUploadBuffersBeforeWrite(bool value_stream);
 
     // Segment mapping deltas accumulated during this write task.
     // Format: varint32(page_id) + varint64(encoded_file_page_id) pairs.
@@ -203,6 +327,10 @@ protected:
     // segments land in the same file (the common case in batched writes
     // and compaction rewrites).
     std::optional<FileId> last_seen_segment_file_id_;
+    /// Value file the data stream last appended to, as last_append_file_id_.
+    std::optional<FileId> last_value_append_file_id_;
+    /// Value file whose branch and term were last recorded.
+    std::optional<FileId> last_seen_value_file_id_;
 
     // Pre-task snapshot of this table's BranchFileMapping tail, captured before
     // the first file-id stamp. AllocatePage/AllocateSegment advance the tail's
@@ -220,11 +348,19 @@ protected:
         size_t size_{kNotCaptured};
         FileId max_file_id_{0};
         FileId max_segment_file_id_{0};
+        FileId max_value_file_id_{0};  ///< Tail's value-file maximum.
     };
     BranchTailSnapshot pre_branch_tail_;
 
     WriteBufferAggregator append_aggregator_{0};
+    /// Aggregator of the data stream (value files); separated layout only.
+    WriteBufferAggregator value_aggregator_{0};
     UploadState upload_state_;
+    /**
+     * Upload state of the data stream (value files); used by a separated
+     * partition in cloud mode.
+     */
+    UploadState value_upload_state_;
     uint32_t inflight_upload_tasks_{0};
     WaitingSeat upload_waiting_;
     std::vector<std::unique_ptr<ObjectStore::UploadTask>> pending_upload_tasks_;

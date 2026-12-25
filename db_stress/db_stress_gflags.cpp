@@ -109,6 +109,20 @@ DEFINE_uint32(overflow_pointers,
               16,
               "amount of pointers stored in overflow page");
 DEFINE_bool(data_append_mode, false, "write data in append only mode");
+DEFINE_bool(kv_separation,
+            false,
+            "use the separated layout: values in value files, keys with "
+            "pointers in the tree (requires data_append_mode)");
+DEFINE_uint32(value_pages_per_file_shift,
+              11,
+              "log2 of the pages in a value file (kv_separation)");
+DEFINE_uint32(max_compact_concurrency,
+              1,
+              "compaction rounds one shard runs at a time, 0 means no limit");
+DEFINE_uint32(kv_separation_stats_interval_secs,
+              0,
+              "interval in seconds to log the counters of the separated "
+              "layout; 0 logs them only when the test ends");
 DEFINE_string(cloud_store_path, "", "path to cloud store");
 DEFINE_bool(enable_latency_monitoring,
             false,

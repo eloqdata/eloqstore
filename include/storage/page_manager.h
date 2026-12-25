@@ -107,6 +107,22 @@ public:
      */
     void TryRecycleCachedPage(MemCachedPage *page);
 
+    /**
+     * @brief Replace the committed data stream of a partition, keeping the
+     * shard's two space gauges in step (KvSeparationStats::kValueFileBytes
+     * and kValueLiveBytes): what the old stream counted is taken off and
+     * what the new one counts is added.
+     *
+     * Every change of RootMeta::data_stream_ goes through here: loading a
+     * partition, a commit, a drop, and the eviction of the partition's root.
+     * The gauges therefore cover the partitions whose root is in memory.
+     *
+     * @param[in,out] meta The partition's root.
+     * @param stream The new stream; null for a classic partition, a dropped
+     * one, or a root that is being evicted.
+     */
+    void SetDataStream(RootMeta &meta, std::unique_ptr<DataStream> stream);
+
     // Data-page cache effectiveness counters. Only meaningful when
     // KvOptions::enable_data_page_cache is on; bumped from LoadDataPage and
     // LoadDataPageForUpdate. Index-page cache traffic is not counted here.

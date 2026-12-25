@@ -18,8 +18,21 @@ enum struct PageType : uint8_t
     LeafIndex,
     Data,
     Overflow,
+    /**
+     * @brief A page of a value file that continues the value of an overflow
+     * entry (separated layout). Layout:
+     * `checksum(8B) | type(1B) | head_fp(8B) | value bytes | padding`, where
+     * head_fp is the position of the data page that holds the entry.
+     */
+    Continuation,
     Deleted = 255
 };
+
+/// Offset of head_fp in a continuation page.
+static uint16_t const continuation_head_fp_offset = page_type_offset + 1;
+/// Offset of the value bytes in a continuation page.
+static uint16_t const continuation_payload_offset =
+    continuation_head_fp_offset + sizeof(uint64_t);
 
 PageType TypeOfPage(const char *p);
 void SetPageType(char *p, PageType t);

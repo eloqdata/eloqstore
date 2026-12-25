@@ -17,6 +17,7 @@
 
 #include "error.h"
 #include "kv_options.h"
+#include "kv_separation_stats.h"
 #include "types.h"
 
 #ifdef ELOQSTORE_WITH_TXSERVICE
@@ -1184,9 +1185,9 @@ public:
      * partitions, those KvOptions::partition_filter gives it. The filter must
      * still give the shard those partitions when this runs: detach a shard
      * before reassigning them. In cloud mode the cached copy of each
-     * partition's last data file and last segment file is deleted too, since
-     * the shard's next owner may append to them; the cached copies of all
-     * files before them stay, since those never change. The shard's archive
+     * partition's last data, segment and value file is deleted too, since the
+     * shard's next owner may append to them; the cached copies of all files
+     * before them stay, since those never change. The shard's archive
      * schedule ends first: no new scheduled archive of it starts.
      *
      * A request still on its way to a worker shard when the detach runs, one
@@ -1290,6 +1291,38 @@ public:
     size_t DataCacheHits() const;
     size_t DataCacheMisses() const;
     void ResetDataCacheCounters();
+
+    /**
+     * @brief Counters of the separated layout, summed over all shards: the
+     * key-page cache, the reads of write tasks, range reads of the data
+     * stream, overflow values, both garbage collectors and file GC.
+     *
+     * Callable from any thread while the store runs. The counters start at
+     * zero each time the store starts.
+     * @return The snapshot; all zero when the store is not started.
+     */
+    KvSeparationStats GetKvSeparationStats() const;
+    /**
+     * @brief Counters of the separated layout of one shard.
+     * @param shard_id Index of the shard, below KvOptions::num_threads.
+     * @return The snapshot; all zero for an index that is out of range.
+     */
+    KvSeparationStats GetKvSeparationStats(size_t shard_id) const;
+
+    /**
+     * @brief Number of short key pages merged into their left neighbour and
+     * removed, summed over all shards (separated layout). Shorthand for the
+     * kKeyPagesMerged field of GetKvSeparationStats().
+     * @return The count since the store started.
+     */
+    size_t KeyPagesMerged() const;
+    /**
+     * @brief Number of short key pages that took entries from a long left
+     * neighbour, summed over all shards (separated layout). Shorthand for
+     * the kKeyPagesEvened field of GetKvSeparationStats().
+     * @return The count since the store started.
+     */
+    size_t KeyPagesEvened() const;
 
     /** @return The default data store shard's term (see DefaultDsShard). */
     uint64_t Term() const

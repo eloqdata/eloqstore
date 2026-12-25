@@ -61,7 +61,10 @@ indices live in a separate `successors_` array — never inside the segment
 itself — both to avoid data races with in-flight DMA into popped segments and
 to keep segment cache lines cold (the header comment documents this in
 detail). `GetSegment(yield)` loops `TryGetSegment → evict_func_() → yield()`
-under pressure; `Recycle(ptr, chunk_idx)` returns one segment.
+under pressure; `Recycle(ptr, chunk_idx)` returns one segment. The `yield` a
+store task passes must put the task back on a ready queue
+(`KvTask::YieldToLowPQ`): the bare `KvTask::Yield` only switches to the shard
+loop, and a task that waits with it for a segment is never resumed.
 
 Values travel as `IoStringBuffer` = vector of `IoBufferRef{data_, buf_index_}`
 fragments + logical size:

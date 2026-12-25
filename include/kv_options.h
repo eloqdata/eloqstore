@@ -155,6 +155,23 @@ struct KvOptions
      */
     uint32_t max_write_concurrency = 0;
     /**
+     * @brief Maximum number of compaction rounds one shard runs at a time,
+     * counting the rounds the store starts by itself (a partition's files
+     * exceeded an amplification factor, or its value files are due for
+     * data-page GC).
+     *
+     * A partition that needs a round while its shard is at the limit keeps
+     * accepting writes and gets its round when another one ends, first come
+     * first served. With one round at a time the shard's background I/O goes
+     * to one partition, so that round is short and only that partition's
+     * writes wait for it. 0 means unlimited: every partition that needs a
+     * round starts at once, they share the device, and each holds back its
+     * partition's writes for longer.
+     *
+     * Rounds requested with a CompactRequest are not counted.
+     */
+    uint32_t max_compact_concurrency = 1;
+    /**
      * @brief Number of dedicated threads that process cloud HTTP requests.
      * Each thread runs curl's multi loop and handles a subset of shards.
      */
@@ -369,6 +386,49 @@ struct KvOptions
         return static_cast<size_t>(data_page_size) << pages_per_file_shift;
     }
 
+    /**
+     * @brief Size of a value file of a partition in the separated layout.
+     * @return The size in bytes.
+     */
+    /**
+     * @brief Cloud buffers that the upload states of write tasks never take
+     * (separated layout in cloud mode).
+     *
+     * An upload state keeps its buffer for most of a write task. Downloads
+     * and uploads in flight keep theirs for one request. The reserve is what
+     * is left for the latter, so a write task that holds its upload buffers
+     * and needs a download always gets one.
+     * @return The reserve: a quarter of direct_io_buffer_pool_size, at least
+     * one and at most four; 0 when the pool has no limit or the separated
+     * layout is off.
+     */
+    size_t CloudBufferReserve() const
+    {
+        if (!kv_separation || direct_io_buffer_pool_size == 0)
+        {
+            return 0;
+        }
+        return std::clamp<size_t>(direct_io_buffer_pool_size / 4, 1, 4);
+    }
+
+    size_t ValueFileSize() const
+    {
+        return static_cast<size_t>(data_page_size)
+               << value_pages_per_file_shift;
+    }
+
+    /**
+     * @brief log2 of the pages in a file of the mapped stream (a data file)
+     * or of the data stream (a value file).
+     * @param value_file true for a value file, false for a data file.
+     * @return The shift that splits a position of that stream into file id
+     * and page in file.
+     */
+    uint8_t PagesPerFileShift(bool value_file) const
+    {
+        return value_file ? value_pages_per_file_shift : pages_per_file_shift;
+    }
+
     size_t SegmentFileSize() const
     {
         return static_cast<size_t>(segment_size) << segments_per_file_shift;
@@ -387,6 +447,26 @@ struct KvOptions
     uint8_t pages_per_file_shift = 18;
 
     /**
+     * @brief Amount of pages per value file
+     * (1 << value_pages_per_file_shift) of a partition in the separated
+     * layout (kv_separation). Value files do not share the size of data
+     * files.
+     *
+     * A value file is the unit of data-page GC: space comes back one whole
+     * file at a time, and the partition's writes wait while a file is
+     * collected. In cloud mode it is also the unit of upload. Both want small
+     * files, so the default is 8 MiB with 4 KiB pages. Smaller files mean
+     * more files per partition, each with a descriptor and an entry in the
+     * manifest's live table.
+     *
+     * @note Permanent, like pages_per_file_shift: the position stored for
+     * every value encodes it, so it cannot change once a separated partition
+     * exists. Set it from a size with the value_file_size key of the
+     * [permanent] section.
+     */
+    uint8_t value_pages_per_file_shift = 11;
+
+    /**
      * @brief Amount of pointers stored in overflow page.
      * The maximum can be set to 128 (max_overflow_pointers).
      */
@@ -395,6 +475,22 @@ struct KvOptions
      * @brief Write data file pages in append only mode.
      */
     bool data_append_mode = false;
+    /**
+     * @brief Store keys and values separately (the separated layout).
+     *
+     * A partition created while this is on keeps, in the leaves of its tree,
+     * a pointer for each value, and stores the entries themselves in value
+     * files, in the order they are written. A batch write then decides
+     * everything from the leaves and reads no data page to modify it.
+     *
+     * The layout is fixed when a partition is created and is recorded in its
+     * manifest; turning the option on or off later affects only partitions
+     * created afterwards. Requires data_append_mode. Works for local and
+     * cloud stores; refused with a standby (enable_local_standby). With
+     * cloud storage direct_io_buffer_pool_size must be at least 3 (or 0).
+     * See docs/design/kv_separation.md.
+     */
+    bool kv_separation = false;
     /**
      * @brief Compression is enabled.
      */

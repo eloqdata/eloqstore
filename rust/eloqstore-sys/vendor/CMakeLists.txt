@@ -334,6 +334,7 @@ set(ELOQ_STORE_SOURCES
         src/global_registered_memory.cpp
         src/io_string_buffer.cpp
         src/kill_point.cpp
+        src/kv_separation_stats.cpp
         src/kv_options.cpp
         src/replayer.cpp
         src/storage/cloud_backend.cpp
@@ -346,6 +347,7 @@ set(ELOQ_STORE_SOURCES
         src/storage/page.cpp
         src/storage/page_mapper.cpp
         src/storage/root_meta.cpp
+        src/storage/data_stream.cpp
         src/storage/shard.cpp
         src/standby_service.cpp
         src/checkpoint_push.cpp

@@ -19,7 +19,9 @@
 namespace eloqstore
 {
 BatchWriteTask::BatchWriteTask()
-    : idx_page_builder_(Options()), data_page_builder_(Options())
+    : idx_page_builder_(Options()),
+      data_page_builder_(Options()),
+      value_page_builder_(Options())
 {
     overflow_ptrs_.reserve(Options()->overflow_pointers * 4);
 }
@@ -190,6 +192,11 @@ void BatchWriteTask::Reset(const TableIdent &tbl_id)
     ttl_batch_.clear();
     idx_page_builder_.Reset();
     data_page_builder_.Reset();
+    value_page_builder_.Reset();
+    value_page_open_ = false;
+    value_pointer_.clear();
+    relocating_ = false;
+    merge_short_pages_ = false;
     overflow_ptrs_.clear();
     applying_page_.Clear();
     for (DataPage &page : leaf_triple_)
@@ -299,6 +306,9 @@ KvError BatchWriteTask::ApplyBatch(PageId &root_id,
 {
     do_update_ttl_ = update_ttl;
     assert(!update_ttl || ttl_batch_.empty());
+    // Short key pages are combined with a neighbour. The leaves of the TTL
+    // tree hold no pointers and follow the classic rule.
+    merge_short_pages_ = Separated() && &root_id == &cow_meta_.root_id_;
 
     if (root_id != MaxPageId)
     {
@@ -335,6 +345,9 @@ KvError BatchWriteTask::ApplyBatch(PageId &root_id,
         err = ApplyOnePage(cidx, now_ms);
         CHECK_KV_ERR(err);
     }
+    // The last data page of the batch is written partly filled.
+    err = FinishValuePage();
+    CHECK_KV_ERR(err);
     // Flush all dirty leaf data pages in leaf_triple_.
     assert(TripleElement(2) == nullptr);
     err = ShiftLeafLink();
@@ -464,32 +477,31 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
         [&](auto &&self,
             std::string_view key,
             std::string_view val,
-            bool is_ptr,
+            ValueKind kind,
             uint64_t ts,
-            uint64_t expire_ts,
-            bool large_value = false) -> KvError
+            uint64_t expire_ts) -> KvError
         {
+            if (kind == ValueKind::Pointer && !Separated())
+            {
+                // A classic partition never writes a pointer.
+                LOG(ERROR) << "pointer entry in classic partition "
+                           << tbl_ident_;
+                return KvError::Corrupted;
+            }
             if (expire_ts != 0 && expire_ts <= now_ms)
             {
                 // Skip expired key-value.
-                if (is_ptr)
-                {
-                    err = DelOverflowValue(val);
-                    CHECK_KV_ERR(err);
-                }
-                else if (large_value)
-                {
-                    DelLargeValue(val);
-                }
+                err = RetireValue(kind, val);
+                CHECK_KV_ERR(err);
                 UpdateTTL(expire_ts, key, WriteOp::Delete);
                 return KvError::NoError;
             }
 
             bool success = data_page_builder_.Add(
-                key, val, is_ptr, ts, expire_ts, compression_type, large_value);
+                key, val, kind, ts, expire_ts, compression_type);
             if (!success)
             {
-                if (!is_ptr && !large_value &&
+                if (kind == ValueKind::Normal &&
                     DataPageBuilder::IsOverflowKV(
                         key, val.size(), ts, expire_ts, Options()))
                 {
@@ -497,7 +509,11 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                     // data page. Split it into multiple overflow pages.
                     KvError err = WriteOverflowValue(val);
                     CHECK_KV_ERR(err);
-                    return self(key, overflow_ptrs_, true, ts, expire_ts);
+                    return self(key,
+                                overflow_ptrs_,
+                                ValueKind::Overflow,
+                                ts,
+                                expire_ts);
                 }
 
                 // Finishes the current page.
@@ -508,13 +524,8 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                     {prev_key.data(), prev_key.size()}, key);
                 assert(!prev_key.empty() && prev_key < curr_page_key);
                 data_page_builder_.Reset();
-                success = data_page_builder_.Add(key,
-                                                 val,
-                                                 is_ptr,
-                                                 ts,
-                                                 expire_ts,
-                                                 compression_type,
-                                                 large_value);
+                success = data_page_builder_.Add(
+                    key, val, kind, ts, expire_ts, compression_type);
                 assert(success);
                 page_id = MaxPageId;
             }
@@ -528,8 +539,7 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
         bool add_change_key = false;
         std::string_view base_val = base_page_iter.Value();
         uint64_t base_ts = base_page_iter.Timestamp();
-        bool is_overflow_ptr = false;
-        bool is_large_value = false;
+        ValueKind new_kind = ValueKind::Normal;
 
         change_key = {change_it->key_.data(), change_it->key_.size()};
         std::string_view change_val = {change_it->val_.data(),
@@ -556,25 +566,39 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
             new_key = base_key;
             new_val = base_val;
             new_ts = base_ts;
-            is_overflow_ptr = base_page_iter.IsOverflow();
-            is_large_value = base_page_iter.IsLargeValue();
+            new_kind = base_page_iter.Kind();
             expire_ts = base_page_iter.ExpireTs();
             adv_type = AdvanceType::PageIter;
+        }
+        else if (cmp_ret == 0 && relocating_)
+        {
+            // Data-page GC: the entry keeps everything but its pointer, and
+            // only if it still points at the page GC copied it from.
+            adv_type = AdvanceType::Both;
+            new_key = base_key;
+            new_val = base_val;
+            new_ts = base_ts;
+            new_kind = base_page_iter.Kind();
+            expire_ts = base_page_iter.ExpireTs();
+            ValuePointer base_ptr;
+            ValuePointer new_ptr;
+            if (new_kind == ValueKind::Pointer &&
+                ValuePointer::Decode(base_val, base_ptr) &&
+                base_ptr.position_ == change_it->timestamp_ &&
+                ValuePointer::Decode(change_val, new_ptr))
+            {
+                cow_meta_.data_stream_->RetireLive(base_ptr);
+                cow_meta_.data_stream_->AddLive(new_ptr);
+                new_val = change_val;
+            }
         }
         else if (cmp_ret == 0)
         {
             adv_type = AdvanceType::Both;
             if (change_ts >= base_ts)
             {
-                if (base_page_iter.IsOverflow())
-                {
-                    err = DelOverflowValue(base_val);
-                    CHECK_KV_ERR(err);
-                }
-                else if (base_page_iter.IsLargeValue())
-                {
-                    DelLargeValue(base_val);
-                }
+                err = RetireValue(base_page_iter.Kind(), base_val);
+                CHECK_KV_ERR(err);
                 const uint64_t base_expire = base_page_iter.ExpireTs();
                 expire_ts = change_it->expire_ts_;
                 if (change_it->op_ == WriteOp::Delete)
@@ -611,15 +635,14 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                 new_key = base_key;
                 new_val = base_val;
                 new_ts = base_ts;
-                is_overflow_ptr = base_page_iter.IsOverflow();
-                is_large_value = base_page_iter.IsLargeValue();
+                new_kind = base_page_iter.Kind();
                 expire_ts = base_page_iter.ExpireTs();
             }
         }
         else
         {
             adv_type = AdvanceType::Changes;
-            if (change_it->op_ == WriteOp::Delete ||
+            if (relocating_ || change_it->op_ == WriteOp::Delete ||
                 (change_it->expire_ts_ != 0 && change_it->expire_ts_ <= now_ms))
             {
                 // deleting key not exists.
@@ -646,7 +669,7 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                     err = WriteLargeValue(*change_it);
                     CHECK_KV_ERR(err);
                     new_val = large_value_content_;
-                    is_large_value = true;
+                    new_kind = ValueKind::VeryLarge;
                     compression_type = compression::CompressionType::None;
                 }
                 else if (Options()->enable_compression)
@@ -660,17 +683,25 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                 {
                     compression_type = compression::CompressionType::None;
                 }
+                if (Separated() && new_kind == ValueKind::Normal &&
+                    !new_val.empty())
+                {
+                    // Separated layout: the entry goes to the data stream and
+                    // the leaf keeps a pointer to it. An empty value stays in
+                    // the leaf, and so does a very large value's encoding.
+                    err = AppendValueEntry(
+                        new_key, new_val, new_ts, expire_ts, compression_type);
+                    CHECK_KV_ERR(err);
+                    new_val = value_pointer_;
+                    new_kind = ValueKind::Pointer;
+                    compression_type = compression::CompressionType::None;
+                }
             }
             else
             {
                 compression_type = base_page_iter.CompressionType();
             }
-            err = add_to_page(new_key,
-                              new_val,
-                              is_overflow_ptr,
-                              new_ts,
-                              expire_ts,
-                              is_large_value);
+            err = add_to_page(new_key, new_val, new_kind, new_ts, expire_ts);
             CHECK_KV_ERR(err);
         }
 
@@ -694,18 +725,23 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
         // no change
         std::string_view key = base_page_iter.Key();
         std::string_view val = base_page_iter.Value();
-        bool overflow = base_page_iter.IsOverflow();
-        bool large_val = base_page_iter.IsLargeValue();
+        ValueKind kind = base_page_iter.Kind();
         uint64_t ts = base_page_iter.Timestamp();
         uint64_t expire_ts = base_page_iter.ExpireTs();
         compression_type = base_page_iter.CompressionType();
-        err = add_to_page(key, val, overflow, ts, expire_ts, large_val);
+        err = add_to_page(key, val, kind, ts, expire_ts);
         CHECK_KV_ERR(err);
         AdvanceDataPageIter(base_page_iter, is_base_iter_valid);
     }
 
     while (change_it != change_end_it)
     {
+        if (relocating_)
+        {
+            // The key is gone: its relocated copy is not pointed at.
+            ++change_it;
+            continue;
+        }
         if (change_it->op_ == WriteOp::Upsert &&
             (change_it->expire_ts_ == 0 || change_it->expire_ts_ > now_ms))
         {
@@ -716,7 +752,7 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                                  change_it->val_.size()};
             uint64_t ts = change_it->timestamp_;
             uint64_t expire_ts = change_it->expire_ts_;
-            bool large_val = false;
+            ValueKind kind = ValueKind::Normal;
             UpdateTTL(expire_ts, key, WriteOp::Upsert);
 
             if (change_it->HasLargeValue())
@@ -724,7 +760,7 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                 err = WriteLargeValue(*change_it);
                 CHECK_KV_ERR(err);
                 val = large_value_content_;
-                large_val = true;
+                kind = ValueKind::VeryLarge;
                 compression_type = compression::CompressionType::None;
             }
             else if (Options()->enable_compression)
@@ -738,7 +774,17 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
             {
                 compression_type = compression::CompressionType::None;
             }
-            err = add_to_page(key, val, false, ts, expire_ts, large_val);
+            if (Separated() && kind == ValueKind::Normal && !val.empty())
+            {
+                // Separated layout: see the update case above.
+                err =
+                    AppendValueEntry(key, val, ts, expire_ts, compression_type);
+                CHECK_KV_ERR(err);
+                val = value_pointer_;
+                kind = ValueKind::Pointer;
+                compression_type = compression::CompressionType::None;
+            }
+            err = add_to_page(key, val, kind, ts, expire_ts);
             CHECK_KV_ERR(err);
         }
         else
@@ -763,7 +809,10 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
     }
     else
     {
-        err = FinishDataPage(std::move(curr_page_key), page_id);
+        // A page that still carries the leaf's id is all that is left of the
+        // leaf: the leaf was not split.
+        err = FinishDataPage(
+            std::move(curr_page_key), page_id, page_id != MaxPageId);
         CHECK_KV_ERR(err);
     }
     assert(!TripleElement(1));
@@ -1059,7 +1108,9 @@ KvError BatchWriteTask::FlushIndexPage(MemCachedPage::Handle &idx_page,
     return KvError::NoError;
 }
 
-KvError BatchWriteTask::FinishDataPage(std::string page_key, PageId page_id)
+KvError BatchWriteTask::FinishDataPage(std::string page_key,
+                                       PageId page_id,
+                                       bool whole_leaf)
 {
     const uint16_t cur_page_len = data_page_builder_.CurrentSizeEstimate();
     std::string_view page_view = data_page_builder_.Finish();
@@ -1107,10 +1158,173 @@ KvError BatchWriteTask::FinishDataPage(std::string page_key, PageId page_id)
     {
         DataPage new_page(page_id);
         memcpy(new_page.PagePtr(), page_view.data(), page_view.size());
+        if (whole_leaf && merge_short_pages_ &&
+            cur_page_len < (Options()->data_page_size >> 2))
+        {
+            bool removed = false;
+            KvError err = CombineWithLeftPage(new_page, page_key, removed);
+            CHECK_KV_ERR(err);
+            if (removed)
+            {
+                // The entries are in the left neighbour, which stays in
+                // leaf_triple_[0] for the pages that follow.
+                return KvError::NoError;
+            }
+        }
         // This is an existing data page with updated content.
         LeafLinkUpdate(std::move(new_page));
     }
     return ShiftLeafLink();
+}
+
+KvError BatchWriteTask::CombineWithLeftPage(DataPage &page,
+                                            const std::string &page_key,
+                                            bool &removed)
+{
+    removed = false;
+    const PageId left_id = applying_page_.PrevPageId();
+    if (page_key.empty() || left_id == MaxPageId)
+    {
+        // The first child of its index page: its left neighbour, if it has
+        // one, is under another index page.
+        return KvError::NoError;
+    }
+
+    // The left neighbour is in leaf_triple_[0] if the batch has touched it.
+    // If not, look at it in the cache first: it is taken into leaf_triple_,
+    // and so rewritten, only when it is going to change.
+    const bool held = TripleElement(0) != nullptr;
+    DataPage cached;
+    const DataPage *left = TripleElement(0);
+    if (!held)
+    {
+        auto [loaded, err] = LoadDataPage(left_id);
+        CHECK_KV_ERR(err);
+        cached = std::move(loaded);
+        left = &cached;
+    }
+    assert(left->GetPageId() == left_id);
+
+    const uint16_t page_size = Options()->data_page_size;
+    const uint16_t one_quarter = page_size >> 2;
+    const uint16_t three_quarter = page_size - one_quarter;
+    const uint16_t cur_len = page.ContentLength();
+    const uint16_t left_len = left->ContentLength();
+    // One page with the regions of both has one header and one region count
+    // less than the two pages.
+    const size_t merged_len = size_t(left_len) + cur_len -
+                              DataPageBuilder::HeaderSize() - sizeof(uint16_t);
+    const bool merge = merged_len <= three_quarter;
+    const bool even_out =
+        !merge && left_len > three_quarter && left->RestartNum() > 1;
+    if (!merge && !even_out)
+    {
+        return KvError::NoError;
+    }
+
+    // Same parent only. Every key under the index page on top of the stack
+    // is at or above that page's left bound, and every key under an earlier
+    // index page is below it. The page not being the first child is not
+    // enough: the batch may have removed all the children before it.
+    const std::string_view parent_bound = LeftBound(false);
+    if (!parent_bound.empty())
+    {
+        DataPageIter left_iter(left, Options());
+        if (!left_iter.Next() ||
+            Comp()->Compare(left_iter.Key(), parent_bound) < 0)
+        {
+            return KvError::NoError;
+        }
+    }
+
+    cached.Clear();
+    KvError err = LoadTripleElement(0, left_id);
+    CHECK_KV_ERR(err);
+    DataPage &left_page = leaf_triple_[0];
+    assert(left_page.ContentLength() == left_len);
+    std::vector<IndexOp> &changes = stack_.back()->changes_;
+
+    if (merge)
+    {
+        // The left neighbour takes the regions of both pages.
+        Page merged(true);
+        FastPageBuilder builder(Options());
+        builder.Reset(merged.Ptr(), PageType::Data);
+        PageRegionIter iter({left_page.PagePtr(), left_len});
+        for (; iter.Valid(); iter.Next())
+        {
+            [[maybe_unused]] bool ok = builder.AddRegion(iter.Region());
+            assert(ok);
+        }
+        for (iter.Reset({page.PagePtr(), cur_len}); iter.Valid(); iter.Next())
+        {
+            [[maybe_unused]] bool ok = builder.AddRegion(iter.Region());
+            assert(ok);
+        }
+        builder.Finish();
+        const PageId left_prev = left_page.PrevPageId();
+        const PageId left_next = left_page.NextPageId();
+        left_page.SetPage(std::move(merged));
+        left_page.SetPrevPageId(left_prev);
+        left_page.SetNextPageId(left_next);
+        assert(left_page.ContentLength() == merged_len);
+
+        // The leaf leaves the tree the way a leaf with no entries does.
+        err = LeafLinkDelete();
+        CHECK_KV_ERR(err);
+        FreePage(page.GetPageId());
+        assert(changes.empty() ||
+               Comp()->Compare(changes.back().key_, page_key) < 0);
+        changes.emplace_back(page_key, page.GetPageId(), WriteOp::Delete);
+        removed = true;
+        shard->KvSepCounters().Add(KvSeparationStats::kKeyPagesMerged);
+        return KvError::NoError;
+    }
+
+    // Even the two pages out, as after a split that leaves a short last
+    // page.
+    Page evened = Redistribute(left_page, {page.PagePtr(), page_size});
+    if (left_page.ContentLength() == left_len)
+    {
+        // No region of the left neighbour could move.
+        if (!held)
+        {
+            leaf_triple_[0].Clear();
+        }
+        return KvError::NoError;
+    }
+    page.SetPage(std::move(evened));
+    // The page's new separator: the shortest key above the last entry left
+    // in the left neighbour and not above the page's first entry.
+    DataPageIter left_iter(&left_page, Options());
+    while (left_iter.HasNext())
+    {
+        left_iter.Next();
+    }
+    DataPageIter iter(&page, Options());
+    [[maybe_unused]] bool has_entry = iter.Next();
+    assert(has_entry);
+    std::string new_key(
+        Comp()->FindShortestSeparator(left_iter.Key(), iter.Key()));
+    assert(Comp()->Compare(new_key, page_key) < 0);
+    // The page's separator in the parent is replaced. The new one sorts
+    // below the old one, and also below the separators of the pages between
+    // the two that the batch removed, whose deletions are already queued:
+    // it goes in before them to keep the changes in key order.
+    auto pos = changes.end();
+    while (pos != changes.begin() &&
+           Comp()->Compare(new_key, std::prev(pos)->key_) < 0)
+    {
+        assert(std::prev(pos)->op_ == WriteOp::Delete);
+        --pos;
+    }
+    assert(pos == changes.begin() ||
+           Comp()->Compare(std::prev(pos)->key_, new_key) < 0);
+    changes.insert(
+        pos, IndexOp{std::move(new_key), page.GetPageId(), WriteOp::Upsert});
+    changes.emplace_back(page_key, page.GetPageId(), WriteOp::Delete);
+    shard->KvSepCounters().Add(KvSeparationStats::kKeyPagesEvened);
+    return KvError::NoError;
 }
 
 Page BatchWriteTask::Redistribute(DataPage &prev_page,
@@ -1343,15 +1557,8 @@ KvError BatchWriteTask::DeleteDataPage(PageId page_id, bool update_prev)
     DataPageIter iter(&page, Options());
     while (iter.Next())
     {
-        if (iter.IsOverflow())
-        {
-            err = DelOverflowValue(iter.Value());
-            CHECK_KV_ERR(err);
-        }
-        else if (iter.IsLargeValue())
-        {
-            DelLargeValue(iter.Value());
-        }
+        err = RetireValue(iter.Kind(), iter.Value());
+        CHECK_KV_ERR(err);
         uint64_t expire_ts = iter.ExpireTs();
         UpdateTTL(expire_ts, iter.Key(), WriteOp::Delete);
     }
@@ -1439,6 +1646,173 @@ KvError BatchWriteTask::WriteOverflowValue(std::string_view value)
         }
         assert(i == pointers.size());
     }
+    return KvError::NoError;
+}
+
+KvError BatchWriteTask::RetireValue(ValueKind kind, std::string_view value)
+{
+    switch (kind)
+    {
+    case ValueKind::Normal:
+        return KvError::NoError;
+    case ValueKind::Overflow:
+        return DelOverflowValue(value);
+    case ValueKind::VeryLarge:
+        DelLargeValue(value);
+        return KvError::NoError;
+    case ValueKind::Pointer:
+    {
+        DataStream *stream = cow_meta_.data_stream_.get();
+        ValuePointer ptr;
+        if (stream == nullptr || !ValuePointer::Decode(value, ptr))
+        {
+            LOG(ERROR) << "bad pointer entry in " << tbl_ident_
+                       << (stream == nullptr ? " (classic partition)" : "");
+            return KvError::Corrupted;
+        }
+        stream->RetireLive(ptr);
+        return KvError::NoError;
+    }
+    }
+    return KvError::Corrupted;
+}
+
+void BatchWriteTask::CountOverflowValue(FilePageId head_position,
+                                        uint64_t continuation_pages)
+{
+    const DataStream *stream = cow_meta_.data_stream_.get();
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::kOverflowValuesWritten);
+    counters.Add(KvSeparationStats::kOverflowContinuationPages,
+                 continuation_pages);
+    if (stream->FileOf(head_position) !=
+        stream->FileOf(head_position + continuation_pages))
+    {
+        counters.Add(KvSeparationStats::kOverflowValuesCrossingFile);
+    }
+}
+
+KvError BatchWriteTask::FinishValuePage()
+{
+    if (!value_page_open_)
+    {
+        return KvError::NoError;
+    }
+    value_page_open_ = false;
+    std::string_view view = value_page_builder_.Finish();
+    Page page(true);
+    std::memcpy(page.Ptr(), view.data(), view.size());
+    // Data pages of value files are not linked to each other.
+    EncodeFixed32(page.Ptr() + DataPage::prev_page_offset, MaxPageId);
+    EncodeFixed32(page.Ptr() + DataPage::next_page_offset, MaxPageId);
+    KvError err = WriteValuePage(std::move(page), value_page_pos_);
+    value_page_builder_.Reset();
+    return err;
+}
+
+KvError BatchWriteTask::AppendValueEntry(
+    std::string_view key,
+    std::string_view value,
+    uint64_t ts,
+    uint64_t expire_ts,
+    compression::CompressionType compression_kind)
+{
+    assert(Separated() && !value.empty());
+    const KvOptions *opts = Options();
+    const uint32_t page_size = opts->data_page_size;
+    ValuePointer ptr;
+    bool appended = false;
+
+    // At most two rounds: when the entry (or the head of an overflow entry)
+    // does not fit in the open page, the page is written and the entry
+    // starts the next one, where it always fits.
+    for (int round = 0; round < 2 && !appended; ++round)
+    {
+        if (!value_page_open_)
+        {
+            // The page's position is the next position of the data stream.
+            // Nothing else is appended to the stream while the page is open,
+            // so the pointer can name the position before the page is
+            // written.
+            value_page_builder_.Reset();
+            value_page_pos_ = AllocateValuePage();
+            value_page_open_ = true;
+        }
+
+        const size_t size_before = value_page_builder_.CurrentSizeEstimate();
+        if (value_page_builder_.Add(
+                key, value, ValueKind::Normal, ts, expire_ts, compression_kind))
+        {
+            ptr.position_ = value_page_pos_;
+            ptr.entry_size_ =
+                value_page_builder_.CurrentSizeEstimate() - size_before;
+            appended = true;
+            break;
+        }
+
+        if (DataPageBuilder::IsOverflowKV(
+                key, value.size(), ts, expire_ts, opts))
+        {
+            // The value does not fit in a page. Its entry is the last entry
+            // of the open page, with as much of the value as the page has
+            // room for; the rest follows in continuation pages.
+            size_t head_size = 0;
+            const size_t placed =
+                value_page_builder_.AddOverflowHead(key,
+                                                    value.size(),
+                                                    value,
+                                                    ts,
+                                                    expire_ts,
+                                                    compression_kind,
+                                                    head_size);
+            if (placed > 0)
+            {
+                const FilePageId head_pos = value_page_pos_;
+                KvError err = FinishValuePage();
+                CHECK_KV_ERR(err);
+
+                const size_t payload_cap =
+                    page_size - continuation_payload_offset;
+                uint64_t continuation_pages = 0;
+                size_t offset = placed;
+                while (offset < value.size())
+                {
+                    Page page(true);
+                    char *p = page.Ptr();
+                    std::memset(p, 0, page_size);
+                    SetPageType(p, PageType::Continuation);
+                    EncodeFixed64(p + continuation_head_fp_offset, head_pos);
+                    const size_t len =
+                        std::min(payload_cap, value.size() - offset);
+                    std::memcpy(p + continuation_payload_offset,
+                                value.data() + offset,
+                                len);
+                    // The stream is written strictly in order: these pages
+                    // take the positions right after the entry's page.
+                    const FilePageId pos = AllocateValuePage();
+                    assert(pos == head_pos + continuation_pages + 1);
+                    err = WriteValuePage(std::move(page), pos);
+                    CHECK_KV_ERR(err);
+                    offset += len;
+                    ++continuation_pages;
+                }
+                ptr.position_ = head_pos;
+                ptr.entry_size_ = head_size + continuation_pages * page_size;
+                CountOverflowValue(head_pos, continuation_pages);
+                appended = true;
+                break;
+            }
+        }
+
+        // No room in the open page: write it and start the next one.
+        KvError err = FinishValuePage();
+        CHECK_KV_ERR(err);
+    }
+    CHECK(appended) << "entry does not fit in an empty data page";
+
+    cow_meta_.data_stream_->AddLive(ptr);
+    value_pointer_.clear();
+    ptr.AppendTo(value_pointer_);
     return KvError::NoError;
 }
 
@@ -1870,6 +2244,12 @@ KvError BatchWriteTask::Truncate(std::string_view trunc_pos)
 
             FreePage(page_id);
         }
+        if (cow_meta_.data_stream_ != nullptr)
+        {
+            // Separated layout: with every key page gone, no entry of the
+            // data stream is live any more. No key page is read for this.
+            cow_meta_.data_stream_->RetireAll();
+        }
 
         cow_meta_.root_id_ = MaxPageId;
         cow_meta_.ttl_root_id_ = MaxPageId;
@@ -1914,6 +2294,7 @@ KvError BatchWriteTask::Drop()
         meta.manifest_size_ = 0;
         meta.next_expire_ts_ = 0;
         meta.mapper_.reset();
+        shard->IndexManager()->SetDataStream(meta, nullptr);
         meta.mapping_snapshots_.clear();
         meta.compression_.reset();
         root_meta_mgr->UpdateBytes(entry, 0);
@@ -1949,29 +2330,26 @@ std::pair<bool, KvError> BatchWriteTask::TruncateDataPage(
             has_trunc_tail = true;
             break;
         }
+        if (iter.Kind() == ValueKind::Pointer && !Separated())
+        {
+            // A classic partition never writes a pointer.
+            return {true, KvError::Corrupted};
+        }
         data_page_builder_.Add(iter.Key(),
                                iter.Value(),
-                               iter.IsOverflow(),
+                               iter.Kind(),
                                iter.Timestamp(),
                                iter.ExpireTs(),
-                               iter.CompressionType(),
-                               iter.IsLargeValue());
+                               iter.CompressionType());
     }
     if (has_trunc_tail)
     {
         do
         {
-            if (iter.IsOverflow())
+            err = RetireValue(iter.Kind(), iter.Value());
+            if (err != KvError::NoError)
             {
-                err = DelOverflowValue(iter.Value());
-                if (err != KvError::NoError)
-                {
-                    return {true, err};
-                }
-            }
-            else if (iter.IsLargeValue())
-            {
-                DelLargeValue(iter.Value());
+                return {true, err};
             }
             uint64_t expire_ts = iter.ExpireTs();
             UpdateTTL(expire_ts, iter.Key(), WriteOp::Delete);

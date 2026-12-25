@@ -168,3 +168,50 @@ TEST_CASE("LookupPinnedChunk skips gaps between chunks", "[pinned-lookup]")
     REQUIRE(in1.has_value());
     REQUIRE(in1->buf_index == 1);
 }
+
+TEST_CASE("LookupPoolBufIndex finds the page-pool slice that holds a range",
+          "[pinned-lookup]")
+{
+    // A pool registered as three slices of 64 KiB, the last one 16 KiB
+    // long. The pointers are never dereferenced.
+    const char *const base = reinterpret_cast<const char *>(0x100000);
+    constexpr uint8_t kShift = 16;
+    constexpr size_t kSlice = size_t{1} << kShift;
+    constexpr uint16_t kSlices = 3;
+    constexpr size_t kLast = 16384;
+    constexpr size_t kPage = 4096;
+    constexpr uint16_t kNone = std::numeric_limits<uint16_t>::max();
+    auto lookup = [&](const char *ptr, size_t len)
+    {
+        return eloqstore::IouringMgr::LookupPoolBufIndex(
+            base, kShift, kSlices, kLast, ptr, len);
+    };
+
+    // A page at the start, at the end and in the middle of each slice.
+    REQUIRE(lookup(base, kPage) == 0);
+    REQUIRE(lookup(base + kSlice - kPage, kPage) == 0);
+    REQUIRE(lookup(base + kSlice, kPage) == 1);
+    REQUIRE(lookup(base + kSlice + 5 * kPage, kPage) == 1);
+    REQUIRE(lookup(base + 2 * kSlice, kPage) == 2);
+    REQUIRE(lookup(base + 2 * kSlice + kLast - kPage, kPage) == 2);
+    // A range may fill a slice.
+    REQUIRE(lookup(base + kSlice, kSlice) == 1);
+    REQUIRE(lookup(base + 2 * kSlice, kLast) == 2);
+
+    // A fixed request stays inside one registered buffer: a range over two
+    // slices has no index.
+    REQUIRE(lookup(base + kSlice - kPage, 2 * kPage) == kNone);
+    REQUIRE(lookup(base, kSlice + 1) == kNone);
+    // Outside the pool, wholly or in part.
+    REQUIRE(lookup(base - kPage, kPage) == kNone);
+    REQUIRE(lookup(base - 1, kPage) == kNone);
+    REQUIRE(lookup(base + 2 * kSlice + kLast, kPage) == kNone);
+    REQUIRE(lookup(base + 2 * kSlice + kLast - kPage, 2 * kPage) == kNone);
+    REQUIRE(lookup(base + 3 * kSlice, kPage) == kNone);
+    // An empty range, and a pool that is not registered.
+    REQUIRE(lookup(base, 0) == kNone);
+    REQUIRE(eloqstore::IouringMgr::LookupPoolBufIndex(
+                nullptr, kShift, kSlices, kLast, base, kPage) == kNone);
+    REQUIRE(eloqstore::IouringMgr::LookupPoolBufIndex(
+                base, kShift, 0, 0, base, kPage) == kNone);
+}

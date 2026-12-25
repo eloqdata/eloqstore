@@ -35,7 +35,7 @@ changes read/write classification** — keep all read-only types before
 
 | Category | Requests | Notes |
 |----------|----------|-------|
-| Point/range reads | `ReadRequest`, `FloorRequest`, `ScanRequest` | `ReadRequest.large_value_dest_` variant selects metadata-only / zero-copy IoStringBuffer / pinned-memory destination (doc 09). `ScanRequest` is iterative: `HasRemaining()` ⇒ resubmit with begin = previous end; pagination via `SetPagination`; prefetch clamped to `max_read_pages_batch`. Scans reject very-large values with `LargeValueUnsupported`. |
+| Point/range reads | `ReadRequest`, `FloorRequest`, `ScanRequest` | `ReadRequest.large_value_dest_` variant selects metadata-only / zero-copy IoStringBuffer / pinned-memory destination (doc 09). `ScanRequest` is iterative: `HasRemaining()` ⇒ resubmit with begin = previous end; pagination via `SetPagination`; prefetch clamped to `max_read_pages_batch`. Scans reject very-large values with `LargeValueUnsupported`. In a partition in the separated layout these reads resolve a pointer per value from the value files (doc 11). |
 | Remote listing | `ListObjectRequest`, `ListStandbyPartitionRequest` | Synchronous helpers bridging to cloud/standby services; `ListObjectRequest` paginates via continuation tokens. |
 | Partition-scoped writes (`WriteRequest` subclasses) | `BatchWriteRequest`, `ReopenRequest`, `TruncateRequest`, `DropRequest`, `ArchiveRequest`, `CompactRequest`, `FileGcRequest`, `LocalGcRequest`, `CleanExpiredRequest`, `CreateBranchRequest`, `DeleteBranchRequest` | Serialized per partition through the shard's pending-write queue (doc 04). `FileGcRequest` selects cloud or local GC from the store mode; `LocalGcRequest` never deletes remote state. `WriteRequest::next_` is an intrusive link used both by that queue and by callers managing free lists. |
 | Store-level fanout | `DropTableRequest`, `GlobalArchiveRequest`, `GlobalReopenRequest`, `GlobalListArchiveTagsRequest`, `GlobalCreateBranchRequest` | Handled in `EloqStore::SendRequest` *before* shard dispatch: they discover the affected partitions, materialize per-partition subrequests, fan them out (throttled by `max_global_request_batch` / `max_archive_tasks`), keep the first error, and complete when all subrequests do. |
@@ -59,7 +59,9 @@ Semantics worth knowing:
   `Action`) a tagged manifest archive; `GlobalArchiveRequest::ResultArchive()`
   returns the generated archive name. With `SetCollectFiles` the request also
   lists the data and segment files the archive refers to
-  (`ArchiveRequest::Files()`), and which of them are full.
+  (`ArchiveRequest::Files()`), and which of them are full. It fails with
+  `UnsupportedFormat` for a partition in the separated layout (doc 11), whose
+  value files it does not list.
 - `GlobalArchiveRequest` and `GlobalReopenRequest` work on all partitions of
   the data store shard, or only on those named with `SetPartitions`.
 - **`GlobalCreateBranchRequest`** — forks every owned partition onto a new

@@ -32,6 +32,7 @@ extern "C"
         CEloqStoreStatus_ExpiredTerm,
         CEloqStoreStatus_OssInsufficientStorage,
         CEloqStoreStatus_AlreadyExists,
+        CEloqStoreStatus_UnsupportedFormat,
     } CEloqStoreStatus;
 
     // ============================================================
@@ -143,6 +144,33 @@ extern "C"
                                                 uint8_t n);
     void CEloqStore_Options_SetDataAppendMode(CEloqStoreHandle opts,
                                               bool enable);
+    /**
+     * @brief Store the partitions created from now on in the separated
+     * layout: keys in key pages, values in value files (KvOptions::
+     * kv_separation). Needs data append mode; works for local and cloud
+     * stores, not with a standby.
+     * @param opts The options handle.
+     * @param enable Whether new partitions use the separated layout.
+     */
+    void CEloqStore_Options_SetKvSeparation(CEloqStoreHandle opts, bool enable);
+    /**
+     * @brief Set the size of value files as a number of pages, 1 << shift
+     * (KvOptions::value_pages_per_file_shift; 11, that is 8 MiB with 4 KiB
+     * pages, by default). Permanent: it must not change for an existing
+     * store.
+     * @param opts The options handle.
+     * @param shift Log2 of the pages per value file.
+     */
+    void CEloqStore_Options_SetValuePagesPerFileShift(CEloqStoreHandle opts,
+                                                      uint8_t shift);
+    /**
+     * @brief Set how many compaction rounds one shard runs at a time
+     * (KvOptions::max_compact_concurrency; 1 by default, 0 for no limit).
+     * @param opts The options handle.
+     * @param rounds The limit.
+     */
+    void CEloqStore_Options_SetMaxCompactConcurrency(CEloqStoreHandle opts,
+                                                     uint32_t rounds);
     void CEloqStore_Options_SetEnableCompression(CEloqStoreHandle opts,
                                                  bool enable);
 

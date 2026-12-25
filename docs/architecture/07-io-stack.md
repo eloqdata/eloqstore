@@ -37,13 +37,35 @@ Responsibilities:
 
 - **Page I/O** — `ReadPage`/`ReadPages` (batched, into pool buffers, fixed
   reads when the buffer is registered), `WritePage`. `ConvFilePageId` splits a
-  `FilePageId` into `(file_id, offset)` by `pages_per_file_shift`.
+  `FilePageId` into `(file_id, offset)` by `pages_per_file_shift`, or by
+  `value_pages_per_file_shift` when told the position belongs to the data
+  stream of a separated partition (value files have their own size).
 - **FD cache** — `LruFD` per (partition, `TypedFileId`), doubly-linked LRU
   bounded by the shard's fd budget; `EvictFD` closes idle descriptors.
   Open/close exclusion per FD via a coroutine `Mutex`. Data files open with
   `O_DIRECT`. Directory FDs and the manifest FD are cached under sentinel
   TypedFileIds. `LruFD::Ref` is the RAII reference; eviction skips referenced
   FDs.
+- **File creation and preallocation** — a data, value or segment file is
+  created only by `CreateFile`: `OpenOrCreateFD` opens these files without
+  `O_CREAT` and falls back to `CreateFile` on `ENOENT` (in cloud mode
+  `OpenFile` answers `ENOENT` for a new file without asking the object
+  store). `CreateFile` preallocates the file with `fallocate`, to the full
+  file size: segment files always, data and value files in append mode. An
+  append then fills space the file already has. An append that extends a
+  file is an extending direct write, for which ext4 holds the file's lock
+  until the device has finished, and a read of the same file waits behind it
+  (measured by stalling writes only, for 0.5 s: reads of files being appended
+  took up to 435 ms without preallocation, and none waited with it).
+- **Appends go to io_uring's workers** — writes to data and value files in
+  append mode carry `IOSQE_ASYNC` (`AppendsToPreallocated`). io_uring tries a
+  write into preallocated space on the submitting thread, and there it can
+  wait inside the file system: ext4 journals the file's timestamp update and
+  waits while that buffer is being committed, which on the shard thread
+  holds up every request of the shard (measured: 100 loop passes of 2 to
+  30 ms in 65 s; with the workers, none). Extending appends were always run
+  by the workers, so the threading is what it was. Segment writes are not
+  changed.
 - **Manifest ops** — `AppendManifest`, `SwitchManifest` (write temp +
   rename), `GetManifest` (buffered reader), archive/branch-manifest
   create/delete, `DropManifest`.
@@ -61,6 +83,20 @@ Responsibilities:
 - `ReadSegments`/`WriteSegments` — batched fixed I/O on segment files
   (doc 09).
 
+**Value files.** A partition in the separated layout (doc 11) has a third
+file class next to data and segment files: value files,
+`value_<id>_<branch>_<term>`, with their own id sequence. `TypedFileId`
+carries the class in its two low bits (`DataFileKey`, `SegmentFileKey`,
+`ValueFileKey`), `TypedFileName` turns a typed id into the on-disk name, and
+`BranchFileRange::max_value_file_id_` resolves a value file to its branch and
+term. `ReadValuePages` reads consecutive pages of the value files into one
+buffer, one request per run inside a file; `ReadValueRanges` reads several
+such runs with all requests in flight together (scans read data pages ahead
+with it); `WriteValuePage` and `SubmitMergedWrite` with a `ValueFileKey`
+write them. In cloud mode they are uploaded, downloaded, cached and collected
+like data files (doc 11, "Cloud mode"). Standby replication of value files is
+not implemented yet, and `kv_separation` is refused with a standby.
+
 ## CloudStoreMgr (cloud overlay)
 
 Local disk = bounded LRU cache of cloud objects; object store = durable copy.
@@ -76,7 +112,7 @@ Local disk = bounded LRU cache of cloud objects; object store = durable copy.
   triggers `DownloadFile` into the cache and retries; `GetManifest` can fetch
   the manifest object; `RefreshManifest(tag)` pulls a newer/archived manifest
   before replay (used by reopen and auto-reopen, doc 03).
-- **The growing file**: a partition's last data file and last segment file are
+- **The growing file**: a partition's last data, segment and value file are
   appended to, and uploaded again under the same name, until the next file
   starts; the files before them never change. A node that caches files of a
   partition it does not own (a standby of the shard's owner) can therefore
@@ -96,8 +132,8 @@ Local disk = bounded LRU cache of cloud objects; object store = durable copy.
   `RestoreLocalCacheState()` walks partition dirs at Init, re-registers
   reusable files into the LRU (removing `*.tmp` strays and empty dirs) so a
   restart doesn't re-download the working set. It removes the manifests and,
-  of every branch and term, the last data file and the last segment file:
-  those may have been cached while they still grew.
+  of every branch and term, the last data, segment and value file: those may
+  have been cached while they still grew.
 - **Concurrency limits**: cloud ops take a slot (`AcquireCloudSlot`,
   `max_cloud_concurrency`) and a pooled `DirectIoBuffer`
   (`AcquireCloudBuffer`); both park the coroutine when exhausted.
@@ -197,3 +233,5 @@ the copies' directories, and the next `PrepareCopy` deletes them.
 `include/direct_io_buffer.h`: page-aligned, size-reserved buffers used for
 non-page I/O (uploads, downloads, manifest snapshots, GC file reads), pooled
 per shard (`direct_io_buffer_pool_size`, `non_page_io_batch_size` batching).
+With `kv_separation` on, the upload states of write tasks leave a reserve of
+the pool to downloads and uploads in flight (doc 11, "Cloud mode").

@@ -89,13 +89,24 @@ std::pair<DataPage, KvError> LoadDataPageStorage(const TableIdent &tbl_id,
 // taken: callers that need to mutate the page buffer must use
 // LoadDataPageForUpdate() instead.
 std::pair<DataPage, KvError> LoadDataPage(MappingSnapshot *mapping,
-                                          PageId page_id);
+                                          PageId page_id,
+                                          bool use_cache);
+/**
+ * @brief Whether the leaves of a partition go through the page cache.
+ * @param separated Whether the partition is in the separated layout. Its
+ * leaves are key pages, which are always cached, whatever
+ * KvOptions::enable_data_page_cache says: a batch write decides everything
+ * from them.
+ * @return true if LoadDataPage and LoadDataPageForUpdate should use the cache.
+ */
+bool UseLeafCache(bool separated);
 // Read a data page into a fresh, owned buffer that the caller may mutate.
 // Equivalent to LoadDataPageStorage() when the cache is off; on a cache hit,
 // copies the cached content out so the caller still owns a private buffer
 // without re-reading from storage.
 std::pair<DataPage, KvError> LoadDataPageForUpdate(MappingSnapshot *mapping,
-                                                   PageId page_id);
+                                                   PageId page_id,
+                                                   bool use_cache);
 std::pair<OverflowPage, KvError> LoadOverflowPage(const TableIdent &tbl_id,
                                                   PageId page_id,
                                                   FilePageId file_page_id);
@@ -128,7 +139,10 @@ class GlobalRegisteredMemory;
  * @param large_value Output IoStringBuffer to receive the segments.
  * @param global_mem The global registered memory for segment allocation.
  * @param reg_mem_index_base The io_uring buffer index base for global memory.
- * @param yield Yield function for coroutine context when allocating segments.
+ * @param yield Called while no segment is free, to give the thread to other
+ * tasks. It must leave the calling task on a ready queue
+ * (KvTask::YieldToLowPQ): KvTask::Yield alone switches away and nothing
+ * resumes the task.
  */
 KvError GetLargeValue(const TableIdent &tbl_id,
                       const MappingSnapshot *seg_mapping,
@@ -181,7 +195,35 @@ KvError ResolveValueOrMetadata(const TableIdent &tbl_id,
                                DataPageIter &iter,
                                std::string &value,
                                const compression::DictCompression *compression,
-                               bool extract_metadata = true);
+                               bool extract_metadata = true,
+                               bool separated = false);
+/**
+ * @brief Read the value that a key-page pointer names from the partition's
+ * data stream (separated layout).
+ *
+ * Reads the data page at the pointer's position, finds the key in it, and
+ * for an overflow entry also reads the continuation pages that follow,
+ * checking that each of them names that data page.
+ *
+ * @param tbl_id The table partition identifier.
+ * @param key Key of the entry.
+ * @param encoded_ptr Value bytes of the key-page entry: an encoded
+ * ValuePointer.
+ * @param[out] value The value, decompressed.
+ * @param compression Dictionary of the partition, for dictionary-compressed
+ * values.
+ * @param head_page The data page at the pointer's position, if the caller
+ * has read it already (a scan reads the pages of several entries together);
+ * null to read it here.
+ * @return KvError::Corrupted if the pointer or the pages it names do not hold
+ * the entry; otherwise the error of the read, or KvError::NoError.
+ */
+KvError ReadPointedValue(const TableIdent &tbl_id,
+                         std::string_view key,
+                         std::string_view encoded_ptr,
+                         std::string &value,
+                         const compression::DictCompression *compression,
+                         const char *head_page = nullptr);
 /**
  * @brief Decode overflow pointers.
  * @param encoded The encoded overflow pointers.

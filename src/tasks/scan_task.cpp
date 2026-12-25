@@ -11,8 +11,10 @@
 #include <utility>
 #include <vector>
 
+#include "async_io_manager.h"
 #include "error.h"
 #include "kv_options.h"
+#include "storage/data_stream.h"
 #include "storage/page_mapper.h"
 #include "storage/shard.h"
 
@@ -52,6 +54,8 @@ KvError ScanIterator::Seek(std::string_view key, bool ttl)
         return KvError::EndOfFile;
     }
     compression_ = meta->compression_.get();
+    separated_ = meta->data_stream_ != nullptr;
+    ttl_ = ttl;
     mapping_ = meta->mapper_->GetMappingSnapshot();
 
     err = BuildIndexStack(key);
@@ -166,8 +170,15 @@ KvError ScanIterator::PrefetchFromStack()
     prefetched_file_page_ids_.fill(MaxFilePageId);
     prefetched_leaf_ids_.fill(MaxPageId);
 
+    // Key pages of a separated partition are always cached, so they come
+    // from the page cache, one per call: a batch would be loaded one page
+    // after the other on a miss, and one key page already holds the entries
+    // of many data pages. Classic leaves are read from storage in batches,
+    // with or without the data page cache.
+    const bool from_cache = separated_ && !ttl_;
+    const size_t want = from_cache ? 1 : prefetch_page_num_;
     PageId leaf_id = index_stack_.back().iter.GetPageId();
-    while (leaf_cnt < prefetch_page_num_ && leaf_id != MaxPageId)
+    while (leaf_cnt < want && leaf_id != MaxPageId)
     {
         prefetched_leaf_ids_[leaf_cnt] = leaf_id;
         FilePageId file_id = mapping_->ToFilePage(leaf_id);
@@ -175,7 +186,7 @@ KvError ScanIterator::PrefetchFromStack()
         prefetched_file_page_ids_[leaf_cnt] = file_id;
         ++leaf_cnt;
 
-        bool reached_limit = leaf_cnt >= prefetch_page_num_;
+        bool reached_limit = leaf_cnt >= want;
         if (reached_limit)
         {
             KvError err = AdvanceToNextLeaf();
@@ -202,17 +213,32 @@ KvError ScanIterator::PrefetchFromStack()
         }
     }
 
-    KvError err = IoMgr()->ReadPages(
-        tbl_id_,
-        std::span<FilePageId>(prefetched_file_page_ids_.data(), leaf_cnt),
-        *read_pages_);
-    CHECK_KV_ERR(err);
-    assert(read_pages_->size() == leaf_cnt);
-
-    for (size_t i = 0; i < read_pages_->size(); ++i)
+    if (from_cache)
     {
-        prefetched_pages_->emplace_back(prefetched_leaf_ids_[i],
-                                        std::move((*read_pages_)[i]));
+        // Taken from the cache instead of read from storage again. A miss
+        // loads the page and caches it.
+        for (size_t i = 0; i < leaf_cnt; ++i)
+        {
+            auto [page, err] = LoadDataPage(
+                mapping_.Get(), prefetched_leaf_ids_[i], /*use_cache=*/true);
+            CHECK_KV_ERR(err);
+            prefetched_pages_->emplace_back(std::move(page));
+        }
+    }
+    else
+    {
+        KvError err = IoMgr()->ReadPages(
+            tbl_id_,
+            std::span<FilePageId>(prefetched_file_page_ids_.data(), leaf_cnt),
+            *read_pages_);
+        CHECK_KV_ERR(err);
+        assert(read_pages_->size() == leaf_cnt);
+
+        for (size_t i = 0; i < read_pages_->size(); ++i)
+        {
+            prefetched_pages_->emplace_back(prefetched_leaf_ids_[i],
+                                            std::move((*read_pages_)[i]));
+        }
     }
     prefetched_count_ = prefetched_pages_->size();
     prefetched_offset_ = 0;
@@ -263,14 +289,132 @@ std::string_view ScanIterator::Key() const
     return iter_.Key();
 }
 
-KvError ScanIterator::ResolveValue(std::string &value)
+ValueKind ScanIterator::Kind() const
 {
-    if (iter_.IsLargeValue())
+    return iter_.Kind();
+}
+
+const char *ScanIterator::ReadAheadPage(FilePageId position) const
+{
+    auto it = std::lower_bound(
+        read_ahead_positions_.begin(), read_ahead_positions_.end(), position);
+    if (it == read_ahead_positions_.end() || *it != position)
+    {
+        return nullptr;
+    }
+    return read_ahead_buf_.data() +
+           static_cast<size_t>(it - read_ahead_positions_.begin()) *
+               Options()->data_page_size;
+}
+
+KvError ScanIterator::ReadAhead(size_t ahead_entries, size_t ahead_bytes)
+{
+    read_ahead_positions_.clear();
+    // Walk the entries from the current one on with a second iterator over
+    // the same key page.
+    DataPageIter walk(&data_page_, Options());
+    if (!walk.Seek(iter_.Key()))
+    {
+        return KvError::NoError;
+    }
+    size_t entries = 0;
+    size_t bytes = 0;
+    do
+    {
+        // The current entry is always inside the scan: the caller is taking
+        // it. Those after it are read ahead only up to the end of the scan.
+        if (entries > 0 && !end_key_.empty())
+        {
+            const int cmp = Comp()->Compare(walk.Key(), end_key_);
+            if (cmp > 0 || (cmp == 0 && !end_inclusive_))
+            {
+                break;
+            }
+        }
+        if (walk.Kind() == ValueKind::Pointer)
+        {
+            ValuePointer ptr;
+            if (!ValuePointer::Decode(walk.Value(), ptr))
+            {
+                LOG(ERROR) << "malformed value pointer in " << tbl_id_;
+                return KvError::Corrupted;
+            }
+            read_ahead_positions_.push_back(ptr.position_);
+            bytes += ptr.entry_size_;
+        }
+        ++entries;
+    } while (entries < ahead_entries &&
+             (ahead_bytes == 0 || bytes < ahead_bytes) &&
+             read_ahead_positions_.size() < kReadAheadPages && walk.HasNext() &&
+             (walk.Next(), true));
+
+    std::sort(read_ahead_positions_.begin(), read_ahead_positions_.end());
+    read_ahead_positions_.erase(
+        std::unique(read_ahead_positions_.begin(), read_ahead_positions_.end()),
+        read_ahead_positions_.end());
+    if (read_ahead_positions_.empty())
+    {
+        return KvError::NoError;
+    }
+    // Adjacent positions become one range.
+    std::vector<AsyncIoManager::ValuePageRange> ranges;
+    for (FilePageId position : read_ahead_positions_)
+    {
+        if (!ranges.empty() &&
+            ranges.back().position_ + ranges.back().page_cnt_ == position)
+        {
+            ++ranges.back().page_cnt_;
+        }
+        else
+        {
+            ranges.push_back({position, 1});
+        }
+    }
+    read_ahead_buf_.resize(read_ahead_positions_.size() *
+                           static_cast<size_t>(Options()->data_page_size));
+    KvError err =
+        IoMgr()->ReadValueRanges(tbl_id_, ranges, read_ahead_buf_.data());
+    if (err != KvError::NoError)
+    {
+        read_ahead_positions_.clear();
+    }
+    return err;
+}
+
+KvError ScanIterator::ResolveValue(std::string &value,
+                                   size_t ahead_entries,
+                                   size_t ahead_bytes)
+{
+    if (iter_.Kind() == ValueKind::VeryLarge)
     {
         return KvError::LargeValueUnsupported;
     }
-    return eloqstore::ResolveValueOrMetadata(
-        tbl_id_, mapping_.Get(), iter_, value, compression_);
+    if (iter_.Kind() == ValueKind::Pointer && separated_)
+    {
+        ValuePointer ptr;
+        if (!ValuePointer::Decode(iter_.Value(), ptr))
+        {
+            LOG(ERROR) << "malformed value pointer in " << tbl_id_;
+            return KvError::Corrupted;
+        }
+        const char *head = ReadAheadPage(ptr.position_);
+        if (head == nullptr)
+        {
+            KvError err =
+                ReadAhead(std::max<size_t>(ahead_entries, 1), ahead_bytes);
+            CHECK_KV_ERR(err);
+            head = ReadAheadPage(ptr.position_);
+        }
+        return ReadPointedValue(
+            tbl_id_, iter_.Key(), iter_.Value(), value, compression_, head);
+    }
+    return eloqstore::ResolveValueOrMetadata(tbl_id_,
+                                             mapping_.Get(),
+                                             iter_,
+                                             value,
+                                             compression_,
+                                             /*extract_metadata=*/true,
+                                             separated_);
 }
 
 uint64_t ScanIterator::ExpireTs() const
@@ -299,6 +443,26 @@ KvError ScanTask::Scan()
 
     ScanIterator iter(
         tbl_id, prefetched_pages_, read_pages_, req->PrefetchPageNum());
+    /**
+     * Counts, on every way out, the entries the scan returns from a
+     * separated partition: with the data pages scans read, that gives the
+     * pages read per entry returned.
+     */
+    struct ReturnedCounter
+    {
+        const ScanRequest *req_;
+        const ScanIterator *iter_;
+        ~ReturnedCounter()
+        {
+            if (iter_->Separated() && req_->num_entries_ > 0)
+            {
+                shard->KvSepCounters().Add(
+                    KvSeparationStats::kScanEntriesReturned,
+                    req_->num_entries_);
+            }
+        }
+    } returned_counter{req, &iter};
+    iter.SetEndKey(req->EndKey(), req->end_inclusive_);
     KvError err = iter.Seek(req->BeginKey());
     if (err != KvError::NoError)
     {
@@ -333,7 +497,12 @@ KvError ScanTask::Scan()
                              ? req->entries_[req->num_entries_]
                              : req->entries_.emplace_back();
 
-        err = iter.ResolveValue(entry.value_);
+        // What the request can still take bounds what the iterator reads
+        // ahead for the entries after this one.
+        err = iter.ResolveValue(
+            entry.value_,
+            req->page_entries_ - req->num_entries_,
+            req->page_size_ > result_size ? req->page_size_ - result_size : 1);
         assert(err != KvError::EndOfFile);
         CHECK_KV_ERR(err);
 

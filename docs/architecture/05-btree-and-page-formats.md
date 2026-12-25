@@ -41,10 +41,33 @@ checksum(8B) | type(1B) | content_len(2B) | prev_page(4B) | next_page(4B)
   `data_page_restart_interval` entries a *restart point* stores the full key.
   The restart array enables binary search over regions.
 - Each entry stores `timestamp` and optional `expire_ts`.
-- The low bits of the value-length field encode value flavor
-  (`ValLenBit`): Overflow, Expire-present, and two compression bits.
-  Compression bits `0b11` means **very large value**: the value bytes are an
-  encoded segment-pointer array, not inline data (doc 09).
+- The low bits of the value-length field are four flag bits (`ValLenBit`):
+  Overflow, Expire-present, and two compression bits. The Overflow bit and the
+  compression bits together select one mutually exclusive **value kind**
+  (`ValueKind`, decoded by `DecodeValueKind`); the Expire bit is independent.
+
+  | Overflow bit | Compression bits | `ValueKind` | Value bytes |
+  | --- | --- | --- | --- |
+  | 0 | `00`, `01`, `10` | `Normal` | the value, possibly compressed |
+  | 1 | `00`, `01`, `10` | `Overflow` | encoded overflow page pointers |
+  | 0 | `11` | `VeryLarge` | encoded segment-pointer array (doc 09) |
+  | 1 | `11` | `Pointer` | a `ValuePointer`: position and size of the entry that holds the value (doc 11) |
+
+  `DataPageIter::Kind()` reports the kind and `DataPageBuilder::Add` takes it;
+  every reader switches on it. The compression type is a separate field and
+  applies to `Normal` and `Overflow` only.
+- **The value bytes of one kind are never read as another.** `Pointer` is
+  written only in the leaves of a partition in the separated layout (doc 11).
+  In a classic partition no code path writes it, and reads, scans and writes
+  that meet one report `KvError::Corrupted`. `BatchWriteTask::RetireValue` is
+  the one place that releases what a value holds outside the leaf: overflow
+  pages, segments, or the live bytes a pointer accounts for.
+- `Overflow` has two forms, by where the entry is. In a classic leaf the
+  value bytes are overflow page pointers (below). In a data page of a value
+  file they are the value's length followed by its first bytes, and the rest
+  is in `PageType::Continuation` pages that follow (doc 11).
+- `DataPageIter` can also iterate a page in a caller-owned buffer (a
+  `string_view` constructor), for pages read in ranges.
 - Values may be dictionary-compressed (zstd, per-partition dictionary stored
   in the manifest) or standalone-compressed (`include/compression.h`).
 

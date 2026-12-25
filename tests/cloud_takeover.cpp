@@ -55,6 +55,36 @@ enum class Node
     Successor
 };
 
+/** @brief Whether the running test keeps keys and values apart; see Layout. */
+bool separated_layout = false;
+
+/**
+ * @brief Sets the layout of the partitions that a test creates, for its whole
+ * run.
+ */
+class Layout
+{
+public:
+    /** @param separated Whether values are in files of their own. */
+    explicit Layout(bool separated)
+    {
+        separated_layout = separated;
+    }
+    ~Layout()
+    {
+        separated_layout = false;
+    }
+    Layout(const Layout &) = delete;
+    Layout &operator=(const Layout &) = delete;
+
+    /** @return The type, in file names, of the files that hold the values. */
+    const char *ValuesIn() const
+    {
+        return separated_layout ? eloqstore::FileNameValue
+                                : eloqstore::FileNameData;
+    }
+};
+
 /** @brief A node's options; both nodes share the cloud path. */
 KvOptions NodeOptions(Node node)
 {
@@ -64,6 +94,8 @@ KvOptions NodeOptions(Node node)
     options.cloud_store_path += "/takeover";
     options.allow_reuse_local_caches = true;
     options.fd_limit += utils::CountUsedFD();
+    options.kv_separation = separated_layout;
+    options.value_pages_per_file_shift = options.pages_per_file_shift;
     return options;
 }
 
@@ -107,7 +139,7 @@ void RestoreCloud(const std::string &name)
                   NodeOptions(Node::Owner).cloud_store_path);
 }
 
-/** @brief The partition's data or segment files in a saved state, sorted. */
+/** @brief The partition's files of one type in a saved state, sorted. */
 std::vector<std::string> SavedFiles(const std::string &name,
                                     std::string_view file_type)
 {
@@ -465,6 +497,7 @@ private:
 
 TEST_CASE("the next owner rereads the last data file", "[cloud][takeover]")
 {
+    const Layout layout(GENERATE(false, true));
     const Step step = GENERATE(Step::TakeOver, Step::Refresh);
     CleanAll();
     {
@@ -475,9 +508,9 @@ TEST_CASE("the next owner rereads the last data file", "[cloud][takeover]")
         SaveCloud("late");
     }
     // The second batch went to the same file, under the same name.
-    REQUIRE(SavedFiles("early", eloqstore::FileNameData).size() == 1);
-    REQUIRE(SavedFiles("early", eloqstore::FileNameData) ==
-            SavedFiles("late", eloqstore::FileNameData));
+    REQUIRE(SavedFiles("early", layout.ValuesIn()).size() == 1);
+    REQUIRE(SavedFiles("early", layout.ValuesIn()) ==
+            SavedFiles("late", layout.ValuesIn()));
 
     RestoreCloud("early");
     auto successor = StartStore(NodeOptions(Node::Successor), 1);
@@ -504,6 +537,7 @@ TEST_CASE("the next owner rereads the last data file", "[cloud][takeover]")
 TEST_CASE("the next owner drops a table that it has not opened",
           "[cloud][takeover]")
 {
+    const Layout layout(GENERATE(false, true));
     CleanAll();
     {
         auto owner = StartStore(NodeOptions(Node::Owner), 1);
@@ -540,6 +574,7 @@ TEST_CASE("the next owner drops a table that it has not opened",
 
 TEST_CASE("a read-only node writes nothing to the cloud", "[cloud][takeover]")
 {
+    const Layout layout(GENERATE(false, true));
     CleanAll();
     {
         auto owner = StartStore(NodeOptions(Node::Owner), 1);
@@ -613,14 +648,16 @@ TEST_CASE("a read-only node writes nothing to the cloud", "[cloud][takeover]")
 TEST_CASE("a reader does not wait when a data file is gone",
           "[cloud][takeover]")
 {
+    const Layout layout(GENERATE(false, true));
     constexpr size_t kValueSize = 1000;
     const std::chrono::seconds pending_time(10);
     KvOptions owner_options = NodeOptions(Node::Owner);
     KvOptions reader_options = NodeOptions(Node::Successor);
     for (KvOptions *options : {&owner_options, &reader_options})
     {
-        // About 15 keys per data file.
+        // About 15 keys per file.
         options->pages_per_file_shift = 2;
+        options->value_pages_per_file_shift = 2;
         options->prewarm_cloud_cache = false;
         options->auto_reopen_pending_time_us =
             std::chrono::microseconds(pending_time).count();
@@ -640,7 +677,7 @@ TEST_CASE("a reader does not wait when a data file is gone",
         SaveCloud("late");
     }
     const std::vector<std::string> early_files =
-        SavedFiles("early", eloqstore::FileNameData);
+        SavedFiles("early", layout.ValuesIn());
     REQUIRE(early_files.size() > 3);
 
     CleanupStore(owner_options);
@@ -648,7 +685,7 @@ TEST_CASE("a reader does not wait when a data file is gone",
     auto reader = std::make_unique<EloqStore>(reader_options);
     REQUIRE(reader->StartInstance() == KvError::NoError);
     REQUIRE(reader->AttachShard(0, 2, true) == KvError::NoError);
-    // Loads the manifest, and one of the data files with values.
+    // Loads the manifest, and one of the files with values.
     REQUIRE(CountWrongKeys(reader.get(), 0, 1, 1, kValueSize) == 0);
 
     // The owner replaces all data and deletes the files.
@@ -854,6 +891,7 @@ TEST_CASE("a detach does not wait for the refresh of every partition",
 
 TEST_CASE("the next owner keeps the finished data files", "[cloud][takeover]")
 {
+    const Layout layout(GENERATE(false, true));
     constexpr size_t kValueSize = 10 << 10;
     const Step step = GENERATE(Step::TakeOver, Step::Refresh);
     CleanAll();
@@ -864,7 +902,7 @@ TEST_CASE("the next owner keeps the finished data files", "[cloud][takeover]")
         WriteKeys(owner.get(), 350, 360, 2, kValueSize);
         SaveCloud("late");
     }
-    const auto files = SavedFiles("early", eloqstore::FileNameData);
+    const auto files = SavedFiles("early", layout.ValuesIn());
     REQUIRE(files.size() >= 3);
 
     RestoreCloud("early");
@@ -953,6 +991,7 @@ TEST_CASE("the next owner rereads the last segment file", "[cloud][takeover]")
 TEST_CASE("prewarm leaves out the file that can still grow",
           "[cloud][takeover][prewarm]")
 {
+    const Layout layout(GENERATE(false, true));
     constexpr size_t kValueSize = 10 << 10;
     CleanAll();
     {
@@ -962,7 +1001,7 @@ TEST_CASE("prewarm leaves out the file that can still grow",
         WriteKeys(owner.get(), 350, 360, 2, kValueSize);
         SaveCloud("late");
     }
-    const auto files = SavedFiles("early", eloqstore::FileNameData);
+    const auto files = SavedFiles("early", layout.ValuesIn());
     REQUIRE(files.size() >= 3);
 
     RestoreCloud("early");

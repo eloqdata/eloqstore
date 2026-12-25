@@ -87,6 +87,7 @@ KvError ReopenTask::Reopen(const TableIdent &tbl_id)
             meta.manifest_size_ = 0;
             meta.next_expire_ts_ = 0;
             meta.mapper_.reset();
+            shard->IndexManager()->SetDataStream(meta, nullptr);
             meta.mapping_snapshots_.clear();
             meta.compression_.reset();
             root_meta_mgr->UpdateBytes(entry, 0);

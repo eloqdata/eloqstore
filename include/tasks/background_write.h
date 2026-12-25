@@ -1,16 +1,28 @@
 #pragma once
 
+#include <map>
+#include <string>
 #include <utility>
 #include <vector>
 
-#include "tasks/write_task.h"
+#include "absl/container/flat_hash_set.h"
+#include "direct_io_buffer.h"
+#include "tasks/batch_write_task.h"
 
 namespace eloqstore
 {
 class MovingCachedPages;
 struct ArchivedFiles;
 
-class BackgroundWrite : public WriteTask
+/**
+ * @brief Background write tasks of a partition: compaction, archive and
+ * branch management.
+ *
+ * It is a BatchWriteTask because data-page GC, the part of compaction that
+ * collects the value files of a partition in the separated layout, rewrites
+ * key pages through the same leaf merge a batch write uses.
+ */
+class BackgroundWrite : public BatchWriteTask
 {
 public:
     TaskType Type() const override
@@ -23,6 +35,12 @@ public:
      * one `MakeCowRoot`, up to two rewrite passes (data pages, then segments),
      * one `UpdateMeta` flushing a single manifest record, and one
      * `RunFileGc`.
+     *
+     * For a partition in the separated layout, data-page GC runs first, on
+     * the value files, because it rewrites key pages and so leaves garbage in
+     * the data files that the pass over them (mapped-page GC) then collects.
+     * The task waits for the key-page writes of data-page GC before that
+     * pass starts.
      *
      * This method is unconditional -- callers are responsible for deciding
      * that compaction is warranted. The pending-compact dispatch path is
@@ -84,5 +102,132 @@ private:
      * for the same reason as DoCompactDataFile.
      */
     KvError DoCompactSegmentFile();
+
+    /**
+     * Bytes data-page GC reads from a victim file in one request (capped by
+     * KvOptions::non_page_io_batch_size).
+     *
+     * A read batch is processed as soon as it arrives: every page is
+     * checksummed and every entry looked up in the tree, about 0.75 ms of CPU
+     * per MiB of 1 KB values. 128 KB keeps one batch near 0.1 ms even where
+     * the scan's yield checks would not apply, is large enough for an NVMe
+     * device to deliver its sequential throughput, and reaches the I/O rate
+     * limiter as 32 units of 4 KB instead of 256, which a burst allowance of
+     * a few milliseconds covers.
+     */
+    static constexpr uint64_t kValueGcReadBytes = 128 * 1024;
+
+    /**
+     * @brief Data-page GC: collect the under-used value files of a partition
+     * in the separated layout.
+     *
+     * Reads each victim file front to back, relocates the entries a key page
+     * still points to into new data pages at the tail of the data stream, and
+     * rewrites the key pages that held them. A victim whose live bytes are
+     * all found leaves the live table; file GC then deletes it. Does NOT call
+     * UpdateMeta or RunFileGc, like the other passes.
+     */
+    KvError DoCompactValueFiles();
+
+    /**
+     * @brief Whether a key page still points at an entry of the data stream.
+     * @param key Key of the entry.
+     * @param position Position of the data page that holds the entry.
+     * @param[out] ptr The key page's pointer, when the entry is live.
+     * @param[out] live Whether the key page points at @p position for @p key.
+     */
+    KvError FindLivePointer(std::string_view key,
+                            FilePageId position,
+                            ValuePointer &ptr,
+                            bool &live);
+
+    /// A live entry read from a victim, waiting to be packed into a new page.
+    struct GcEntry
+    {
+        std::string key_;
+        std::string value_;  ///< The value as stored (not decompressed).
+        uint64_t ts_{0};
+        uint64_t expire_ts_{0};
+        compression::CompressionType compression_{
+            compression::CompressionType::None};
+        FilePageId old_position_{0};  ///< Data page it was read from.
+    };
+
+    /**
+     * @brief Pack waiting entries into new data pages, sorted by key inside
+     * each page, and record where each entry went.
+     * @param[in,out] pending The waiting entries; packed ones are removed.
+     * @param final When false, entries that do not fill a page stay waiting
+     * for the next read batch. When true, they are written as a last page.
+     */
+    KvError PackRelocatedEntries(std::vector<GcEntry> &pending, bool final);
+
+    /**
+     * @brief Copy a live overflow value to the tail of the data stream.
+     *
+     * The entry is appended again as an overflow entry that starts a data
+     * page of its own, and the value is copied from the old continuation
+     * pages into new ones one read batch at a time.
+     *
+     * @param key Key of the entry.
+     * @param head_field Value field of the old entry: the length of the
+     * whole value followed by its first bytes.
+     * @param ts Timestamp of the entry.
+     * @param expire_ts Expire timestamp of the entry.
+     * @param compression_kind Compression of the stored value.
+     * @param old_ptr The key page's pointer to the old entry.
+     */
+    KvError RelocateOverflowValue(std::string_view key,
+                                  std::string_view head_field,
+                                  uint64_t ts,
+                                  uint64_t expire_ts,
+                                  compression::CompressionType compression_kind,
+                                  const ValuePointer &old_ptr);
+
+    /**
+     * @brief Record that an entry was copied, for the key-page rewrite.
+     * @param key Key of the entry.
+     * @param old_position Data page the entry was copied from.
+     * @param new_ptr Pointer to the copy.
+     */
+    void AddRelocation(std::string_view key,
+                       FilePageId old_position,
+                       const ValuePointer &new_ptr);
+
+    /**
+     * @brief Double the capacity of relocations_ without holding the thread.
+     *
+     * A round collects tens of thousands of records, more than a hundred
+     * thousand when values are small. A vector that grows by itself moves
+     * all of them in one stretch (measured: about 1.4 ms each time, four
+     * times a round). This moves them a few at a time and polls MaybeYield().
+     */
+    void GrowRelocations();
+
+    /**
+     * @brief Empty relocations_ a few records at a time, polling
+     * MaybeYield(): destroying a round's records at once is a stretch of
+     * about a millisecond.
+     */
+    void ClearRelocations();
+
+    /**
+     * @brief Count a read of the data stream by data-page GC: its bytes, and
+     * of them the bytes in files that are not victims of the round.
+     * @param position First position read.
+     * @param page_cnt Number of consecutive pages read.
+     */
+    void CountGcValueRead(FilePageId position, uint32_t page_cnt);
+
+    /// The relocation batch of the current round; see relocating_.
+    std::vector<WriteDataEntry> relocations_;
+    /// The victims the current round selected (for CountGcValueRead).
+    absl::flat_hash_set<FileId> gc_victims_;
+    /// Live bytes found so far in each value file by the current round.
+    std::map<FileId, uint64_t> gc_found_;
+    /// Read buffer of the victim scan.
+    DirectIoBuffer gc_scan_buf_;
+    /// Read buffer for the continuation pages of a value being copied.
+    DirectIoBuffer gc_value_buf_;
 };
 }  // namespace eloqstore

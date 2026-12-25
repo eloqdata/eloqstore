@@ -156,6 +156,18 @@ DataPageIter::DataPageIter(const DataPage *data_page, const KvOptions *options)
 {
 }
 
+DataPageIter::DataPageIter(std::string_view page, const KvOptions *options)
+    : cmp_(options->comparator_), page_(page)
+{
+    assert(page.size() >= DataPage::content_offset);
+    const uint16_t content_len =
+        DecodeFixed16(page.data() + DataPage::page_size_offset);
+    assert(content_len <= page.size());
+    restart_num_ = DecodeFixed16(page.data() + content_len - sizeof(uint16_t));
+    restart_offset_ = content_len - (1 + restart_num_) * sizeof(uint16_t);
+    Reset();
+}
+
 void DataPageIter::Reset(const DataPage *data_page, uint32_t size)
 {
     if (data_page)
@@ -181,7 +193,7 @@ void DataPageIter::Reset()
     key_.clear();
     value_ = std::string_view{};
     timestamp_ = 0;
-    overflow_ = false;
+    kind_ = ValueKind::Normal;
     compression_type_ = compression::CompressionType::None;
 }
 
@@ -195,14 +207,9 @@ std::string_view DataPageIter::Value() const
     return value_;
 }
 
-bool DataPageIter::IsOverflow() const
+ValueKind DataPageIter::Kind() const
 {
-    return overflow_;
-}
-
-bool DataPageIter::IsLargeValue() const
-{
-    return large_value_;
+    return kind_;
 }
 
 compression::CompressionType DataPageIter::CompressionType() const
@@ -248,8 +255,7 @@ bool DataPageIter::SeekFloor(std::string_view search_key)
     uint16_t last_offset = restart_offset_;
     std::string key;
     std::string_view value = {};
-    bool overflow = false;
-    bool large_value = false;
+    ValueKind kind = ValueKind::Normal;
     compression::CompressionType compression_kind =
         compression::CompressionType::None;
     uint64_t timestamp = 0;
@@ -270,8 +276,7 @@ bool DataPageIter::SeekFloor(std::string_view search_key)
         last_offset = curr_offset_;
         key = Key();
         value = Value();
-        overflow = IsOverflow();
-        large_value = IsLargeValue();
+        kind = Kind();
         timestamp = Timestamp();
         expire_ts = ExpireTs();
         compression_kind = compression_type_;
@@ -282,8 +287,7 @@ bool DataPageIter::SeekFloor(std::string_view search_key)
     curr_offset_ = last_offset;
     key_ = std::move(key);
     value_ = value;
-    overflow_ = overflow;
-    large_value_ = large_value;
+    kind_ = kind;
     timestamp_ = timestamp;
     expire_ts_ = expire_ts;
     compression_type_ = compression_kind;
@@ -342,16 +346,16 @@ std::pair<bool, uint16_t> DataPageIter::SearchRegion(std::string_view key) const
         size_t mid = left + step;
         uint16_t region_offset = RestartOffset(mid);
         uint32_t shared, non_shared, val_len;
-        bool overflow, expire, large_val;
+        ValueKind kind;
+        bool expire;
         compression::CompressionType compression_kind;
         const char *key_ptr = DecodeEntry(page_.data() + region_offset,
                                           page_.data() + restart_offset_,
                                           &shared,
                                           &non_shared,
                                           &val_len,
-                                          &overflow,
+                                          &kind,
                                           &expire,
-                                          &large_val,
                                           &compression_kind);
         assert(key_ptr != nullptr && shared == 0);
 
@@ -413,9 +417,8 @@ bool DataPageIter::ParseNextKey()
                      &shared,
                      &non_shared,
                      &value_len,
-                     &overflow_,
+                     &kind_,
                      &has_expire_ts,
-                     &large_value_,
                      &compression_type_);
 
     if (pt == nullptr || key_.size() < shared)
@@ -473,8 +476,7 @@ void DataPageIter::Invalidate()
     value_ = std::string_view{};
     expire_ts_ = 0;
     timestamp_ = 0;
-    overflow_ = false;
-    large_value_ = false;
+    kind_ = ValueKind::Normal;
     compression_type_ = compression::CompressionType::None;
 }
 
@@ -484,9 +486,8 @@ const char *DataPageIter::DecodeEntry(
     uint32_t *shared,
     uint32_t *non_shared,
     uint32_t *value_length,
-    bool *overflow,
+    ValueKind *kind,
     bool *expire,
-    bool *large_value,
     compression::CompressionType *compression_type)
 {
     if (limit - p < 3)
@@ -509,20 +510,20 @@ const char *DataPageIter::DecodeEntry(
             return nullptr;
     }
 
-    *overflow = *value_length & (1 << uint8_t(ValLenBit::Overflow));
+    *kind = DecodeValueKind(*value_length);
     *expire = *value_length & (1 << uint8_t(ValLenBit::Expire));
     uint8_t compressed =
         *value_length >> uint8_t(ValLenBit::DictionaryCompressed) & 0b11;
 
-    // 0b11 denotes a very large string stored in segment files.
+    // Both compression bits set is not a compression type: together with the
+    // overflow bit they select the value kind (very large or pointer). Such
+    // a value carries no compression type of its own.
     if (compressed == 0b11)
     {
-        *large_value = true;
         *compression_type = compression::CompressionType::None;
     }
     else
     {
-        *large_value = false;
         *compression_type =
             static_cast<compression::CompressionType>(compressed);
     }

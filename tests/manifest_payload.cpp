@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "../include/common.h"
+#include "../include/error.h"
+#include "../include/replayer.h"
 #include "../include/storage/page_manager.h"
 #include "../include/storage/page_mapper.h"
 #include "../include/storage/root_meta.h"
@@ -639,4 +641,136 @@ TEST_CASE(
     mapping_snapshot.mapping_tbl_.clear();
     seg_mapping_snapshot.mapping_tbl_.clear();
     builder.Reset();
+}
+
+namespace
+{
+/**
+ * @brief Make a manifest record out of a payload: header, checksum, padding.
+ * @param payload The record's payload bytes, taken as they are.
+ * @return The record as ManifestBuilder::Finalize lays it out.
+ */
+std::string MakeManifestRecord(std::string_view payload)
+{
+    eloqstore::ManifestBuilder builder;
+    builder.Reset();
+    // Appends the bytes without looking at them.
+    builder.AppendSegmentMapping(payload);
+    return std::string(builder.Finalize(/*new_root=*/1, /*ttl_root=*/2));
+}
+
+/**
+ * @brief The payload of a manifest record.
+ * @param record A record made by ManifestBuilder.
+ * @return The bytes between the header and the padding.
+ */
+std::string PayloadOfRecord(std::string_view record)
+{
+    const uint32_t payload_len = eloqstore::DecodeFixed32(
+        record.data() + eloqstore::ManifestBuilder::offset_len);
+    return std::string(
+        record.substr(eloqstore::ManifestBuilder::header_bytes, payload_len));
+}
+
+/**
+ * @brief Replay a manifest held in memory.
+ * @param file_bytes The records of the manifest, one after the other.
+ * @return What Replayer::Replay returns.
+ */
+eloqstore::KvError ReplayManifestBytes(const std::string &file_bytes)
+{
+    eloqstore::KvOptions opts;
+    eloqstore::MemStoreMgr::Manifest file(file_bytes);
+    eloqstore::Replayer replayer(&opts);
+    return replayer.Replay(&file);
+}
+
+/**
+ * @brief A snapshot record with a mapping table, branch metadata and,
+ * optionally, a segment mapping section.
+ * @param with_segments Whether to write the segment mapping section.
+ * @return The record.
+ */
+std::string BuildSnapshotRecord(bool with_segments)
+{
+    eloqstore::TableIdent tbl_id("test", 1);
+    eloqstore::KvOptions opts;
+    eloqstore::IouringMgr io_mgr(&opts, 1000);
+    eloqstore::PageManager idx_mgr(&io_mgr);
+    eloqstore::MappingSnapshot::MappingTbl mapping_tbl;
+    mapping_tbl.PushBack(MockEncodeFilePageId(100));
+    mapping_tbl.PushBack(MockEncodeFilePageId(200));
+    eloqstore::MappingSnapshot mapping_snapshot(
+        &idx_mgr, &tbl_id, std::move(mapping_tbl));
+    eloqstore::MappingSnapshot::MappingTbl segment_tbl;
+    segment_tbl.PushBack(MockEncodeFilePageId(7));
+    eloqstore::MappingSnapshot segment_snapshot(
+        &idx_mgr, &tbl_id, std::move(segment_tbl));
+
+    eloqstore::ManifestBuilder builder;
+    eloqstore::BranchManifestMetadata branch_metadata;
+    branch_metadata.branch_name = eloqstore::MainBranchName;
+    branch_metadata.term = 42;
+    std::string record(
+        builder.Snapshot(/*root_id=*/1,
+                         /*ttl_root=*/2,
+                         &mapping_snapshot,
+                         /*max_fp_id=*/1000,
+                         /*dict_bytes=*/{},
+                         branch_metadata,
+                         with_segments ? &segment_snapshot : nullptr,
+                         /*max_segment_fp_id=*/with_segments ? 8 : 0));
+    mapping_snapshot.mapping_tbl_.clear();
+    segment_snapshot.mapping_tbl_.clear();
+    return record;
+}
+
+/**
+ * @brief The payload of a log record that changes nothing: empty mapping
+ * deltas, no branch metadata, empty segment deltas.
+ * @return The twelve bytes of the three length prefixes.
+ */
+std::string EmptyLogPayload()
+{
+    return std::string(12, '\0');
+}
+}  // namespace
+
+TEST_CASE("replay refuses a snapshot with content it does not know",
+          "[manifest-payload][format-guard]")
+{
+    for (bool with_segments : {false, true})
+    {
+        const std::string snapshot = BuildSnapshotRecord(with_segments);
+        REQUIRE(ReplayManifestBytes(snapshot) == eloqstore::KvError::NoError);
+
+        // The same snapshot with a section a later format might append.
+        // One byte is as unknown as many. Without a segment mapping section
+        // the bytes sit where that section would be: they are refused
+        // because they do not hold together as one.
+        for (const std::string extra :
+             {std::string("\x01", 1), std::string("\x01unknown section")})
+        {
+            const std::string newer =
+                MakeManifestRecord(PayloadOfRecord(snapshot) + extra);
+            REQUIRE(ReplayManifestBytes(newer) ==
+                    eloqstore::KvError::UnsupportedFormat);
+        }
+    }
+}
+
+TEST_CASE("replay refuses a log record with content it does not know",
+          "[manifest-payload][format-guard]")
+{
+    const std::string snapshot = BuildSnapshotRecord(/*with_segments=*/true);
+    const std::string log = MakeManifestRecord(EmptyLogPayload());
+    REQUIRE(ReplayManifestBytes(snapshot + log) == eloqstore::KvError::NoError);
+
+    const std::string newer_log =
+        MakeManifestRecord(EmptyLogPayload() + std::string("\x01unknown"));
+    REQUIRE(ReplayManifestBytes(snapshot + newer_log) ==
+            eloqstore::KvError::UnsupportedFormat);
+    // A known record after it does not make the manifest acceptable.
+    REQUIRE(ReplayManifestBytes(snapshot + newer_log + log) ==
+            eloqstore::KvError::UnsupportedFormat);
 }

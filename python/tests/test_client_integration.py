@@ -91,6 +91,57 @@ def test_disk_mode_roundtrip_and_reopen():
         reopened.close()
 
 
+def test_kv_separation_roundtrip_and_reopen():
+    root = Path(tempfile.mkdtemp(prefix="eloqstore-py-kvsep-"))
+    store_path = root / "data"
+    store_path.mkdir(parents=True, exist_ok=True)
+
+    def options() -> Options:
+        return Options(
+            store_paths=[str(store_path)],
+            table_name="demo",
+            partition_id=0,
+            num_threads=1,
+            data_append_mode=True,
+            kv_separation=True,
+            value_pages_per_file_shift=8,
+            max_compact_concurrency=1,
+        )
+
+    value = b"v" * 1000
+    client = Client(options())
+    try:
+        for i in range(600):
+            client.put(f"key{i:05d}", value)
+        assert client.get("key00000") == value
+    finally:
+        client.close()
+
+    # The values went to value files of 256 pages each.
+    value_files = list(store_path.glob("*/value_*"))
+    assert len(value_files) >= 2
+    assert all(f.stat().st_size == 256 * 4096 for f in value_files)
+
+    reopened = Client(options())
+    try:
+        assert reopened.get("key00599") == value
+    finally:
+        reopened.close()
+
+
+def test_kv_separation_needs_append_mode():
+    root = Path(tempfile.mkdtemp(prefix="eloqstore-py-kvsep-bad-"))
+    with pytest.raises(EloqStoreError):
+        Client(
+            Options(
+                store_paths=[str(root)],
+                table_name="demo",
+                partition_id=0,
+                kv_separation=True,
+            )
+        )
+
+
 def test_options_path_and_branch_start():
     root = Path(tempfile.mkdtemp(prefix="eloqstore-py-ini-"))
     store_path = root / "data"

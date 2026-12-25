@@ -445,6 +445,37 @@ bool EloqStore::ValidateOptions(KvOptions &opts)
         }
     }
 
+    if (opts.kv_separation && !opts.data_append_mode)
+    {
+        LOG(ERROR) << "kv_separation requires data_append_mode";
+        return false;
+    }
+    if (opts.kv_separation && opts.store_path.empty())
+    {
+        LOG(ERROR) << "kv_separation requires a store_path";
+        return false;
+    }
+    if (opts.kv_separation && opts.enable_local_standby)
+    {
+        // Standby replication of value files is not implemented yet; refuse
+        // instead of writing a partition a standby would receive without its
+        // values.
+        LOG(ERROR) << "kv_separation is not supported with standby storage "
+                      "yet";
+        return false;
+    }
+    if (opts.kv_separation && !opts.cloud_store_path.empty() &&
+        opts.direct_io_buffer_pool_size != 0 &&
+        opts.direct_io_buffer_pool_size < 3)
+    {
+        // A write task of a separated partition holds two cloud buffers, one
+        // per append stream, and the pool keeps a reserve for downloads.
+        LOG(ERROR) << "kv_separation with cloud storage needs "
+                      "direct_io_buffer_pool_size of at least 3 (or 0 for no "
+                      "limit)";
+        return false;
+    }
+
     if (opts.data_append_mode)
     {
         if (!opts.cloud_store_path.empty() && opts.DataFileSize() > (8 << 20))
@@ -2790,6 +2821,18 @@ void EloqStore::InitializeMetrics(metrics::MetricsRegistry *metrics_registry,
                                      metrics::Type::Gauge);
         metrics_meters_[i]->Register(metrics::NAME_ELOQSTORE_LOCAL_SPACE_LIMIT,
                                      metrics::Type::Gauge);
+        // The counters of the separated layout: one metric per field.
+        const std::vector<metrics::Name> &kvsep_names =
+            metrics::KvSeparationMetricNames();
+        for (size_t field = 0; field < KvSeparationStats::kFieldCount; ++field)
+        {
+            metrics_meters_[i]->Register(
+                kvsep_names[field],
+                KvSeparationStats::IsGauge(
+                    static_cast<KvSeparationStats::Field>(field))
+                    ? metrics::Type::Gauge
+                    : metrics::Type::Counter);
+        }
     }
 
     enable_eloqstore_metrics_ = true;
@@ -2836,6 +2879,38 @@ size_t EloqStore::DataCacheMisses() const
         }
     }
     return total;
+}
+
+KvSeparationStats EloqStore::GetKvSeparationStats() const
+{
+    KvSeparationStats total;
+    for (const auto &shard : shards_)
+    {
+        if (shard != nullptr)
+        {
+            total += shard->KvSepCounters().Snapshot();
+        }
+    }
+    return total;
+}
+
+KvSeparationStats EloqStore::GetKvSeparationStats(size_t shard_id) const
+{
+    if (shard_id >= shards_.size() || shards_[shard_id] == nullptr)
+    {
+        return {};
+    }
+    return shards_[shard_id]->KvSepCounters().Snapshot();
+}
+
+size_t EloqStore::KeyPagesMerged() const
+{
+    return GetKvSeparationStats()[KvSeparationStats::kKeyPagesMerged];
+}
+
+size_t EloqStore::KeyPagesEvened() const
+{
+    return GetKvSeparationStats()[KvSeparationStats::kKeyPagesEvened];
 }
 
 void EloqStore::ResetDataCacheCounters()

@@ -19,6 +19,7 @@
 #include "storage/mem_cached_page.h"
 #include "storage/page_mapper.h"
 #include "storage/root_meta.h"
+#include "storage/shard.h"
 #include "tasks/task.h"
 #include "types.h"
 
@@ -149,6 +150,29 @@ bool PageManager::IsFull() const
     return current_size >= EffectiveBufferPoolLimitBytes(Options());
 }
 
+void PageManager::SetDataStream(RootMeta &meta,
+                                std::unique_ptr<DataStream> stream)
+{
+    // A page manager built outside a shard (unit tests) has no counters.
+    KvSeparationCounters *counters =
+        shard != nullptr ? &shard->KvSepCounters() : nullptr;
+    if (counters != nullptr && meta.data_stream_ != nullptr)
+    {
+        counters->Sub(KvSeparationStats::kValueFileBytes,
+                      meta.data_stream_->TotalFileBytes());
+        counters->Sub(KvSeparationStats::kValueLiveBytes,
+                      meta.data_stream_->TotalLiveBytes());
+    }
+    meta.data_stream_ = std::move(stream);
+    if (counters != nullptr && meta.data_stream_ != nullptr)
+    {
+        counters->Add(KvSeparationStats::kValueFileBytes,
+                      meta.data_stream_->TotalFileBytes());
+        counters->Add(KvSeparationStats::kValueLiveBytes,
+                      meta.data_stream_->TotalLiveBytes());
+    }
+}
+
 size_t PageManager::GetBufferPoolUsed() const
 {
     return cached_pages_.size() * Options()->data_page_size;
@@ -197,6 +221,12 @@ std::pair<RootMetaMgr::Handle, KvError> PageManager::FindRoot(
                 seg_mapper->FilePgAllocator()->MaxFilePageId();
             meta->segment_mapper_ = std::move(seg_mapper);
             meta->segment_mapping_snapshots_.insert(seg_mapping);
+        }
+        // Non-null only for a partition in the separated layout.
+        SetDataStream(*meta, replayer.GetDataStream(IoMgr()->ProcessTerm()));
+        if (meta->data_stream_ != nullptr)
+        {
+            mapping->value_files_ = meta->data_stream_->LiveFileIds();
         }
         root_meta_mgr_.UpdateBytes(entry, RootMetaBytes(*meta));
         err = root_meta_mgr_.EvictIfNeeded();
@@ -331,6 +361,13 @@ KvError PageManager::MakeCowRoot(const TableIdent &tbl_ident,
         cow_meta.ttl_root_id_ = meta->ttl_root_id_;
         cow_meta.mapper_ = std::move(new_mapper);
         cow_meta.old_mapping_ = meta->mapper_->GetMappingSnapshot();
+        if (meta->data_stream_ != nullptr)
+        {
+            // The task works on its own copy of the data stream, as it does
+            // on its own copy of the mapper.
+            cow_meta.data_stream_ =
+                std::make_unique<DataStream>(*meta->data_stream_);
+        }
         cow_meta.manifest_size_ = meta->manifest_size_;
         cow_meta.next_expire_ts_ = meta->next_expire_ts_;
         if (meta->compression_->Dirty())
@@ -374,6 +411,14 @@ KvError PageManager::MakeCowRoot(const TableIdent &tbl_ident,
         cow_meta.ttl_root_id_ = MaxPageId;
         cow_meta.mapper_ = std::move(mapper);
         cow_meta.old_mapping_ = std::move(mapping);
+        if (Options()->kv_separation)
+        {
+            // A partition created while the option is on is in the separated
+            // layout for good; its first manifest snapshot records it.
+            cow_meta.data_stream_ = std::make_unique<DataStream>(
+                Options()->value_pages_per_file_shift,
+                Options()->data_page_size);
+        }
         cow_meta.manifest_size_ = 0;
         cow_meta.next_expire_ts_ = 0;
         cow_meta.compression_ =
@@ -414,6 +459,16 @@ void PageManager::UpdateRoot(const TableIdent &tbl_ident, CowRootMeta new_meta)
     if (new_meta.segment_mapper_ != nullptr)
     {
         meta.segment_mapper_ = std::move(new_meta.segment_mapper_);
+    }
+    // Always replaced: a write task carries its copy of the stream, and an
+    // installed snapshot may be of either layout.
+    SetDataStream(meta, std::move(new_meta.data_stream_));
+    if (meta.data_stream_ != nullptr && meta.mapper_ != nullptr)
+    {
+        // The committed snapshot lists the value files it can point into, so
+        // file GC keeps them while a reader holds the snapshot.
+        meta.mapper_->GetMapping()->value_files_ =
+            meta.data_stream_->LiveFileIds();
     }
     meta.manifest_size_ = new_meta.manifest_size_;
     meta.next_expire_ts_ = new_meta.next_expire_ts_;
@@ -485,9 +540,9 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
         return KvError::InvalidArgs;
     }
 
-    // Where the content of the loaded manifest ends. The files at these two
-    // places may have grown since they were downloaded; all files before them
-    // are complete.
+    // Where the content of the loaded manifest ends, in the data, segment and
+    // value files. The files at these places may have grown since they were
+    // downloaded; all files before them are complete.
     struct FileEnd
     {
         TypedFileId file_id_;
@@ -503,12 +558,11 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
                              root_handle.Get()->mapper_ != nullptr;
     if (root_loaded && mode == StoreMode::Cloud)
     {
-        auto add_file_end = [&](const PageMapper &mapper,
-                                bool is_segment,
+        auto add_file_end = [&](FilePageId end,
+                                TypedFileId (*file_key)(FileId),
                                 uint8_t pages_per_file_shift,
                                 uint64_t page_size)
         {
-            const FilePageId end = mapper.FilePgAllocator()->MaxFilePageId();
             const FileId file_id = end >> pages_per_file_shift;
             const uint64_t page_in_file =
                 end & ((uint64_t{1} << pages_per_file_shift) - 1);
@@ -518,8 +572,7 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
             {
                 return;
             }
-            FileEnd file{is_segment ? SegmentFileKey(file_id)
-                                    : DataFileKey(file_id)};
+            FileEnd file{file_key(file_id)};
             if (IoMgr()->GetBranchNameAndTerm(
                     tbl_ident, file.file_id_, file.branch_name_, file.term_))
             {
@@ -528,16 +581,24 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
             }
         };
         const RootMeta &old_meta = *root_handle.Get();
-        add_file_end(*old_meta.mapper_,
-                     false,
+        add_file_end(old_meta.mapper_->FilePgAllocator()->MaxFilePageId(),
+                     DataFileKey,
                      Options()->pages_per_file_shift,
                      Options()->data_page_size);
         if (old_meta.segment_mapper_ != nullptr)
         {
-            add_file_end(*old_meta.segment_mapper_,
-                         true,
-                         Options()->segments_per_file_shift,
-                         Options()->segment_size);
+            add_file_end(
+                old_meta.segment_mapper_->FilePgAllocator()->MaxFilePageId(),
+                SegmentFileKey,
+                Options()->segments_per_file_shift,
+                Options()->segment_size);
+        }
+        if (old_meta.data_stream_ != nullptr)
+        {
+            add_file_end(old_meta.data_stream_->Head(),
+                         ValueFileKey,
+                         Options()->value_pages_per_file_shift,
+                         Options()->data_page_size);
         }
     }
 
@@ -641,6 +702,7 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
             meta.manifest_size_ = 0;
             meta.next_expire_ts_ = 0;
             meta.mapper_.reset();
+            SetDataStream(meta, nullptr);
             meta.mapping_snapshots_.clear();
             meta.compression_.reset();
             RootMetaManager()->UpdateBytes(entry, 0);
@@ -711,6 +773,7 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
             seg_mapper->FilePgAllocator()->MaxFilePageId();
         cow_meta.segment_mapper_ = std::move(seg_mapper);
     }
+    cow_meta.data_stream_ = replayer.GetDataStream(IoMgr()->ProcessTerm());
     cow_meta.manifest_size_ = replayer.file_size_;
     cow_meta.next_expire_ts_ = replayer.ttl_root_ != MaxPageId ? 1 : 0;
     cow_meta.compression_ = std::make_shared<compression::DictCompression>();

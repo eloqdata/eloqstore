@@ -2,12 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <memory>  // for std::shared_ptr
 #include <string>
 
+#include "coding.h"
 #include "file_gc.h"
 #include "global_registered_memory.h"
+#include "kill_point.h"
+#include "storage/data_stream.h"
 #include "storage/mem_cached_page.h"
+#include "storage/page_manager.h"
 #include "storage/shard.h"
 #include "utils.h"
 
@@ -61,6 +66,39 @@ bool FilePageLess(const std::pair<FilePageId, PageId> &lhs,
         return lhs.second < rhs.second;
     }
     return lhs.first < rhs.first;
+}
+
+/**
+ * @brief Sort a vector in place without holding the shard thread for the
+ * length of the sort.
+ *
+ * A heap sort, because it is a plain loop that can stop between any two
+ * steps: MaybeYield() is polled every few of them. Nothing else may touch the
+ * vector while the task is yielded.
+ *
+ * @param v The vector to sort.
+ * @param less Strict weak order of the elements.
+ */
+template <typename T, typename Less>
+void HeapSortWithYield(std::vector<T> &v, Less less)
+{
+    constexpr size_t steps_per_poll = 16;
+    for (size_t next = 1; next < v.size(); ++next)
+    {
+        std::push_heap(v.begin(), v.begin() + next + 1, less);
+        if ((next & (steps_per_poll - 1)) == 0)
+        {
+            MaybeYield();
+        }
+    }
+    for (size_t count = v.size(); count > 1; --count)
+    {
+        std::pop_heap(v.begin(), v.begin() + count, less);
+        if ((count & (steps_per_poll - 1)) == 0)
+        {
+            MaybeYield();
+        }
+    }
 }
 }  // namespace
 
@@ -140,6 +178,22 @@ KvError BackgroundWrite::Compact()
     // installs an AppendAllocator, so segment compaction runs whenever the
     // segment mapping exceeds its amplification threshold, regardless of the
     // data-page mode.
+    if (cow_meta_.data_stream_ != nullptr)
+    {
+        // Separated layout: data-page GC first. It rewrites key pages and so
+        // leaves garbage in the data files, which the pass below collects.
+        err = DoCompactValueFiles();
+        CHECK_KV_ERR(err);
+        // That pass copies pages, from the cache or from the data file. A key
+        // page data-page GC just rewrote is in neither until its write has
+        // completed: it becomes a cache entry of the task's mapping only
+        // then, and a file counts as sealed once its last page is allocated,
+        // while the page may still be in the append buffer. Wait for the
+        // task's own writes so it can read them back. This is not a sync.
+        err = WaitWrite();
+        CHECK_KV_ERR(err);
+    }
+
     MovingCachedPages moving_cached(
         opts->data_append_mode ? cow_meta_.mapper_->MappingCount() : 0);
     if (opts->data_append_mode)
@@ -158,6 +212,7 @@ KvError BackgroundWrite::Compact()
     err = UpdateMeta(/*trigger_compact=*/false);
     CHECK_KV_ERR(err);
     moving_cached.Finish();
+    shard->KvSepCounters().Add(KvSeparationStats::kFileGcPassesCompaction);
     RunFileGc();
     LOG(INFO) << "finish compaction on " << tbl_ident_;
     return KvError::NoError;
@@ -222,6 +277,7 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
     move_batch_fp_ids.reserve(max_move_batch);
 
     KvError err = KvError::NoError;
+    KvSeparationCounters &counters = shard->KvSepCounters();
     auto it_low = fp_ids.begin();
     auto it_high = fp_ids.begin();
     FileId begin_file_id = fp_ids.front().first >> opts->pages_per_file_shift;
@@ -266,6 +322,7 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
         }
 
         // Compact this data file, copy all pages in this file to the back.
+        counters.Add(KvSeparationStats::kMappedGcFiles);
         for (auto it = it_low; it < it_high; it += max_move_batch)
         {
             YieldToLowPQ();
@@ -276,13 +333,26 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
             move_batch_fp_ids.clear();
             for (auto [fp_id, page_id] : batch_ids)
             {
+                // Take the cached copy through the task's own mapping, the
+                // one the position was selected from, never through the
+                // mapping the task started from: a page rewritten earlier in
+                // this task (a key page relocated by data-page GC) may still
+                // have its old version cached there, pinned by a reader, and
+                // moving that would bring a stale page back. Use the copy
+                // only if it is at the selected position; otherwise the page
+                // is read from that position.
                 MemCachedPage::Handle handle =
-                    cow_meta_.old_mapping_->GetSwizzlingHandle(page_id);
-                if (handle && !handle->IsDetached())
+                    mapper->GetMapping()->GetSwizzlingHandle(page_id);
+                if (handle && !handle->IsDetached() &&
+                    handle->GetFilePageId() == fp_id)
                 {
                     auto [_, new_fp_id] = AllocatePage(page_id);
                     FilePageId src_fp_id = handle->GetFilePageId();
                     handle->SetFilePageId(new_fp_id);
+                    counters.Add(
+                        TypeOfPage(handle->PagePtr()) == PageType::Data
+                            ? KvSeparationStats::kMappedGcKeyPagesCached
+                            : KvSeparationStats::kMappedGcIndexPagesCached);
                     err = WritePage(handle, new_fp_id);
                     CHECK_KV_ERR(err);
                     moving_cached.Add(std::move(handle), src_fp_id);
@@ -311,6 +381,19 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
                     continue;
                 }
                 auto [_, new_fp_id] = AllocatePage(page_id);
+                switch (TypeOfPage(move_batch_buf[i].Ptr()))
+                {
+                case PageType::Data:
+                    counters.Add(KvSeparationStats::kMappedGcKeyPagesRead);
+                    break;
+                case PageType::NonLeafIndex:
+                case PageType::LeafIndex:
+                    counters.Add(KvSeparationStats::kMappedGcIndexPagesRead);
+                    break;
+                default:
+                    counters.Add(KvSeparationStats::kMappedGcOtherPagesRead);
+                    break;
+                }
                 err = WritePage(std::move(move_batch_buf[i]), new_fp_id);
                 CHECK_KV_ERR(err);
                 i++;
@@ -327,6 +410,692 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
     assert(allocator->SpaceSize() >= mapping_cnt);
     assert(mapper->DebugStat());
     return KvError::NoError;
+}
+
+KvError BackgroundWrite::FindLivePointer(std::string_view key,
+                                         FilePageId position,
+                                         ValuePointer &ptr,
+                                         bool &live)
+{
+    live = false;
+    PageId leaf_id = MaxPageId;
+    KvError err = shard->IndexManager()->SeekIndex(
+        cow_meta_.mapper_->GetMapping(), cow_meta_.root_id_, key, leaf_id);
+    CHECK_KV_ERR(err);
+    if (leaf_id == MaxPageId)
+    {
+        return KvError::NoError;
+    }
+    // Key pages are cached; a miss costs one read of the key page.
+    auto [leaf, load_err] = LoadDataPage(leaf_id);
+    CHECK_KV_ERR(load_err);
+    DataPageIter iter(&leaf, Options());
+    if (!iter.Seek(key) || Comp()->Compare(iter.Key(), key) != 0 ||
+        iter.Kind() != ValueKind::Pointer)
+    {
+        return KvError::NoError;
+    }
+    if (!ValuePointer::Decode(iter.Value(), ptr))
+    {
+        LOG(ERROR) << "malformed value pointer in " << tbl_ident_;
+        return KvError::Corrupted;
+    }
+    live = ptr.position_ == position;
+    return KvError::NoError;
+}
+
+void BackgroundWrite::AddRelocation(std::string_view key,
+                                    FilePageId old_position,
+                                    const ValuePointer &new_ptr)
+{
+    std::string encoded;
+    new_ptr.AppendTo(encoded);
+    if (relocations_.size() == relocations_.capacity())
+    {
+        GrowRelocations();
+    }
+    // See BatchWriteTask::relocating_: the timestamp field carries the
+    // position the entry was copied from.
+    relocations_.emplace_back(
+        std::string(key), std::move(encoded), old_position, WriteOp::Upsert);
+}
+
+void BackgroundWrite::GrowRelocations()
+{
+    constexpr size_t records_per_poll = 64;
+    std::vector<WriteDataEntry> grown;
+    grown.reserve(std::max<size_t>(1024, relocations_.capacity() * 2));
+    // Nothing else touches either vector while the task is yielded.
+    for (size_t i = 0; i < relocations_.size(); i++)
+    {
+        grown.push_back(std::move(relocations_[i]));
+        if ((i & (records_per_poll - 1)) == records_per_poll - 1)
+        {
+            MaybeYield();
+        }
+    }
+    ClearRelocations();
+    relocations_.swap(grown);
+}
+
+void BackgroundWrite::ClearRelocations()
+{
+    constexpr size_t records_per_poll = 256;
+    while (relocations_.size() > records_per_poll)
+    {
+        relocations_.erase(relocations_.end() - records_per_poll,
+                           relocations_.end());
+        MaybeYield();
+    }
+    relocations_.clear();
+}
+
+KvError BackgroundWrite::PackRelocatedEntries(std::vector<GcEntry> &pending,
+                                              bool final)
+{
+    const Comparator *cmp = shard->IndexManager()->GetComparator();
+    const size_t page_size = Options()->data_page_size;
+    auto key_less = [cmp](const GcEntry &lhs, const GcEntry &rhs)
+    { return cmp->Compare(lhs.key_, rhs.key_) < 0; };
+
+    std::vector<size_t> sizes;
+    size_t begin = 0;
+    while (begin < pending.size())
+    {
+        // Entries are sorted inside a data page, as the page format requires;
+        // there is no order across the pages GC writes. So only the entries
+        // that can share the next page are sorted: a page of them by raw
+        // size, which is never fewer than the page takes. Sorting the whole
+        // read batch at once would hold the shard thread for the length of
+        // that sort (thousands of entries when values are small). Those the
+        // page has no room for are grouped again for the next page.
+        size_t group_end = begin;
+        size_t raw = 0;
+        while (group_end < pending.size() && raw < page_size)
+        {
+            raw += pending[group_end].key_.size() +
+                   pending[group_end].value_.size();
+            ++group_end;
+        }
+        std::sort(
+            pending.begin() + begin, pending.begin() + group_end, key_less);
+
+        value_page_builder_.Reset();
+        sizes.clear();
+        size_t end = begin;
+        while (end < group_end)
+        {
+            const GcEntry &e = pending[end];
+            const size_t before = value_page_builder_.CurrentSizeEstimate();
+            if (!value_page_builder_.Add(e.key_,
+                                         e.value_,
+                                         ValueKind::Normal,
+                                         e.ts_,
+                                         e.expire_ts_,
+                                         e.compression_))
+            {
+                break;
+            }
+            sizes.push_back(value_page_builder_.CurrentSizeEstimate() - before);
+            ++end;
+        }
+        CHECK(end > begin) << "relocated entry does not fit in an empty page";
+        if (end == pending.size() && !final)
+        {
+            // The page is not full: carry its entries into the next batch.
+            break;
+        }
+
+        std::string_view view = value_page_builder_.Finish();
+        Page page(true);
+        std::memcpy(page.Ptr(), view.data(), view.size());
+        EncodeFixed32(page.Ptr() + DataPage::prev_page_offset, MaxPageId);
+        EncodeFixed32(page.Ptr() + DataPage::next_page_offset, MaxPageId);
+        const FilePageId position = AllocateValuePage();
+        KvError err = WriteValuePage(std::move(page), position);
+        CHECK_KV_ERR(err);
+        for (size_t i = begin; i < end; ++i)
+        {
+            AddRelocation(pending[i].key_,
+                          pending[i].old_position_,
+                          ValuePointer{position, sizes[i - begin]});
+        }
+        begin = end;
+    }
+    value_page_builder_.Reset();
+    pending.erase(pending.begin(), pending.begin() + begin);
+    return KvError::NoError;
+}
+
+KvError BackgroundWrite::RelocateOverflowValue(
+    std::string_view key,
+    std::string_view head_field,
+    uint64_t ts,
+    uint64_t expire_ts,
+    compression::CompressionType compression_kind,
+    const ValuePointer &old_ptr)
+{
+    const KvOptions *opts = Options();
+    const uint32_t page_size = opts->data_page_size;
+    const size_t payload_cap = page_size - continuation_payload_offset;
+    const uint32_t batch_pages = std::max<uint32_t>(
+        1,
+        static_cast<uint32_t>(std::min<uint64_t>(opts->non_page_io_batch_size,
+                                                 kValueGcReadBytes) /
+                              page_size));
+
+    uint64_t total_len = 0;
+    if (!GetVarint64(&head_field, &total_len) || head_field.size() > total_len)
+    {
+        return KvError::Corrupted;
+    }
+
+    // The bytes read from the old entry and not yet written to the new one.
+    // It holds one read batch of the value at a time, never the whole value.
+    std::string fifo(head_field);
+    size_t fifo_off = 0;
+    uint64_t src_remaining = total_len - head_field.size();
+    uint64_t src_pages = old_ptr.ContinuationPages(page_size);
+    FilePageId src_pos = old_ptr.position_ + 1;
+    if ((src_remaining + payload_cap - 1) / payload_cap != src_pages)
+    {
+        return KvError::Corrupted;
+    }
+
+    auto refill = [&]() -> KvError
+    {
+        if (fifo_off > 0)
+        {
+            fifo.erase(0, fifo_off);
+            fifo_off = 0;
+        }
+        const uint32_t cnt =
+            static_cast<uint32_t>(std::min<uint64_t>(src_pages, batch_pages));
+        gc_value_buf_.resize(static_cast<size_t>(cnt) * page_size);
+        // The value's pages may lie in the files that follow the victim.
+        KvError err = IoMgr()->ReadValuePages(
+            tbl_ident_, src_pos, cnt, gc_value_buf_.data());
+        CHECK_KV_ERR(err);
+        CountGcValueRead(src_pos, cnt);
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            const char *p =
+                gc_value_buf_.data() + static_cast<size_t>(i) * page_size;
+            if (TypeOfPage(p) != PageType::Continuation ||
+                DecodeFixed64(p + continuation_head_fp_offset) !=
+                    old_ptr.position_)
+            {
+                return KvError::Corrupted;
+            }
+            const size_t len = static_cast<size_t>(
+                std::min<uint64_t>(src_remaining, payload_cap));
+            fifo.append(p + continuation_payload_offset, len);
+            src_remaining -= len;
+        }
+        src_pos += cnt;
+        src_pages -= cnt;
+        return KvError::NoError;
+    };
+
+    // The new entry starts a data page of its own. That wastes nothing,
+    // because the value fills the page, and it keeps the entry last in its
+    // page without regard to the other entries the round is packing. Its
+    // head needs all of the value or at least a page of it.
+    while (fifo.size() < total_len && fifo.size() < page_size && src_pages > 0)
+    {
+        KvError err = refill();
+        CHECK_KV_ERR(err);
+    }
+    value_page_builder_.Reset();
+    size_t head_size = 0;
+    const size_t placed = value_page_builder_.AddOverflowHead(
+        key, total_len, fifo, ts, expire_ts, compression_kind, head_size);
+    CHECK(placed > 0) << "overflow entry does not fit in an empty page";
+    std::string_view view = value_page_builder_.Finish();
+    Page head_page(true);
+    std::memcpy(head_page.Ptr(), view.data(), view.size());
+    EncodeFixed32(head_page.Ptr() + DataPage::prev_page_offset, MaxPageId);
+    EncodeFixed32(head_page.Ptr() + DataPage::next_page_offset, MaxPageId);
+    const FilePageId head_pos = AllocateValuePage();
+    KvError err = WriteValuePage(std::move(head_page), head_pos);
+    value_page_builder_.Reset();
+    CHECK_KV_ERR(err);
+    fifo_off = placed;
+
+    uint64_t written = placed;
+    uint64_t continuation_pages = 0;
+    while (written < total_len)
+    {
+        while (fifo.size() - fifo_off < payload_cap && src_pages > 0)
+        {
+            err = refill();
+            CHECK_KV_ERR(err);
+        }
+        const size_t len = std::min(payload_cap, fifo.size() - fifo_off);
+        if (len == 0)
+        {
+            return KvError::Corrupted;
+        }
+        Page page(true);
+        char *p = page.Ptr();
+        std::memset(p, 0, page_size);
+        SetPageType(p, PageType::Continuation);
+        EncodeFixed64(p + continuation_head_fp_offset, head_pos);
+        std::memcpy(
+            p + continuation_payload_offset, fifo.data() + fifo_off, len);
+        const FilePageId pos = AllocateValuePage();
+        assert(pos == head_pos + continuation_pages + 1);
+        err = WriteValuePage(std::move(page), pos);
+        CHECK_KV_ERR(err);
+        fifo_off += len;
+        written += len;
+        ++continuation_pages;
+    }
+
+    CountOverflowValue(head_pos, continuation_pages);
+    AddRelocation(
+        key,
+        old_ptr.position_,
+        ValuePointer{head_pos, head_size + continuation_pages * page_size});
+    return KvError::NoError;
+}
+
+KvError BackgroundWrite::DoCompactValueFiles()
+{
+    DataStream *stream = cow_meta_.data_stream_.get();
+    const KvOptions *opts = Options();
+    ClearRelocations();
+    gc_found_.clear();
+    if (cow_meta_.root_id_ == MaxPageId)
+    {
+        return KvError::NoError;
+    }
+    // Victims are chosen once, with the head as it is now. A file the round
+    // itself fills and seals is not a victim of this round.
+    //
+    // They come least live first and are collected in that order, because
+    // the round may end before the last one: after each victim it gives the
+    // partition to a waiting write, or its place to a partition waiting for
+    // one of the shard's compaction rounds
+    // (KvOptions::max_compact_concurrency), provided the sealed files
+    // without the victims done so far are back at or under the trigger
+    // threshold. Until then it keeps going, whoever is waiting: a round that
+    // yielded earlier would leave the partition over the threshold under a
+    // steady write load, where a write is always waiting, and fall behind.
+    // With nobody waiting it collects every victim. The victims left over
+    // stay in the live table; they are collected when write commits take
+    // the partition over the threshold again.
+    std::vector<FileId> victims =
+        stream->SelectVictims(opts->file_amplify_factor);
+    if (victims.empty())
+    {
+        return KvError::NoError;
+    }
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::kValueGcRounds);
+    gc_victims_.clear();
+    gc_victims_.insert(victims.begin(), victims.end());
+    /** Adds the round's duration to the counters on every way out. */
+    struct RoundTimer
+    {
+        std::chrono::steady_clock::time_point start_{
+            std::chrono::steady_clock::now()};
+        ~RoundTimer()
+        {
+            shard->KvSepCounters().Add(
+                KvSeparationStats::kValueGcRoundUs,
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start_)
+                    .count());
+        }
+    } round_timer;
+    int64_t excess = stream->AmplificationExcess(opts->file_amplify_factor);
+    // Victims whose scan has finished, and the overflow entries relocated
+    // from a victim that begins in the middle of their value (by the position
+    // of the entry's data page): if the file holding such an entry is
+    // collected later in the round, the entry is not relocated twice.
+    absl::flat_hash_set<FileId> scanned;
+    absl::flat_hash_set<FilePageId> relocated_heads;
+    size_t victims_done = 0;
+
+    const uint32_t page_size = opts->data_page_size;
+    const uint32_t pages_per_file = stream->PagesPerFile();
+    const uint32_t batch_pages = std::max<uint32_t>(
+        1,
+        static_cast<uint32_t>(std::min<uint64_t>(opts->non_page_io_batch_size,
+                                                 kValueGcReadBytes) /
+                              page_size));
+    std::vector<GcEntry> pending;
+
+    // Count a live entry's bytes for every file it has bytes in, the way the
+    // live table counts them.
+    auto count_found = [&](const ValuePointer &ptr)
+    {
+        stream->ForEachShareOf(ptr,
+                               [&](FileId file_id, uint64_t bytes)
+                               { gc_found_[file_id] += bytes; });
+    };
+
+    KvError err = KvError::NoError;
+    for (FileId victim : victims)
+    {
+        const uint64_t live = stream->LiveBytes(victim);
+        FilePageId pos = stream->FirstPositionOf(victim);
+        const FilePageId file_end = pos + pages_per_file;
+        // Until the first data page: continuation pages here belong to a
+        // value whose entry is in an earlier file.
+        bool before_first_entry = true;
+        // Reading stops as soon as the live bytes found reach the file's
+        // live bytes: nothing after that point is live.
+        while (pos < file_end && gc_found_[victim] < live)
+        {
+            MaybeYield();
+            const uint32_t cnt = static_cast<uint32_t>(
+                std::min<uint64_t>(batch_pages, file_end - pos));
+            gc_scan_buf_.resize(static_cast<size_t>(cnt) * page_size);
+            // Pages of a victim can be unwritten (a file sealed before it was
+            // full) or left by a task that did not commit, so checksums are
+            // checked page by page here, not by the read.
+            err = IoMgr()->ReadValuePages(tbl_ident_,
+                                          pos,
+                                          cnt,
+                                          gc_scan_buf_.data(),
+                                          /*verify_checksum=*/false);
+            if (err == KvError::EndOfFile)
+            {
+                // The file is shorter than a full file: nothing was written
+                // past this point.
+                err = KvError::NoError;
+                break;
+            }
+            CHECK_KV_ERR(err);
+            CountGcValueRead(pos, cnt);
+
+            for (uint32_t i = 0; i < cnt && gc_found_[victim] < live; ++i)
+            {
+                // One read batch is hundreds of pages, each checksummed and
+                // each of its entries looked up in the tree: with the key
+                // pages cached none of that waits for I/O, so the scan has
+                // to give the thread back by itself. Nothing is borrowed from
+                // the cache at this point or at the one in the entry loop
+                // below: the pages are in this task's buffer.
+                MaybeYield();
+                const char *p =
+                    gc_scan_buf_.data() + static_cast<size_t>(i) * page_size;
+                const FilePageId page_pos = pos + i;
+                if (!ValidateChecksum({p, page_size}))
+                {
+                    // Never written, or damaged. Reconciliation below tells
+                    // whether skipping it was safe.
+                    continue;
+                }
+                const PageType type = TypeOfPage(p);
+                if (type == PageType::Continuation)
+                {
+                    if (!before_first_entry)
+                    {
+                        // Belongs to the overflow entry before it, which was
+                        // handled when it was scanned.
+                        continue;
+                    }
+                    before_first_entry = false;
+                    // The victim begins in the middle of a value. head_fp
+                    // names the data page that holds its entry.
+                    const FilePageId head_fp =
+                        DecodeFixed64(p + continuation_head_fp_offset);
+                    const FileId head_file = stream->FileOf(head_fp);
+                    if (scanned.contains(head_file) ||
+                        stream->LiveBytes(head_file) == 0)
+                    {
+                        // Handled when its entry was scanned in this round,
+                        // or dead: its head file has left the live table.
+                        continue;
+                    }
+                    // Its file is not a victim, or is one the round has not
+                    // reached and may never reach: relocate the value from
+                    // here, and remember it in case the round gets there.
+                    // Read that one data page and check its overflow entry
+                    // like any other: at most one extra page read per victim.
+                    Page head_page(true);
+                    err = IoMgr()->ReadValuePages(
+                        tbl_ident_, head_fp, 1, head_page.Ptr());
+                    if (err == KvError::Corrupted)
+                    {
+                        err = KvError::NoError;
+                        continue;
+                    }
+                    CHECK_KV_ERR(err);
+                    CountGcValueRead(head_fp, 1);
+                    if (TypeOfPage(head_page.Ptr()) != PageType::Data)
+                    {
+                        continue;
+                    }
+                    // An overflow entry is the last entry of its page.
+                    DataPageIter head_iter(
+                        std::string_view(head_page.Ptr(), page_size), opts);
+                    std::string last_key;
+                    std::string_view last_value;
+                    ValueKind last_kind = ValueKind::Normal;
+                    uint64_t last_ts = 0;
+                    uint64_t last_expire = 0;
+                    compression::CompressionType last_comp =
+                        compression::CompressionType::None;
+                    while (head_iter.Next())
+                    {
+                        last_key.assign(head_iter.Key());
+                        last_value = head_iter.Value();
+                        last_kind = head_iter.Kind();
+                        last_ts = head_iter.Timestamp();
+                        last_expire = head_iter.ExpireTs();
+                        last_comp = head_iter.CompressionType();
+                    }
+                    if (last_kind != ValueKind::Overflow)
+                    {
+                        continue;
+                    }
+                    ValuePointer ptr;
+                    bool is_live = false;
+                    err = FindLivePointer(last_key, head_fp, ptr, is_live);
+                    CHECK_KV_ERR(err);
+                    if (is_live)
+                    {
+                        count_found(ptr);
+                        err = RelocateOverflowValue(last_key,
+                                                    last_value,
+                                                    last_ts,
+                                                    last_expire,
+                                                    last_comp,
+                                                    ptr);
+                        CHECK_KV_ERR(err);
+                        relocated_heads.insert(head_fp);
+                    }
+                    continue;
+                }
+                if (type != PageType::Data)
+                {
+                    continue;
+                }
+                before_first_entry = false;
+
+                // Each key in the page is looked up in its key page. An
+                // entry is live when the key page holds a pointer to this
+                // page's position for that key.
+                DataPageIter iter(std::string_view(p, page_size), opts);
+                while (iter.Next())
+                {
+                    ValuePointer ptr;
+                    bool is_live = false;
+                    err = FindLivePointer(iter.Key(), page_pos, ptr, is_live);
+                    CHECK_KV_ERR(err);
+                    // A page of small values has a hundred entries or more.
+                    MaybeYield();
+                    if (!is_live)
+                    {
+                        continue;
+                    }
+                    if (iter.Kind() == ValueKind::Overflow &&
+                        relocated_heads.contains(page_pos))
+                    {
+                        // Relocated, and counted for every file it has bytes
+                        // in, when a victim that begins inside this value was
+                        // scanned earlier in the round.
+                        continue;
+                    }
+                    count_found(ptr);
+                    if (iter.Kind() == ValueKind::Overflow)
+                    {
+                        err = RelocateOverflowValue(iter.Key(),
+                                                    iter.Value(),
+                                                    iter.Timestamp(),
+                                                    iter.ExpireTs(),
+                                                    iter.CompressionType(),
+                                                    ptr);
+                        CHECK_KV_ERR(err);
+                    }
+                    else
+                    {
+                        GcEntry &e = pending.emplace_back();
+                        e.key_.assign(iter.Key());
+                        e.value_.assign(iter.Value());
+                        e.ts_ = iter.Timestamp();
+                        e.expire_ts_ = iter.ExpireTs();
+                        e.compression_ = iter.CompressionType();
+                        e.old_position_ = page_pos;
+                    }
+                }
+            }
+            // Pack the live entries of this read batch into new data pages;
+            // those that do not fill a page wait for the next batch.
+            err = PackRelocatedEntries(pending, /*final=*/false);
+            CHECK_KV_ERR(err);
+            pos += cnt;
+        }
+        scanned.insert(victim);
+        ++victims_done;
+        excess -= stream->GcGain(victim, opts->file_amplify_factor);
+        if (excess <= 0 && victims_done < victims.size() &&
+            (shard->HasWaitingWrite(tbl_ident_) || shard->HasWaitingCompact()))
+        {
+            // Back under the threshold, and a write of this partition is
+            // waiting or another partition is waiting for one of the shard's
+            // compaction rounds (KvOptions::max_compact_concurrency): the
+            // round ends with the victims done so far.
+            counters.Add(KvSeparationStats::kValueGcRoundsEndedEarly);
+            break;
+        }
+    }
+    victims.resize(victims_done);
+    counters.Add(KvSeparationStats::kValueGcVictims, victims_done);
+    err = PackRelocatedEntries(pending, /*final=*/true);
+    CHECK_KV_ERR(err);
+    // The live entries are copied; no key page points at a copy yet.
+    TEST_KILL_POINT("ValueGc:Relocated")
+
+    // Reconcile each victim: the bytes of the live entries found in it must
+    // equal its live bytes in the table. A shortfall means it holds live
+    // entries the round could not read (a damaged page). Such a victim is not
+    // emptied: its location records are dropped, so it stays in the live
+    // table with its live bytes unchanged, and the copies already appended
+    // for it are garbage in the new file.
+    absl::flat_hash_set<FileId> unreconciled;
+    for (FileId victim : victims)
+    {
+        const uint64_t found = gc_found_[victim];
+        const uint64_t live = stream->LiveBytes(victim);
+        if (found != live)
+        {
+            LOG(ERROR) << "data-page GC: value file " << victim << " of "
+                       << tbl_ident_ << " is corrupted: found " << found
+                       << " live bytes, the live table has " << live
+                       << "; the file is kept";
+            unreconciled.insert(victim);
+            // Later rounds leave the file alone.
+            stream->Quarantine(victim);
+        }
+    }
+    if (!unreconciled.empty())
+    {
+        counters.Add(KvSeparationStats::kValueGcUnreconciled,
+                     unreconciled.size());
+        std::erase_if(
+            relocations_,
+            [&](const WriteDataEntry &entry) {
+                return unreconciled.contains(stream->FileOf(entry.timestamp_));
+            });
+    }
+    if (relocations_.empty())
+    {
+        return KvError::NoError;
+    }
+
+    // Rewrite the key pages: the location records are sorted by key and
+    // applied through the leaf merge, each key page being written once. A
+    // round relocates tens of thousands of entries, so the sort yields.
+    const Comparator *cmp = shard->IndexManager()->GetComparator();
+    HeapSortWithYield(
+        relocations_,
+        [cmp](const WriteDataEntry &lhs, const WriteDataEntry &rhs)
+        { return cmp->Compare(lhs.key_, rhs.key_) < 0; });
+    SetBatch(relocations_);
+    counters.Add(KvSeparationStats::kValueGcEntriesRelocated,
+                 relocations_.size());
+    const uint64_t leaves_before = leaf_pages_written_;
+    relocating_ = true;
+    // Expired entries are left to the TTL cleanup, which knows the clock that
+    // decides about them.
+    err = ApplyBatch(cow_meta_.root_id_, /*update_ttl=*/false, /*now_ms=*/0);
+    relocating_ = false;
+    ClearRelocations();
+    const uint64_t key_pages = leaf_pages_written_ - leaves_before;
+    counters.Add(KvSeparationStats::kValueGcKeyPagesRewritten, key_pages);
+    counters.Add(KvSeparationStats::kValueGcKeyPageBytes,
+                 key_pages * page_size);
+    CHECK_KV_ERR(err);
+    // The key pages are rewritten; the round is not in the manifest yet.
+    TEST_KILL_POINT("ValueGc:KeyPages")
+
+    // What the round reclaimed: every file it took live bytes from that has
+    // none left now. Those are the victims that reconciled, and any other
+    // file that held nothing but the tail of a value relocated from one.
+    uint64_t emptied = 0;
+    for (const auto &[file_id, found] : gc_found_)
+    {
+        if (stream->LiveBytes(file_id) == 0)
+        {
+            ++emptied;
+        }
+    }
+    counters.Add(KvSeparationStats::kValueGcReclaimedBytes,
+                 emptied * stream->FileBytes());
+    return KvError::NoError;
+}
+
+void BackgroundWrite::CountGcValueRead(FilePageId position, uint32_t page_cnt)
+{
+    const DataStream *stream = cow_meta_.data_stream_.get();
+    const uint32_t page_size = stream->PageSize();
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::kValueGcBytesRead,
+                 uint64_t{page_cnt} * page_size);
+    uint64_t outside = 0;
+    while (page_cnt > 0)
+    {
+        const FileId file_id = stream->FileOf(position);
+        const FilePageId file_end = stream->FirstPositionOf(file_id + 1);
+        const uint32_t run = static_cast<uint32_t>(
+            std::min<uint64_t>(page_cnt, file_end - position));
+        if (!gc_victims_.contains(file_id))
+        {
+            outside += run;
+        }
+        position += run;
+        page_cnt -= run;
+    }
+    if (outside != 0)
+    {
+        counters.Add(KvSeparationStats::kValueGcBytesReadOutside,
+                     outside * page_size);
+    }
 }
 
 KvError BackgroundWrite::DoCompactSegmentFile()
@@ -580,6 +1349,15 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag,
             ? meta->segment_mapper_->FilePgAllocator()->MaxFilePageId()
             : 0;
 
+    // An archive of a separated partition carries the data stream's head
+    // and the file live table, which pins every value file it references.
+    std::string separated_section;
+    if (meta->data_stream_ != nullptr)
+    {
+        meta->data_stream_->AppendSnapshotSection(separated_section,
+                                                  branch_metadata.file_ranges);
+    }
+
     std::string_view snapshot = wal_builder_.Snapshot(root,
                                                       ttl_root,
                                                       mapping,
@@ -587,7 +1365,8 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag,
                                                       dict_bytes,
                                                       branch_metadata,
                                                       seg_mapping,
-                                                      max_seg_fp_id);
+                                                      max_seg_fp_id,
+                                                      separated_section);
 
     const std::string generated_tag =
         tag.empty() ? std::to_string(utils::UnixTs<chrono::microseconds>())
@@ -613,6 +1392,14 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag,
 
     if (files != nullptr)
     {
+        if (!separated_section.empty())
+        {
+            // The caller copies the files it is given to another node, and
+            // value files are not among them.
+            LOG(ERROR) << "Cannot list the files of the archive of partition "
+                       << tbl_ident_ << ": it is in the separated layout";
+            return KvError::UnsupportedFormat;
+        }
         // The archive is written, so nothing it refers to can go away while
         // the files are listed.
         return ListArchivedFiles(mapping,
@@ -734,8 +1521,29 @@ KvError BackgroundWrite::CreateBranch(std::string_view branch_name)
         dict_bytes = meta->compression_->DictionaryBytes();
     }
 
-    std::string_view snapshot = wal_builder_.Snapshot(
-        root, ttl_root, mapping, new_max_fp_id, dict_bytes, branch_metadata);
+    // A branch of a separated partition inherits the live table. Its data
+    // stream starts at the next value file id, as its mapped stream starts at
+    // the next data file id, so the parent's tail value file is sealed early
+    // from the branch's point of view.
+    std::string separated_section;
+    if (meta->data_stream_ != nullptr)
+    {
+        DataStream branch_stream(*meta->data_stream_);
+        branch_stream.LeaveTailFile();
+        branch_stream.AppendSnapshotSection(separated_section,
+                                            branch_metadata.file_ranges);
+    }
+
+    std::string_view snapshot =
+        wal_builder_.Snapshot(root,
+                              ttl_root,
+                              mapping,
+                              new_max_fp_id,
+                              dict_bytes,
+                              branch_metadata,
+                              /*segment_mapping=*/nullptr,
+                              /*max_segment_fp_id=*/0,
+                              separated_section);
 
     // The CURRENT_TERM file is NOT created here.  It will be created
     // when a data store shard is attached to a store instance with this

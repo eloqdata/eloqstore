@@ -256,9 +256,26 @@ class ClientOptions:
     fd_limit: int = 10000
     buffer_pool_size: int = 128 * 1024 * 1024
     num_threads: int = 1
+    #: Append pages to the data files instead of updating them in place.
+    data_append_mode: bool = False
+    #: Keep values in value files and only keys in the tree's leaves, for the
+    #: partitions created from now on. Needs ``data_append_mode``; works for
+    #: local and cloud stores, not with a standby.
+    kv_separation: bool = False
+    #: Value file size as ``1 << shift`` pages (8 MiB with 4 KiB pages). It
+    #: must not change for an existing store.
+    value_pages_per_file_shift: int = 11
+    #: Compaction rounds one shard runs at a time; 0 means no limit.
+    max_compact_concurrency: int = 1
 
     def __post_init__(self) -> None:
         self.partition_id = _validate_uint("partition_id", self.partition_id, 32)
+        self.value_pages_per_file_shift = _validate_uint(
+            "value_pages_per_file_shift", self.value_pages_per_file_shift, 8
+        )
+        self.max_compact_concurrency = _validate_uint(
+            "max_compact_concurrency", self.max_compact_concurrency, 32
+        )
         self.term = _validate_uint("term", self.term, 64)
         self.partition_group_id = _validate_uint(
             "partition_group_id", self.partition_group_id, 32
@@ -865,6 +882,18 @@ class Client:
             lib().CEloqStore_Options_SetOverflowPointers(
                 opts, options.overflow_pointers
             )
+            # Only what was asked for: an options file may have set these.
+            if options.data_append_mode:
+                lib().CEloqStore_Options_SetDataAppendMode(opts, True)
+            if options.kv_separation:
+                lib().CEloqStore_Options_SetKvSeparation(opts, True)
+                lib().CEloqStore_Options_SetValuePagesPerFileShift(
+                    opts, options.value_pages_per_file_shift
+                )
+            if options.max_compact_concurrency != 1:
+                lib().CEloqStore_Options_SetMaxCompactConcurrency(
+                    opts, options.max_compact_concurrency
+                )
             if not lib().CEloqStore_Options_Validate(opts):
                 raise EloqStoreError(1, last_error() or "invalid client options")
             self._handle = lib().CEloqStore_Create(opts)

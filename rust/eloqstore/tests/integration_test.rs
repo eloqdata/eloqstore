@@ -193,6 +193,68 @@ fn test_start_with_branch_api() {
 }
 
 #[test]
+fn test_kv_separation_options() {
+    let root = temp_path("eloqstore-rust-kvsep");
+    let store_path = root.join("data");
+    fs::create_dir_all(&store_path).expect("Failed to create store path");
+    let table = TableIdentifier::new("sep_table", 0).expect("Failed to create table");
+    let ts = timestamp();
+    let value = vec![b'v'; 1000];
+
+    let configure = |opts: &mut Options| {
+        opts.set_num_threads(1).expect("Failed to set threads");
+        opts.set_data_append_mode(true);
+        opts.set_kv_separation(true);
+        opts.set_value_pages_per_file_shift(8);
+        opts.set_max_compact_concurrency(1);
+        opts.add_store_path(&store_path)
+            .expect("Failed to add store path");
+    };
+
+    let mut opts = Options::new().expect("Failed to create options");
+    configure(&mut opts);
+    let mut store = EloqStore::new(&opts).expect("Failed to create store");
+    store.start().expect("Failed to start store");
+    for i in 0..600u32 {
+        store
+            .put(&table, format!("key{:05}", i).as_bytes(), &value, ts)
+            .expect("PUT");
+    }
+    store.stop();
+
+    // The values went to value files of 256 pages each.
+    let mut value_files = 0;
+    for dir in fs::read_dir(&store_path).expect("read store path") {
+        let dir = dir.expect("dir entry").path();
+        if !dir.is_dir() {
+            continue;
+        }
+        for file in fs::read_dir(&dir).expect("read partition directory") {
+            let file = file.expect("file entry");
+            if file.file_name().to_string_lossy().starts_with("value_") {
+                assert_eq!(file.metadata().expect("metadata").len(), 256 * 4096);
+                value_files += 1;
+            }
+        }
+    }
+    assert!(value_files >= 2, "expected value files, found {}", value_files);
+
+    let mut reopened_opts = Options::new().expect("Failed to create options");
+    configure(&mut reopened_opts);
+    let mut reopened = EloqStore::new(&reopened_opts).expect("Failed to create reopened store");
+    reopened.start().expect("Failed to restart store");
+    assert_eq!(
+        reopened.get(&table, b"key00000").expect("GET"),
+        Some(value.clone())
+    );
+    assert_eq!(
+        reopened.get(&table, b"key00599").expect("GET"),
+        Some(value.clone())
+    );
+    reopened.stop();
+}
+
+#[test]
 fn test_load_from_ini_and_disk_persistence() {
     let root = temp_path("eloqstore-rust-ini");
     let store_path = root.join("data");

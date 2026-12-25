@@ -51,6 +51,14 @@ when the file exceeds `manifest_limit`, the writer instead writes a fresh
 snapshot to a temp file and atomically renames it (`SwitchManifest`). In
 cloud mode each append also uploads the manifest object (doc 07).
 
+A partition in the separated layout (doc 11) appends one more section to the
+snapshot payload and to each log payload, after the segment sections: the
+head of its data stream, the value-file maximum of each branch range, and the
+file live table (whole in a snapshot, changed files in a log record). The
+presence of the snapshot section is what marks the partition as separated;
+`Replayer::GetDataStream` hands the rebuilt `DataStream` to the root. A
+classic partition's manifest carries no such bytes.
+
 ## Replay
 
 `Replayer::Replay(ManifestFile*)` parses the snapshot, then applies log
@@ -59,6 +67,23 @@ watermarks. A corrupt or torn record stops replay at the last valid boundary
 (`corrupted_log_found_`, `file_size_before_corrupted_log_`) — torn tails from
 crashes are expected and safely truncated. `GetMapper`/`GetSegmentMapper`
 materialize fresh `PageMapper`s with correctly seeded allocators.
+
+**A manifest this binary does not fully understand is refused.** A record is
+a fixed sequence of sections and a later format adds its sections at the end.
+If bytes are left after the last section the replayer knows, the manifest was
+written by a newer binary: `Replay` returns `KvError::UnsupportedFormat` and
+the partition is not opened. Ignoring the bytes would drop the state they
+describe the next time the manifest is rewritten. Every use of a partition
+starts with a replay of its manifest (open, reopen, file GC, snapshot
+install), so nothing of such a partition is read, written or deleted. A new
+manifest section must therefore be appended after the existing ones, and
+only for partitions that need it. The segment mapping section is optional and
+carries no tag, so whatever follows the branch metadata is taken for it: a
+format that appends a section has to write the segment mapping section
+first, empty if need be. Bytes there that do not hold together as that
+section (a length that runs past the record) are refused too; bytes that
+happen to parse as one are not caught, so the rule above is what makes the
+guard exact.
 
 Replay is the *single* restore path, used by:
 
@@ -89,7 +114,8 @@ Store-root level (cloud bucket root in cloud mode):
 `CURRENT_TERM_<branch>_<pg_id>` — content is the current term number.
 
 Data/segment files are sized by `pages_per_file_shift` /
-`segments_per_file_shift`. `TypedFileId` (`include/types.h`) encodes
+`segments_per_file_shift`; value files of the separated layout by
+`value_pages_per_file_shift` (see `11-kv-separation.md`). `TypedFileId` (`include/types.h`) encodes
 data-vs-segment in the LSB (`file_id << 1 | is_segment`) so both kinds share
 one FD table and one branch-range lookup; sentinels near `MaxFileId` denote
 the manifest and directory FDs.

@@ -16,6 +16,7 @@
 #include "compression.h"
 #include "kv_options.h"
 #include "manifest_buffer.h"
+#include "storage/data_stream.h"
 #include "storage/mem_cached_page.h"
 #include "storage/page_mapper.h"
 #include "tasks/task.h"
@@ -34,14 +35,31 @@ namespace eloqstore
 //                 max_file_id(8B) | max_segment_file_id(8B) |
 //             max_segment_fp_id(varint64) |
 //             segment_mapping_bytes_len(4B) |
-//             segment_mapping_tbl(varint64...) ]
+//             segment_mapping_tbl(varint64...) |
+//             separated layout section (partitions in the separated layout
+//             only; its presence is what marks the partition as separated):
+//               layout_version(1B) | data_head(varint64) |
+//               branch_range_cnt(varint32) |
+//               per branch range: max_value_file_id(varint64) |
+//               live_tbl_bytes_len(4B) |
+//               per value file: file_id_delta(varint64) |
+//               live_bytes(varint64) ]
+// A separated partition always writes the segment mapping section, even when
+// it is empty, because the replayer finds that section by the bytes that
+// remain.
 //
 // For appended Manifest log, the structure is:
 // Header  :  [ Checksum(8B) | Root(4B) | TTL Root(4B) | Payload Len(4B) ]
 // LogBody :  [ mapping_bytes_len(4B) | mapping_bytes(varint64...) |
 //              BranchManifestMetadata (same layout as above) |
 //              segment_delta_bytes_len(4B) |
-//              segment_deltas(varint32+varint64 pairs...) ]
+//              segment_deltas(varint32+varint64 pairs...) |
+//              separated layout section (separated partitions only):
+//                data_head(varint64) | branch_range_cnt(varint32) |
+//                per branch range: max_value_file_id(varint64) |
+//                live_updates_bytes_len(4B) |
+//                per changed value file: file_id(varint64) |
+//                live_bytes(varint64), absolute; 0 removes the file ]
 class PageMapper;
 struct MappingSnapshot;
 class PageManager;
@@ -58,6 +76,18 @@ public:
      */
     void AppendBranchManifestMetadata(std::string_view branch_metadata);
     void AppendSegmentMapping(std::string_view segment_mapping);
+    /**
+     * @brief Append the separated layout's section to a manifest log record,
+     * after the segment mapping deltas.
+     * @param section The bytes of DataStream::AppendLogSection.
+     */
+    void AppendSeparatedSection(std::string_view section);
+    /**
+     * @param separated_section The bytes of
+     * DataStream::AppendSnapshotSection for a partition in the separated
+     * layout, empty for a classic partition. When it is not empty the
+     * segment mapping section is written even if @p segment_mapping is null.
+     */
     std::string_view Snapshot(PageId root_id,
                               PageId ttl_root,
                               const MappingSnapshot *mapping,
@@ -65,7 +95,8 @@ public:
                               std::string_view dict_bytes,
                               const BranchManifestMetadata &branch_metadata,
                               const MappingSnapshot *segment_mapping = nullptr,
-                              FilePageId max_segment_fp_id = 0);
+                              FilePageId max_segment_fp_id = 0,
+                              std::string_view separated_section = {});
 
     std::string_view Finalize(PageId new_root, PageId ttl_root);
     static bool ValidateChecksum(std::string_view record);
@@ -97,6 +128,12 @@ struct RootMeta
     PageId ttl_root_id_{MaxPageId};
     std::unique_ptr<PageMapper> mapper_{nullptr};
     std::unique_ptr<PageMapper> segment_mapper_{nullptr};
+    /**
+     * @brief The partition's data stream, when it is in the separated layout;
+     * null for a classic partition. Replaced as a whole when a write task
+     * commits, so a reader must not keep the pointer across a yield.
+     */
+    std::unique_ptr<DataStream> data_stream_{nullptr};
     absl::flat_hash_set<MappingSnapshot *> mapping_snapshots_;
     absl::flat_hash_set<MappingSnapshot *> segment_mapping_snapshots_;
     absl::flat_hash_set<MemCachedPage *> cached_pages_;
@@ -256,6 +293,8 @@ struct CowRootMeta
     PageId ttl_root_id_{MaxPageId};
     std::unique_ptr<PageMapper> mapper_{nullptr};
     std::unique_ptr<PageMapper> segment_mapper_{nullptr};
+    /// The task's own copy of the data stream (separated layout), or null.
+    std::unique_ptr<DataStream> data_stream_{nullptr};
     uint64_t manifest_size_{};
     MappingSnapshot::Ref old_mapping_{nullptr};
     MappingSnapshot::Ref old_segment_mapping_{nullptr};
