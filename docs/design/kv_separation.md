@@ -1679,7 +1679,12 @@ The model is unchanged.
     manifest in the cloud, nor the in-flight guard keeps, and then their
     copies in the local cache;
   - deleting a branch deletes its value files.
-- **Standby.** Replication must copy value files. The rsync job of the
+- **Standby.** Replication must copy value files. There are two ways to
+  replicate a local store. A push (`CheckpointPusher`) copies them: it sends
+  the files of an archive, which include the value files in its live table, and
+  follows the rule below for both tails. The rest of this item is about the
+  other one, a replica that pulls, which does not copy them yet and refuses
+  separated partitions. The rsync job of the
   standby service (`StandbyService::StartRsyncJob`) copies the files named
   `data_*` and nothing else, then the manifest. Left as it is, a standby
   would receive the manifest and the key pages without the value files they
@@ -1981,8 +1986,8 @@ stores:
 
 Not in the code yet:
 
-- Standby replication of value files. The option is refused with a standby
-  until then.
+- Replication of value files to a replica that pulls (`standby_master_addr`).
+  The option is refused there until then. Pushed copies include them.
 - Metrics per partition (the space gauges are per shard), and the benchmark
   tree's counters of device I/O by issuer and of scheduling
   (`eloqstore_qos_kvsep`), which were written for the benchmark and are not

@@ -15,11 +15,11 @@ status" there).
 
 ## What it is
 
-`KvOptions::kv_separation` (default off, requires `data_append_mode`; local
-and cloud stores, refused with a standby) makes every partition **created
-while it is on** use the separated layout. The layout is fixed for the life of the partition and is
-recorded in its manifest. Classic and separated partitions coexist in one
-store.
+`KvOptions::kv_separation` (default off, requires `data_append_mode`; refused
+with `standby_master_addr`, see "Standby" below) makes every partition
+**created while it is on** use the separated layout. The layout is fixed for
+the life of the partition and is recorded in its manifest. Classic and
+separated partitions coexist in one store.
 
 | | Classic | Separated |
 | --- | --- | --- |
@@ -422,8 +422,20 @@ data files (doc 07). What is specific to a second append stream:
   copies. `CloudStoreMgr::DeleteBranchFiles` deletes a branch's value files
   with its data files.
 
-Standby replication of value files is not implemented; `kv_separation` is
-refused with `enable_local_standby`.
+## Standby
+
+- **Pushed copies** (`CheckpointPusher`, doc 07) work in both layouts.
+  `CreateArchive` lists the value files in the live table of the archive
+  (`ArchivedFiles::value_files_`) and the file with the stream's head
+  (`value_file_end_`). The files before that one are sealed and sent once; it may
+  still grow and is compared by content on every push. The backup keeps the
+  value files that its manifest names, and its local file GC deletes the others
+  after each reopen. When it takes over it leaves the tail file, as after any
+  change of the term.
+- **A replica that pulls** (`standby_master_addr`) copies data files only. It
+  does not start with `kv_separation`, and `Replayer` refuses the manifest of a
+  separated partition there (`UnsupportedFormat`) rather than open it without
+  its values.
 
 ## Metrics
 

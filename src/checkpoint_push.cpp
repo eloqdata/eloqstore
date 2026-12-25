@@ -606,6 +606,13 @@ KvError CheckpointPusher::AddFiles(const TableIdent &partition,
                      file.file_id < files.segment_file_end_);
         CHECK_KV_ERR(err);
     }
+    for (const RetainedFileKey &file : files.value_files_)
+    {
+        KvError err =
+            add_file(ValueFileName(file.file_id, file.branch_name, file.term),
+                     file.file_id < files.value_file_end_);
+        CHECK_KV_ERR(err);
+    }
     transfer->manifests_.push_back(dir + "/" + manifest);
     return KvError::NoError;
 }

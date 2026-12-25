@@ -1179,13 +1179,17 @@ TEST_CASE("kv separation: which store modes take the option", "[kv_separation]")
     opts.data_append_mode = false;
     REQUIRE_FALSE(EloqStore::ValidateOptions(opts));
 
-    // A store with a standby is valid without the layout and not with it:
-    // value files are not replicated yet.
+    // So does a store that pushes its checkpoints to a backup, and the backup.
+    // One that pulls the files itself does not copy value files.
     opts = append_opts;
     opts.enable_local_standby = true;
-    REQUIRE(EloqStore::ValidateOptions(opts));
     opts.kv_separation = true;
+    REQUIRE(EloqStore::ValidateOptions(opts));
+    opts.standby_master_addr = "local";
+    opts.standby_master_store_paths = opts.store_path;
     REQUIRE_FALSE(EloqStore::ValidateOptions(opts));
+    opts.kv_separation = false;
+    REQUIRE(EloqStore::ValidateOptions(opts));
 
     // Cloud storage takes it, given cloud buffers for a task's two upload
     // states and a reserve.

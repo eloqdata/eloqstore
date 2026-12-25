@@ -632,12 +632,15 @@ struct ArchivedFiles
     bool exists_{false};
     std::vector<RetainedFileKey> data_files_;
     std::vector<RetainedFileKey> segment_files_;
+    /** Only a partition in the separated layout has value files. */
+    std::vector<RetainedFileKey> value_files_;
     /**
      * The data file that the next page goes to. The files before it are full
      * and never change again.
      */
     FileId data_file_end_{0};
     FileId segment_file_end_{0};  ///< The same for segment files.
+    FileId value_file_end_{0};    ///< The same for value files.
 };
 
 class ArchiveRequest : public WriteRequest

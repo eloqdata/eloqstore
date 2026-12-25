@@ -279,6 +279,14 @@ KvError Replayer::DeserializeSnapshot(std::string_view snapshot)
     // other content the replayer does not know.
     if (!remaining.empty())
     {
+        if (DeriveStoreMode(*opts_) == StoreMode::StandbyReplica)
+        {
+            // The rsync job of a replica copies data files only, so the values
+            // of this partition are not here.
+            LOG(ERROR) << "A replica cannot open a partition in the separated "
+                          "layout: its value files are not copied";
+            return KvError::UnsupportedFormat;
+        }
         data_stream_ = std::make_unique<DataStream>(
             opts_->value_pages_per_file_shift, opts_->data_page_size);
         std::vector<FileId> value_maxima;

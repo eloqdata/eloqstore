@@ -3,18 +3,22 @@
 #include <sys/fsuid.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>  // NOLINT(build/c++17)
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -56,13 +60,15 @@ private:
  * @brief The directories of a primary and its backup.
  *
  * Only one store can run in a process, so a test runs the primary and the
- * backup one after the other.
+ * backup one after the other. Each test runs twice: with partitions in the
+ * classic and in the separated layout.
  */
 class PushFixture
 {
 public:
     PushFixture()
     {
+        separated_ = GENERATE(false, true);
         fs::remove_all(root_);
         primary_ = MakeOptions({"primary-a", "primary-b"});
         primary_.store_path_weights = {1, 2};
@@ -77,13 +83,15 @@ public:
     /**
      * @brief Options of a store that names its files after terms.
      * @param dirs The names of its store paths.
-     * @return The options. A data file holds 64 KB.
+     * @return The options. A data file holds 64 KB, and so does a value file.
      */
     eloqstore::KvOptions MakeOptions(const std::vector<std::string> &dirs) const
     {
         eloqstore::KvOptions opts;
         opts.enable_local_standby = true;
+        opts.kv_separation = separated_;
         opts.pages_per_file_shift = 4;
+        opts.value_pages_per_file_shift = 4;
         opts.file_amplify_factor = 2;
         opts.archive_interval_secs = 0;
         opts.standby_max_concurrency = 4;
@@ -129,6 +137,7 @@ public:
     }
 
     fs::path root_ = fs::temp_directory_path() / "checkpoint-push-test";
+    bool separated_{false};         ///< KvOptions::kv_separation of both.
     eloqstore::KvOptions primary_;  ///< Has two store paths.
     eloqstore::KvOptions backup_;   ///< Has three store paths.
 };
@@ -187,7 +196,8 @@ void Verify(eloqstore::EloqStore &store,
         eloqstore::ReadRequest req;
         req.SetArgs(partition, Key(i));
         store.ExecSync(&req);
-        INFO(partition.ToString() << " key " << i);
+        INFO(partition.ToString() << " key " << i << ", separated: "
+                                  << store.Options().kv_separation);
         REQUIRE(req.Error() ==
                 (value.empty() ? KvError::NotFound : KvError::NoError));
         REQUIRE((value.empty() || req.value_ == value));
@@ -225,7 +235,7 @@ eloqstore::PushedCheckpoint PushAndInstall(eloqstore::CheckpointPusher &pusher,
 /**
  * @brief The names of a partition's files of one type.
  * @param dir The partition's directory.
- * @param type "data" or "manifest".
+ * @param type "data", "value" or "manifest".
  * @return The names.
  */
 std::vector<std::string> FilesOf(const fs::path &dir, std::string_view type)
@@ -247,14 +257,59 @@ std::vector<std::string> FilesOf(const fs::path &dir, std::string_view type)
 }
 
 /**
- * @brief The inodes of a partition's data files.
+ * @brief The names of a partition's data files and value files.
+ * @param dir The partition's directory.
+ * @return The names. There are value files only in the separated layout.
+ */
+std::vector<std::string> ContentFilesOf(const fs::path &dir)
+{
+    std::vector<std::string> names = FilesOf(dir, "data");
+    for (std::string &name : FilesOf(dir, "value"))
+    {
+        names.push_back(std::move(name));
+    }
+    return names;
+}
+
+/**
+ * @brief The files that later writes may add to: the last one of each type.
+ * @param names Names of data files and value files.
+ * @return Their names.
+ */
+std::unordered_set<std::string> GrowingFilesOf(
+    const std::vector<std::string> &names)
+{
+    std::map<std::string_view, std::pair<eloqstore::FileId, std::string>> last;
+    for (const std::string &name : names)
+    {
+        const auto [type, suffix] = eloqstore::ParseFileName(name);
+        eloqstore::FileId file_id = 0;
+        std::string_view branch;
+        uint64_t term = 0;
+        REQUIRE(eloqstore::ParseDataFileSuffix(suffix, file_id, branch, term));
+        auto &newest = last.try_emplace(type, file_id, name).first->second;
+        if (file_id > newest.first)
+        {
+            newest = {file_id, name};
+        }
+    }
+    std::unordered_set<std::string> growing;
+    for (const auto &[type, file] : last)
+    {
+        growing.insert(file.second);
+    }
+    return growing;
+}
+
+/**
+ * @brief The inodes of a partition's data files and value files.
  * @param dir The partition's directory.
  * @return The inodes by file name.
  */
 std::unordered_map<std::string, uint64_t> InodesOf(const fs::path &dir)
 {
     std::unordered_map<std::string, uint64_t> inodes;
-    for (const std::string &name : FilesOf(dir, "data"))
+    for (const std::string &name : ContentFilesOf(dir))
     {
         struct stat status = {};
         REQUIRE(stat((dir / name).c_str(), &status) == 0);
@@ -390,14 +445,16 @@ TEST_CASE_METHOD(PushFixture,
     const eloqstore::PushedCheckpoint all =
         PushAndInstall(pusher, "push_4", {}, backup_);
     CHECK(all.partitions_.size() == 3);
-    size_t kept = 0;
+    const std::unordered_set<std::string> growing =
+        GrowingFilesOf(ContentFilesOf(DirOf(backup_, unchanged)));
+    CHECK(growing.size() == (separated_ ? 2 : 1));
     for (const auto &[name, inode] : InodesOf(DirOf(backup_, unchanged)))
     {
+        INFO(name);
         const auto it = before.find(name);
-        kept += it != before.end() && it->second == inode ? 1 : 0;
+        REQUIRE(it != before.end());
+        CHECK((it->second == inode) == !growing.contains(name));
     }
-    // All but the last one, which may still grow.
-    CHECK(kept == before.size() - 1);
     CHECK(IncomingDirs(backup_).empty());
     primary.Stop();
 
@@ -442,7 +499,7 @@ TEST_CASE_METHOD(PushFixture,
                             KeepGoing,
                             second) == KvError::NoError);
         primary.Stop();
-        primary_files = FilesOf(DirOf(primary_, partition), "data").size();
+        primary_files = ContentFilesOf(DirOf(primary_, partition)).size();
     }
 
     eloqstore::EloqStore backup(backup_);
@@ -470,8 +527,8 @@ TEST_CASE_METHOD(PushFixture,
     do
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        files = FilesOf(DirOf(backup_, partition), "data").size();
-        dropped_files = FilesOf(DirOf(backup_, dropped), "data").size();
+        files = ContentFilesOf(DirOf(backup_, partition)).size();
+        dropped_files = ContentFilesOf(DirOf(backup_, dropped)).size();
     } while ((files > primary_files || dropped_files > 0) &&
              std::chrono::steady_clock::now() < deadline);
     CHECK(files <= primary_files);
@@ -529,7 +586,7 @@ TEST_CASE_METHOD(PushFixture,
             for (const TableIdent &partition : dropped)
             {
                 Verify(primary, partition, 0, 1, "");
-                files += FilesOf(DirOf(primary_, partition), "data").size();
+                files += ContentFilesOf(DirOf(primary_, partition)).size();
             }
             return files;
         };
@@ -685,6 +742,88 @@ TEST_CASE_METHOD(PushFixture,
 }
 
 TEST_CASE_METHOD(PushFixture,
+                 "a push sends its checkpoint while compaction runs",
+                 "[checkpoint_push]")
+{
+    const TableIdent partition{"t", 0};
+    const std::string large(10000, 'l');  // Takes several pages.
+    constexpr uint64_t kKeys = 3000;
+    const fs::path dir = DirOf(primary_, partition);
+    {
+        eloqstore::EloqStore primary(primary_);
+        REQUIRE(primary.Start("main", 3) == KvError::NoError);
+        eloqstore::CheckpointPusher pusher(
+            &primary, kShard, LocationOf(backup_));
+        Write(primary, partition, 0, kKeys, kOld);
+        PushAndInstall(pusher, "push_1", {}, backup_);
+
+        Write(primary, partition, 0, kKeys, kNew);
+        Write(primary, partition, kKeys, kKeys + 100, large);
+        const std::vector<std::string> sent = ContentFilesOf(dir);
+        // The files that hold the state being pushed.
+        auto left = [&]()
+        {
+            const std::vector<std::string> names = ContentFilesOf(dir);
+            return std::count_if(sent.begin(),
+                                 sent.end(),
+                                 [&](const std::string &name) {
+                                     return std::find(names.begin(),
+                                                      names.end(),
+                                                      name) != names.end();
+                                 });
+        };
+        // Once the first files are on their way, everything is written again,
+        // so that the store needs none of the files any more.
+        bool rewritten = false;
+        eloqstore::PushedCheckpoint pushed;
+        REQUIRE(pusher.Push(
+                    "push_2",
+                    {partition},
+                    "",
+                    [&]()
+                    {
+                        if (!rewritten)
+                        {
+                            rewritten = true;
+                            for (int i = 0; i < 3; ++i)
+                            {
+                                Write(
+                                    primary, partition, 0, kKeys + 100, kThird);
+                            }
+                        }
+                        return true;
+                    },
+                    pushed) == KvError::NoError);
+        CHECK(rewritten);
+        REQUIRE(Install(backup_, pushed) == KvError::NoError);
+        Verify(primary, partition, 0, kKeys + 100, kThird);
+
+        // They go once the push is over.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        do
+        {
+            Write(primary, partition, 0, kKeys + 100, kThird);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        } while (left() > 0 && std::chrono::steady_clock::now() < deadline);
+        CHECK(left() == 0);
+        primary.Stop();
+    }
+    eloqstore::EloqStore backup(backup_);
+    REQUIRE(backup.Start("main", 4) == KvError::NoError);
+    Verify(backup, partition, 0, kKeys, kNew);
+    Verify(backup, partition, kKeys, kKeys + 100, large);
+    // The new primary compacts the files that it was sent.
+    for (int i = 0; i < 3; ++i)
+    {
+        Write(backup, partition, 0, kKeys, kOld);
+    }
+    Verify(backup, partition, 0, kKeys, kOld);
+    Verify(backup, partition, kKeys, kKeys + 100, large);
+    backup.Stop();
+}
+
+TEST_CASE_METHOD(PushFixture,
                  "an unfinished push changes nothing on the backup",
                  "[checkpoint_push]")
 {
@@ -810,29 +949,16 @@ TEST_CASE_METHOD(PushFixture,
         REQUIRE(stat((DirOf(opts, partition) / name).c_str(), &status) == 0);
         return std::make_pair(status.st_mtim.tv_sec, status.st_mtim.tv_nsec);
     };
-    eloqstore::FileId last = 0;
-    std::string last_name;
     const std::vector<std::string> names =
-        FilesOf(DirOf(backup_, partition), "data");
+        ContentFilesOf(DirOf(backup_, partition));
     REQUIRE(names.size() > 3);
-    for (const std::string &name : names)
-    {
-        eloqstore::FileId file_id = 0;
-        std::string_view branch;
-        uint64_t term = 0;
-        REQUIRE(eloqstore::ParseDataFileSuffix(
-            eloqstore::ParseFileName(name).second, file_id, branch, term));
-        if (file_id >= last)
-        {
-            last = file_id;
-            last_name = name;
-        }
-    }
+    const std::unordered_set<std::string> growing = GrowingFilesOf(names);
+    CHECK(growing.size() == (separated_ ? 2 : 1));
     for (const std::string &name : names)
     {
         INFO(name);
         CHECK((mtime(primary_, name) == mtime(backup_, name)) ==
-              (name != last_name));
+              !growing.contains(name));
     }
     primary.Stop();
 }

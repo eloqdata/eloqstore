@@ -486,8 +486,9 @@ struct KvOptions
      * The layout is fixed when a partition is created and is recorded in its
      * manifest; turning the option on or off later affects only partitions
      * created afterwards. Requires data_append_mode. Works for local and
-     * cloud stores; refused with a standby (enable_local_standby). With
-     * cloud storage direct_io_buffer_pool_size must be at least 3 (or 0).
+     * cloud stores and for those that push their checkpoints to a backup
+     * (CheckpointPusher); refused with standby_master_addr. With cloud
+     * storage direct_io_buffer_pool_size must be at least 3 (or 0).
      * See docs/design/kv_separation.md.
      */
     bool kv_separation = false;

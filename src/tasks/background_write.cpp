@@ -1352,10 +1352,14 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag,
     // An archive of a separated partition carries the data stream's head
     // and the file live table, which pins every value file it references.
     std::string separated_section;
+    std::shared_ptr<const std::vector<FileId>> value_file_ids;
+    FileId value_file_end = 0;
     if (meta->data_stream_ != nullptr)
     {
         meta->data_stream_->AppendSnapshotSection(separated_section,
                                                   branch_metadata.file_ranges);
+        value_file_ids = meta->data_stream_->LiveFileIds();
+        value_file_end = meta->data_stream_->HeadFileId();
     }
 
     std::string_view snapshot = wal_builder_.Snapshot(root,
@@ -1392,20 +1396,14 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag,
 
     if (files != nullptr)
     {
-        if (!separated_section.empty())
-        {
-            // The caller copies the files it is given to another node, and
-            // value files are not among them.
-            LOG(ERROR) << "Cannot list the files of the archive of partition "
-                       << tbl_ident_ << ": it is in the separated layout";
-            return KvError::UnsupportedFormat;
-        }
         // The archive is written, so nothing it refers to can go away while
         // the files are listed.
         return ListArchivedFiles(mapping,
                                  max_fp_id,
                                  seg_mapping,
                                  max_seg_fp_id,
+                                 value_file_ids.get(),
+                                 value_file_end,
                                  branch_metadata.file_ranges,
                                  *files);
     }
@@ -1416,12 +1414,15 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag,
     return KvError::NoError;
 }
 
-KvError BackgroundWrite::ListArchivedFiles(const MappingSnapshot *mapping,
-                                           FilePageId max_fp_id,
-                                           const MappingSnapshot *seg_mapping,
-                                           FilePageId max_seg_fp_id,
-                                           const BranchFileMapping &file_ranges,
-                                           ArchivedFiles &files) const
+KvError BackgroundWrite::ListArchivedFiles(
+    const MappingSnapshot *mapping,
+    FilePageId max_fp_id,
+    const MappingSnapshot *seg_mapping,
+    FilePageId max_seg_fp_id,
+    const std::vector<FileId> *value_file_ids,
+    FileId value_file_end,
+    const BranchFileMapping &file_ranges,
+    ArchivedFiles &files) const
 {
     const KvOptions *opts = Options();
     RetainedFiles data_files;
@@ -1440,6 +1441,20 @@ KvError BackgroundWrite::ListArchivedFiles(const MappingSnapshot *mapping,
                                     /*is_segment=*/true) &&
                    complete;
     }
+    if (value_file_ids != nullptr)
+    {
+        files.value_files_.reserve(value_file_ids->size());
+        for (FileId file_id : *value_file_ids)
+        {
+            RetainedFileKey file{file_id, {}, 0};
+            complete = GetBranchNameAndTerm(file_ranges,
+                                            ValueFileKey(file_id),
+                                            file.branch_name,
+                                            file.term) &&
+                       complete;
+            files.value_files_.push_back(std::move(file));
+        }
+    }
     if (!complete)
     {
         LOG(ERROR) << "The archive of partition " << tbl_ident_
@@ -1450,6 +1465,7 @@ KvError BackgroundWrite::ListArchivedFiles(const MappingSnapshot *mapping,
     files.segment_files_.assign(segment_files.begin(), segment_files.end());
     files.data_file_end_ = max_fp_id >> opts->pages_per_file_shift;
     files.segment_file_end_ = max_seg_fp_id >> opts->segments_per_file_shift;
+    files.value_file_end_ = value_file_end;
     files.exists_ = true;
     return KvError::NoError;
 }

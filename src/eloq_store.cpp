@@ -455,13 +455,12 @@ bool EloqStore::ValidateOptions(KvOptions &opts)
         LOG(ERROR) << "kv_separation requires a store_path";
         return false;
     }
-    if (opts.kv_separation && opts.enable_local_standby)
+    if (opts.kv_separation && !opts.standby_master_addr.empty())
     {
-        // Standby replication of value files is not implemented yet; refuse
-        // instead of writing a partition a standby would receive without its
-        // values.
-        LOG(ERROR) << "kv_separation is not supported with standby storage "
-                      "yet";
+        // CheckpointPusher copies value files to a backup, but the rsync job
+        // of a replica that pulls does not.
+        LOG(ERROR) << "kv_separation is not supported with "
+                      "standby_master_addr yet";
         return false;
     }
     if (opts.kv_separation && !opts.cloud_store_path.empty() &&

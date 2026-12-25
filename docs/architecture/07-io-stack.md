@@ -94,8 +94,9 @@ buffer, one request per run inside a file; `ReadValueRanges` reads several
 such runs with all requests in flight together (scans read data pages ahead
 with it); `WriteValuePage` and `SubmitMergedWrite` with a `ValueFileKey`
 write them. In cloud mode they are uploaded, downloaded, cached and collected
-like data files (doc 11, "Cloud mode"). Standby replication of value files is
-not implemented yet, and `kv_separation` is refused with a standby.
+like data files (doc 11, "Cloud mode"). A push to a backup node copies them
+too (see below); the rsync job of `StandbyStoreMgr` does not, so a replica that
+pulls refuses separated partitions.
 
 ## CloudStoreMgr (cloud overlay)
 
@@ -220,6 +221,10 @@ the copies' directories, and the next `PrepareCopy` deletes them.
   the backup's disk, so equal size and time do prove a complete copy.
 - The empty part of a growing file becomes a hole on the backup. No one appends
   to the copy: a new owner starts files of its own term.
+- A partition has one growing file per file class: the data file and, if it has
+  them, the segment file and the value file that the next page goes to. For value
+  files this is the file with the data stream's head (doc 11), and the files to
+  send are those in the stream's live table.
 - rsync 3.2.4 or later is needed on both nodes, and ssh without a password from
   the owner to the backup. The two nodes may have different store paths and
   weights.

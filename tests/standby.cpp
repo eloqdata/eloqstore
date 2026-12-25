@@ -455,6 +455,43 @@ TEST_CASE("standby reopen loads archived master data into empty standby",
     fs::remove_all(dir);
 }
 
+TEST_CASE("standby refuses a partition in the separated layout", "[standby]")
+{
+    const fs::path dir = fs::temp_directory_path() / "standby-separated-test";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "master");
+    fs::create_directories(dir / "standby");
+    eloqstore::KvOptions opts;
+    opts.store_path = {(dir / "master").string()};
+    opts.enable_local_standby = true;
+    opts.kv_separation = true;
+    const eloqstore::TableIdent tbl_id{"standby_tbl", 0};
+    {
+        eloqstore::EloqStore master(opts);
+        REQUIRE(master.Start("main", 1) == eloqstore::KvError::NoError);
+        UpsertRange(master, tbl_id, 0, 100);
+        master.Stop();
+    }
+
+    // Its rsync job copies no value files, so it could not read the values.
+    opts.kv_separation = false;
+    opts.standby_master_addr = "local";
+    opts.standby_master_store_paths = opts.store_path;
+    opts.store_path = {(dir / "standby").string()};
+    eloqstore::EloqStore standby(opts);
+    REQUIRE(standby.Start("main", 1) == eloqstore::KvError::NoError);
+    eloqstore::GlobalReopenRequest reopen_req;
+    reopen_req.SetPartitions({tbl_id});
+    standby.ExecSync(&reopen_req);
+    REQUIRE(reopen_req.Error() == eloqstore::KvError::UnsupportedFormat);
+    eloqstore::ReadRequest read_req;
+    read_req.SetArgs(tbl_id, Key(1));
+    standby.ExecSync(&read_req);
+    REQUIRE(read_req.Error() == eloqstore::KvError::UnsupportedFormat);
+    standby.Stop();
+    fs::remove_all(dir);
+}
+
 TEST_CASE("cloud reopen clears local-only partition when remote is empty",
           "[standby][cloud]")
 {

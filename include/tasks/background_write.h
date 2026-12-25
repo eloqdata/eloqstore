@@ -75,6 +75,9 @@ private:
      * @param max_fp_id Where the next data page goes.
      * @param seg_mapping The archive's segments; may be nullptr.
      * @param max_seg_fp_id Where the next segment goes.
+     * @param value_file_ids The value files in the archive's live table; may be
+     * nullptr.
+     * @param value_file_end The value file that the next value page goes to.
      * @param file_ranges The branch and term each file was written in.
      * @param[out] files The files.
      * @return Corrupted if the name of one of them is unknown.
@@ -83,6 +86,8 @@ private:
                               FilePageId max_fp_id,
                               const MappingSnapshot *seg_mapping,
                               FilePageId max_seg_fp_id,
+                              const std::vector<FileId> *value_file_ids,
+                              FileId value_file_end,
                               const BranchFileMapping &file_ranges,
                               ArchivedFiles &files) const;
 
