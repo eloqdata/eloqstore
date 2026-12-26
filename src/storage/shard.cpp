@@ -1711,6 +1711,9 @@ void Shard::OnTaskFinished(KvTask *task)
     if (!task->ReadOnly())
     {
         auto wtask = reinterpret_cast<WriteTask *>(task);
+        // The task goes back to its pool and may stay there for long, while
+        // EvictDsShard() relies on finished tasks not using a partition.
+        wtask->ReleaseRoot();
         auto pending_it = pending_queues_.find(wtask->TableId());
         assert(pending_it != pending_queues_.end());
         PendingWriteQueue &pending_q = pending_it->second;

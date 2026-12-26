@@ -47,6 +47,16 @@ public:
     WriteTask(const WriteTask &) = delete;
 
     void Abort() override;
+    /**
+     * @brief Lets go of the task's copy of the partition's root, and with it
+     * the reference that keeps the partition in memory.
+     *
+     * A commit and Abort() do so themselves. A task that ends without either,
+     * because it had nothing to do, still has them; Shard::OnTaskFinished()
+     * calls this for every write task, so that no finished task keeps a
+     * partition in use.
+     */
+    void ReleaseRoot();
     virtual void Reset(const TableIdent &tbl_id);
     const TableIdent &TableId() const;
 

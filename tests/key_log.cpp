@@ -631,6 +631,26 @@ TEST_CASE("key log: pages in memory leave room in the cache", "[key_log]")
     verify.Validate();
 }
 
+TEST_CASE("key log: a finished compaction does not keep the partition",
+          "[key_log]")
+{
+    EloqStore *store = InitStore(KeyLogOpts(0));
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.Upsert(0, 3000);
+    // With a log that is not empty, a compaction commits to the log and has
+    // nothing to do in the data files.
+    verify.Upsert(10, 15);
+    REQUIRE_FALSE(Files(KeyLogOpts(0), "keylog_").empty());
+    Run<CompactRequest>(store);
+    REQUIRE_FALSE(Files(KeyLogOpts(0), "keylog_").empty());
+
+    // Drops the partition from memory, which nothing may use any more.
+    REQUIRE(store->DetachShard(store->DefaultDsShard()) == KvError::NoError);
+    Restart(store);
+    verify.Validate();
+}
+
 TEST_CASE("key log: archives and branches", "[key_log]")
 {
     const KvOptions opts = KeyLogOpts(kNoLimit);

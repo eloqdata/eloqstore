@@ -340,6 +340,11 @@ void WriteTask::ResetCommitState()
     ResetUploadState();
 }
 
+void WriteTask::ReleaseRoot()
+{
+    cow_meta_ = CowRootMeta();
+}
+
 void WriteTask::Abort()
 {
     LOG(INFO) << "WriteTask to " << tbl_ident_ << " is aborted";
