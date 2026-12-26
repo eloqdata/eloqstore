@@ -1702,6 +1702,17 @@ public:
     }
 
     /**
+     * @brief Whether a page read is charged to the background share of the
+     * rate budget (KvOptions::rate_limit_bg_reads).
+     * @param task The task that reads.
+     * @return true for the background share, false for the foreground's.
+     */
+    bool ReadsAsBackground(const KvTask *task) const
+    {
+        return options_->rate_limit_bg_reads && task->IsBackground();
+    }
+
+    /**
      * @brief Single class-blind cap on in-flight device commands
      * (KvOptions::max_inflight_io; 0 = off). Companion to the rate budget:
      * rate governs allocation per second with class policy; this bounds

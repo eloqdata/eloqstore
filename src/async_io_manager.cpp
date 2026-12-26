@@ -1142,7 +1142,7 @@ std::pair<Page, KvError> IouringMgr::ReadPage(const TableIdent &tbl_id,
             // coroutine waits with independent wake sources (time vs CQE),
             // so ordering cannot deadlock.
             rate_budget_.Acquire(
-                1, options_->data_page_size, ThdTask()->IsBackground());
+                1, options_->data_page_size, ReadsAsBackground(ThdTask()));
             AcquireIoWindow(1);
             const uint64_t t_sqe =
                 io_stats_enabled_ ? shard->ReadTimeMicroseconds() : 0;
@@ -1291,7 +1291,7 @@ KvError IouringMgr::ReadPages(const TableIdent &tbl_id,
         // complete, so a batch larger than the (sub-)budget cannot deadlock.
         // Rate budget (M4) first, same per-page granularity.
         rate_budget_.Acquire(
-            1, options_->data_page_size, req->task_->IsBackground());
+            1, options_->data_page_size, ReadsAsBackground(req->task_));
         AcquireIoWindow(1);
         auto [fd, registered] = req->fd_ref_.FdPair();
         io_uring_sqe *sqe = GetSQE(UserDataType::BaseReqPageRead, req);
@@ -1443,7 +1443,8 @@ KvError IouringMgr::WriteValuePage(const TableIdent &tbl_id,
 void IouringMgr::AdmitRangeRead(RangeReadReq &req, size_t bytes)
 {
     // The rate budget first, then the window, as for a page read.
-    rate_budget_.Acquire(WriteRateOps(bytes), bytes, req.task_->IsBackground());
+    rate_budget_.Acquire(
+        WriteRateOps(bytes), bytes, ReadsAsBackground(req.task_));
     req.window_cost_ = DeviceCmdCost(bytes);
     AcquireIoWindow(req.window_cost_);
 }

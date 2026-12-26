@@ -428,7 +428,16 @@ uint32_t rate_limit_io_unit   = 4096; // write ops quantum: ceil(len/unit)
                                      // values). Coarsen only if the device
                                      // accounts in larger units.
 uint32_t rate_bg_ratio        = 25;  // background share of the rate, percent
+bool rate_limit_bg_reads      = true; // false: background reads are charged to
+                                     // the foreground share, for disks that
+                                     // only limit writes
 ```
+
+**Background reads.** Value-file GC reads its victims whole, to find the few
+entries that are still live: with `file_amplify_factor` 4 it reads about 20 bytes
+for each one it moves. With a small `rate_bg_ratio` those reads take the share the
+writes need, and GC falls behind. Where the disk only holds back because of
+writes, set `rate_limit_bg_reads` to false.
 
 **Calibration.** Measure the disk ceiling once with deep-queue fio (4 jobs ×
 QD64 exposes the enforced rate directly as the IOPS plateau; the latency

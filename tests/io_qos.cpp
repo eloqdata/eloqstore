@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cstdlib>
 #include <limits>
 #include <string>
@@ -588,6 +589,46 @@ TEST_CASE("ready queues: reads and background work do not starve each other",
     }
     eloqstore::FLAGS_max_processing_time_microseconds = limit;
     REQUIRE(failed_reads == 0);
+    verify.Validate();
+}
+
+TEST_CASE("rate budget: background reads count as chosen", "[io_qos]")
+{
+    const bool limit_reads = GENERATE(true, false);
+    INFO("rate_limit_bg_reads " << limit_reads);
+    eloqstore::KvOptions opts = SeparatedOpts();
+    opts.disk_rate_limit_iops = 275'000;
+    opts.rate_limit_bg_reads = limit_reads;
+    opts.value_pages_per_file_shift = 8;
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store, false);
+    verify.SetAutoClean(false);
+    verify.SetValueSize(2000);
+    // Every value file ends up about 70 percent garbage, and is collected.
+    verify.Upsert(0, 4000);
+    verify.WriteRnd(0, 4000, 0, 70);
+    eloqstore::CompactRequest compact;
+    compact.SetTableId(test_tbl_id);
+    store->ExecSync(&compact);
+    REQUIRE(compact.Error() == eloqstore::KvError::NoError);
+
+    // No client has read anything so far.
+    const eloqstore::IoQosStats stats = ShardStats(store);
+    const uint64_t collected =
+        store->GetKvSeparationStats()
+            [eloqstore::KvSeparationStats::kValueGcBytesRead];
+    REQUIRE(collected > 1'000'000);
+    if (limit_reads)
+    {
+        REQUIRE(stats.rate_.admitted_bytes_ == 0);
+        REQUIRE(stats.bg_rate_.admitted_bytes_ > collected);
+    }
+    else
+    {
+        REQUIRE(stats.rate_.admitted_bytes_ >= collected);
+    }
+    // What is written always counts against the background share.
+    REQUIRE(stats.bg_rate_.admitted_bytes_ > 8'000'000);
     verify.Validate();
 }
 

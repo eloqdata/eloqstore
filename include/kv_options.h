@@ -158,6 +158,16 @@ struct KvOptions
      */
     uint32_t rate_bg_ratio = 25;
     /**
+     * @brief Whether the page reads of background tasks (compaction, garbage
+     * collection, batch writes) count against the background share.
+     *
+     * Turn it off for disks that hold back requests because of what is
+     * written, not because of what is read: rate_bg_ratio then is a limit for
+     * writes alone, and background reads share the foreground's part of the
+     * rate with the reads of clients.
+     */
+    bool rate_limit_bg_reads = true;
+    /**
      * @brief Single class-blind cap on in-flight device commands per shard
      * (M4 companion). 0 = off. Smooths the rate bucket's burst release
      * toward the device: the rate budget governs allocation per second

@@ -48,29 +48,31 @@ Responsibilities:
   `SubmitMergedWrite` cost `WriteRateOps(bytes)` = `ceil(bytes /
   rate_limit_io_unit)` ops + `bytes`; a read of several pages of a value file
   (`ReadValuePages`, `ReadValueRanges`, via `AdmitRangeRead`) costs the same as
-  a merged write of its length; `fdatasync` 1 op). Admission is **debt**:
-  a task waits until the balance is positive, then subtracts its full cost
-  (may go negative), so the long-run rate is exact and an IO larger than the
-  bucket never deadlocks. There is **no completion-time release** — a rate
-  budget meters issuance, so tokens are spent by sending and only time (refill)
+  a merged write of its length; `fdatasync` 1 op). Admission is **debt**: a task
+  waits until the balance is positive, then subtracts its full cost (may go
+  negative), so the long-run rate is exact and an IO larger than the bucket
+  never deadlocks. There is **no completion-time release** — a rate budget
+  meters issuance, so tokens are spent by sending and only time (refill)
   restores them. The budget is **partitioned by class**: foreground buckets
   refill at `(100 − rate_bg_ratio)%`, background (background-task reads and all
-  write-path IO) at `rate_bg_ratio%`. Foreground may borrow background's idle
-  surplus (background never borrows); admission is peek-and-grant — the refill
-  charges the FIFO head's recorded cost before waking it. Per-disk limits
-  (`disk_rate_limit_iops`/`disk_rate_limit_mbps`, on by default) are divided
-  across shards (`× store paths / num_threads`). A separate optional
-  class-blind in-flight command window (`max_inflight_io`, off by default) is
-  the only occupancy-style cap and *does* release per CQE in `PollComplete`;
-  it charges 1 per page IO, `ceil(len / 256KB)` per merged write and per read
-  of a value file, and 1 per batch fsync (`FdatasyncFiles`, tagged `BaseReqFsync` so the release can
-  tell them from exempt metadata ops). Other metadata, manifest, bulk
-  file/snapshot paths, and segment IO are exempt from both mechanisms.
-  `GetIoQosStats()` (also `EloqStore::GetIoQosStats(shard_id)`) exposes the
-  per-class rate counters (blocked count/us, admitted ops/bytes, borrowed ops)
-  and the window's in-flight/high-water/blocked gauges.
-  The M1/M2 count budgets (`IoBudget`, `max_inflight_read`/`bg_read_ratio`)
-  are **retired**; `max_inflight_write` now only sizes the write request pools.
+  write-path IO) at `rate_bg_ratio%`. With `rate_limit_bg_reads` off the reads
+  of background tasks are charged to the foreground's buckets instead
+  (`ReadsAsBackground`), for disks that only limit writes. Foreground may borrow
+  background's idle surplus (background never borrows); admission is
+  peek-and-grant — the refill charges the FIFO head's recorded cost before
+  waking it. Per-disk limits (`disk_rate_limit_iops`/`disk_rate_limit_mbps`, on
+  by default) are divided across shards (`× store paths / num_threads`). A
+  separate optional class-blind in-flight command window (`max_inflight_io`, off
+  by default) is the only occupancy-style cap and *does* release per CQE in
+  `PollComplete`; it charges 1 per page IO, `ceil(len / 256KB)` per merged write
+  and per read of a value file, and 1 per batch fsync (`FdatasyncFiles`, tagged
+  `BaseReqFsync` so the release can tell them from exempt metadata ops). Other
+  metadata, manifest, bulk file/snapshot paths, and segment IO are exempt from
+  both mechanisms. `GetIoQosStats()` (also `EloqStore::GetIoQosStats(shard_id)`)
+  exposes the per-class rate counters (blocked count/us, admitted ops/bytes,
+  borrowed ops) and the window's in-flight/high-water/blocked gauges. The M1/M2
+  count budgets (`IoBudget`, `max_inflight_read`/`bg_read_ratio`) are
+  **retired**; `max_inflight_write` now only sizes the write request pools.
 - **FD cache** — `LruFD` per (partition, `TypedFileId`), doubly-linked LRU
   bounded by the shard's fd budget; `EvictFD` closes idle descriptors.
   Open/close exclusion per FD via a coroutine `Mutex`. Data files open with
