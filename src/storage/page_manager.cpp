@@ -20,6 +20,7 @@
 #include "storage/page_mapper.h"
 #include "storage/root_meta.h"
 #include "storage/shard.h"
+#include "tasks/batch_write_task.h"
 #include "tasks/task.h"
 #include "types.h"
 
@@ -42,6 +43,22 @@ size_t EffectiveBufferPoolLimitBytes(const KvOptions *opts)
         return opts->data_page_size;
     }
     return std::max(limit, static_cast<size_t>(opts->data_page_size));
+}
+
+/**
+ * @brief Free a list of changes without holding the shard thread for as long
+ * as that takes.
+ * @param[in,out] changes The list; empty afterwards.
+ */
+void FreeInSteps(std::vector<WriteDataEntry> &changes)
+{
+    constexpr size_t entries_per_poll = 256;
+    while (changes.size() > entries_per_poll)
+    {
+        changes.erase(changes.end() - entries_per_poll, changes.end());
+        MaybeYield();
+    }
+    changes = std::vector<WriteDataEntry>();
 }
 
 size_t RootMetaBytes(const RootMeta &meta)
@@ -128,12 +145,18 @@ void PageManager::FreePage(MemCachedPage *page)
 {
     assert(page->IsDetached());
     assert(!page->IsPinned());
+    assert(page->holders_ == 0);
     page->SetError(KvError::NoError);
     free_head_.EnqueNext(page);
 }
 
 void PageManager::EnqueuePage(MemCachedPage *page)
 {
+    if (page->unwritten_)
+    {
+        // Not evictable, so it has no place among the evictable pages.
+        return;
+    }
     if (page->prev_ != nullptr)
     {
         assert(page->next_ != nullptr);
@@ -298,6 +321,30 @@ std::pair<RootMetaMgr::Handle, KvError> PageManager::FindRoot(
 #endif
         IoMgr()->SetBranchFileMapping(entry_tbl,
                                       replayer.branch_metadata_.file_ranges);
+
+        if (!replayer.key_log_.Used())
+        {
+            return KvError::NoError;
+        }
+        // What the manifest maps is not the partition's content yet: the key
+        // log goes on top of it.
+        CowRootMeta cow_meta;
+        cow_meta.root_id_ = meta->root_id_;
+        cow_meta.ttl_root_id_ = meta->ttl_root_id_;
+        cow_meta.mapper_ = std::move(meta->mapper_);
+        cow_meta.data_stream_ = std::move(meta->data_stream_);
+        err = ApplyKeyLog(
+            entry_tbl, *meta, std::move(replayer.key_log_), cow_meta);
+        // Handed back also after an error, for the bytes it is counted with.
+        meta->data_stream_ = std::move(cow_meta.data_stream_);
+        CHECK_KV_ERR(err);
+        meta->root_id_ = cow_meta.root_id_;
+        meta->ttl_root_id_ = cow_meta.ttl_root_id_;
+        meta->mapper_ = std::move(cow_meta.mapper_);
+        meta->key_log_ = std::move(cow_meta.key_log_);
+        meta->mapper_->GetMapping()->value_files_ =
+            meta->data_stream_->LiveFileIds();
+        root_meta_mgr_.UpdateBytes(entry, RootMetaBytes(*meta));
         return KvError::NoError;
     };
 
@@ -346,6 +393,79 @@ std::pair<RootMetaMgr::Handle, KvError> PageManager::FindRoot(
     }
 }
 
+KvError PageManager::ApplyKeyLog(const TableIdent &tbl_ident,
+                                 RootMeta &meta,
+                                 KeyLog log,
+                                 CowRootMeta &cow_meta)
+{
+    cow_meta.key_log_.log_ = std::move(log);
+    if (cow_meta.key_log_.log_.Empty())
+    {
+        return KvError::NoError;
+    }
+
+    std::vector<WriteDataEntry> changes;
+    std::vector<WriteDataEntry> ttl_changes;
+    {
+        // The sections refer to the bytes of the parts.
+        std::vector<DirectIoBuffer> parts;
+        std::vector<KeyLogSection> sections;
+        for (const KeyLogPart &part : cow_meta.key_log_.log_.Parts())
+        {
+            DirectIoBuffer &buffer = parts.emplace_back();
+            KvError err = IoMgr()->ReadKeyLogPart(tbl_ident, part, buffer);
+            if (err == KvError::NoError &&
+                !ParseKeyLogPart(buffer.view(), sections))
+            {
+                err = KvError::Corrupted;
+            }
+            if (err != KvError::NoError)
+            {
+                LOG(ERROR) << "cannot read part " << part.number_ << " of term "
+                           << part.term_ << " of the key log of " << tbl_ident
+                           << ": " << ErrorString(err);
+                return err;
+            }
+        }
+        if (!MergeKeyLog(
+                sections, Options()->comparator_, changes, ttl_changes))
+        {
+            LOG(ERROR) << "malformed key log of " << tbl_ident;
+            return KvError::Corrupted;
+        }
+    }
+
+    KeyLogState &state = cow_meta.key_log_;
+    state.base_mapping_ = cow_meta.mapper_->GetMappingSnapshot();
+    state.base_root_id_ = cow_meta.root_id_;
+    state.base_ttl_root_id_ = cow_meta.ttl_root_id_;
+    cow_meta.old_mapping_ = state.base_mapping_;
+    cow_meta.mapper_ = std::make_unique<PageMapper>(*cow_meta.mapper_);
+    meta.mapping_snapshots_.insert(cow_meta.mapper_->GetMapping());
+
+    // On the heap: the object is large, and this runs on the stack of
+    // whichever task needs the partition.
+    auto task = std::make_unique<BatchWriteTask>();
+    KvError err = task->ReplayKeyLog(tbl_ident, cow_meta, changes, ttl_changes);
+    FreeInSteps(changes);
+    FreeInSteps(ttl_changes);
+    if (err != KvError::NoError)
+    {
+        LOG(ERROR) << "cannot apply the key log of " << tbl_ident << ": "
+                   << ErrorString(err);
+        return err;
+    }
+    cow_meta.old_mapping_ = MappingSnapshot::Ref();
+    state.base_mapping_->DetachFromCache();
+    // Nobody reads through the base, so it keeps no value file from being
+    // deleted. The log replaces every entry of it that points into one.
+    state.base_mapping_->value_files_ = nullptr;
+    LOG(INFO) << "applied the key log of " << tbl_ident << ": "
+              << state.log_.Parts().size() << " parts, " << state.log_.Bytes()
+              << " bytes";
+    return KvError::NoError;
+}
+
 KvError PageManager::MakeCowRoot(const TableIdent &tbl_ident,
                                  CowRootMeta &cow_meta)
 {
@@ -368,6 +488,7 @@ KvError PageManager::MakeCowRoot(const TableIdent &tbl_ident,
             cow_meta.data_stream_ =
                 std::make_unique<DataStream>(*meta->data_stream_);
         }
+        cow_meta.key_log_ = meta->key_log_;
         cow_meta.manifest_size_ = meta->manifest_size_;
         cow_meta.next_expire_ts_ = meta->next_expire_ts_;
         if (meta->compression_->Dirty())
@@ -463,6 +584,7 @@ void PageManager::UpdateRoot(const TableIdent &tbl_ident, CowRootMeta new_meta)
     // Always replaced: a write task carries its copy of the stream, and an
     // installed snapshot may be of either layout.
     SetDataStream(meta, std::move(new_meta.data_stream_));
+    meta.key_log_ = std::move(new_meta.key_log_);
     if (meta.data_stream_ != nullptr && meta.mapper_ != nullptr)
     {
         // The committed snapshot lists the value files it can point into, so
@@ -703,6 +825,7 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
             meta.next_expire_ts_ = 0;
             meta.mapper_.reset();
             SetDataStream(meta, nullptr);
+            meta.key_log_ = KeyLogState();
             meta.mapping_snapshots_.clear();
             meta.compression_.reset();
             RootMetaManager()->UpdateBytes(entry, 0);
@@ -782,6 +905,16 @@ KvError PageManager::InstallExternalSnapshot(const TableIdent &tbl_ident,
         cow_meta.compression_->LoadDictionary(std::move(replayer.dict_bytes_));
     }
 
+    if (replayer.key_log_.Used())
+    {
+        // Applying the log reads pages, which are found through the new
+        // manifest's file ranges.
+        IoMgr()->SetBranchFileMapping(entry->tbl_id_,
+                                      replayer.branch_metadata_.file_ranges);
+        err = ApplyKeyLog(
+            entry->tbl_id_, meta, std::move(replayer.key_log_), cow_meta);
+        CHECK_KV_ERR(err);
+    }
     UpdateRoot(tbl_ident, std::move(cow_meta));
 
     IoMgr()->SetBranchFileMapping(entry->tbl_id_,
@@ -896,6 +1029,69 @@ void PageManager::FreeMappingSnapshot(MappingSnapshot *mapping)
     }
 }
 
+void PageManager::KeepUnwritten(MappingSnapshot *mapping,
+                                PageId page_id,
+                                MemCachedPage *page)
+{
+    assert(page->IsDetached());
+    page->page_id_ = page_id;
+    page->file_page_id_ = MaxFilePageId;
+    page->tbl_ident_ = mapping->tbl_ident_;
+    page->unwritten_ = true;
+    unwritten_pages_++;
+    mapping->HoldPage(page_id, page);
+}
+
+void PageManager::WrittenBack(MemCachedPage *page)
+{
+    assert(page->unwritten_ && page->file_page_id_ != MaxFilePageId);
+    page->unwritten_ = false;
+    unwritten_pages_--;
+    auto *entry = root_meta_mgr_.FindNoErase(*page->tbl_ident_);
+    if (entry != nullptr)
+    {
+        entry->meta_.cached_pages_.insert(page);
+    }
+    EnqueuePage(page);
+}
+
+bool PageManager::HasRoomForUnwritten() const
+{
+    return unwritten_pages_ * 2 * Options()->data_page_size <
+           GetBufferPoolLimit();
+}
+
+void PageManager::HoldPage(MemCachedPage *page)
+{
+    page->Pin();
+    page->holders_++;
+}
+
+void PageManager::LetGoOfPage(MemCachedPage *page)
+{
+    assert(page->holders_ > 0);
+    page->holders_--;
+    page->Unpin();
+    if (page->holders_ > 0 || !page->unwritten_)
+    {
+        return;
+    }
+    // No mapping refers to the page any more, and storage does not have it.
+    page->unwritten_ = false;
+    unwritten_pages_--;
+    page->tbl_ident_ = nullptr;
+    if (page->IsPinned())
+    {
+        // A task that has not finished yet still reads it. The cache reclaims
+        // it like any other page, once it is unpinned.
+        EnqueuePage(page);
+        return;
+    }
+    page->page_id_ = MaxPageId;
+    page->file_page_id_ = MaxFilePageId;
+    FreePage(page);
+}
+
 void PageManager::TryRecycleCachedPage(MemCachedPage *page)
 {
     if (page == nullptr || page->IsPinned() || page->IsDetached())
@@ -937,7 +1133,11 @@ bool PageManager::RecyclePage(MemCachedPage *page)
     // RootMetaMgr::Erase(); triggering ProcessPendingErase() here would
     // re-enter the erase logic and could destroy the entry being erased
     // underneath us.
-    RootMetaMgr::Entry *entry = root_meta_mgr_.FindNoErase(*page->tbl_ident_);
+    // A page without a table is one that LetGoOfPage() left to the cache.
+    RootMetaMgr::Entry *entry =
+        page->tbl_ident_ != nullptr
+            ? root_meta_mgr_.FindNoErase(*page->tbl_ident_)
+            : nullptr;
     if (entry != nullptr)
     {
         RootMeta &meta = entry->meta_;
@@ -953,7 +1153,7 @@ bool PageManager::RecyclePage(MemCachedPage *page)
     // Removes the page from the active list.
     page->Deque();
     assert(page->page_id_ != MaxPageId);
-    assert(page->file_page_id_ != MaxFilePageId);
+    assert(page->file_page_id_ != MaxFilePageId || page->tbl_ident_ == nullptr);
     page->page_id_ = MaxPageId;
     page->file_page_id_ = MaxFilePageId;
     page->tbl_ident_ = nullptr;

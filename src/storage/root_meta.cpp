@@ -425,6 +425,7 @@ void RootMetaMgr::ReleaseMappers()
         meta.cached_pages_.clear();
         meta.mapper_ = nullptr;
         meta.segment_mapper_ = nullptr;
+        meta.key_log_ = KeyLogState();
     }
 }
 

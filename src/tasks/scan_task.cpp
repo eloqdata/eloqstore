@@ -175,14 +175,17 @@ KvError ScanIterator::PrefetchFromStack()
     // after the other on a miss, and one key page already holds the entries
     // of many data pages. Classic leaves are read from storage in batches,
     // with or without the data page cache.
-    const bool from_cache = separated_ && !ttl_;
+    // The leaves of its TTL tree are read in batches too, unless some pages
+    // may be in memory only (docs/design/key_log.md).
+    const bool from_cache =
+        separated_ && (!ttl_ || !mapping_->held_pages_.empty());
     const size_t want = from_cache ? 1 : prefetch_page_num_;
     PageId leaf_id = index_stack_.back().iter.GetPageId();
     while (leaf_cnt < want && leaf_id != MaxPageId)
     {
         prefetched_leaf_ids_[leaf_cnt] = leaf_id;
         FilePageId file_id = mapping_->ToFilePage(leaf_id);
-        assert(file_id != MaxFilePageId);
+        assert(from_cache || file_id != MaxFilePageId);
         prefetched_file_page_ids_[leaf_cnt] = file_id;
         ++leaf_cnt;
 

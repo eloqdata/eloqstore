@@ -59,6 +59,12 @@ presence of the snapshot section is what marks the partition as separated;
 `Replayer::GetDataStream` hands the rebuilt `DataStream` to the root. A
 classic partition's manifest carries no such bytes.
 
+A separated partition that has used a key log (`KvOptions::key_log`, doc 11)
+appends one section more, the list of the log's parts, whole in every record.
+While the list is not empty, the roots and the mapping in the manifest are
+those of the last write-back, and `PageManager::ApplyKeyLog` brings the tree
+up to date when the partition is opened.
+
 ## Replay
 
 `Replayer::Replay(ManifestFile*)` parses the snapshot, then applies log
@@ -106,6 +112,8 @@ multiple `store_path`s via `store_path_lut`):
 |------|------------------------------------------|
 | Data file | `data_<file_id>_<branch>_<term>` (legacy `data_<id>_<term>`) |
 | Segment file | `segment_<file_id>_<branch>_<term>` |
+| Value file (doc 11) | `value_<file_id>_<branch>_<term>` |
+| Key log part (doc 11) | `keylog_<number>_<branch>_<term>` |
 | Manifest | `manifest_<branch>_<term>` (legacy `manifest_<term>`) |
 | Archive | `manifest_<branch>_<term>_<tag>` |
 | Temp | `*.tmp` suffix during atomic write+rename |

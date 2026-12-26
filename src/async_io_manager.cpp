@@ -3902,18 +3902,17 @@ KvError CloudStoreMgr::AppendManifest(const TableIdent &tbl_id,
     return IouringMgr::AppendManifest(tbl_id, log, offset);
 }
 
-int IouringMgr::WriteSnapshot(LruFD::Ref dir_fd,
-                              std::string_view name,
-                              std::string_view content)
+int IouringMgr::WriteWholeFile(FdIdx dir_fd,
+                               const std::string &name,
+                               std::string_view content)
 {
     assert(!content.empty());
-    std::string tmpfile = std::string(name) + TmpSuffix;
-    uint64_t tmp_oflags = O_CREAT | O_TRUNC | O_RDWR | O_DIRECT;
-    int tmp_fd = OpenAt(dir_fd.FdPair(), tmpfile.c_str(), tmp_oflags, 0644);
-    if (tmp_fd < 0)
+    uint64_t oflags = O_CREAT | O_TRUNC | O_RDWR | O_DIRECT;
+    int fd = OpenAt(dir_fd, name.c_str(), oflags, 0644);
+    if (fd < 0)
     {
-        LOG(ERROR) << "create temporary file failed " << strerror(-tmp_fd);
-        return tmp_fd;
+        LOG(ERROR) << "create file " << name << " failed " << strerror(-fd);
+        return fd;
     }
 
     const char *write_ptr = content.data();
@@ -3921,24 +3920,25 @@ int IouringMgr::WriteSnapshot(LruFD::Ref dir_fd,
     [[maybe_unused]] const size_t alignment = page_align;
     assert((io_size & (alignment - 1)) == 0);
     assert((reinterpret_cast<uintptr_t>(write_ptr) & (alignment - 1)) == 0);
-    FdIdx tmp_fd_idx{tmp_fd, true};
+    FdIdx fd_idx{fd, true};
     size_t write_batch_size = Options()->non_page_io_batch_size;
     size_t remaining = io_size;
     size_t written = 0;
     while (remaining > 0)
     {
         size_t batch = std::min(write_batch_size, remaining);
-        int res = Write(tmp_fd_idx, write_ptr + written, batch, written);
+        int res = Write(fd_idx, write_ptr + written, batch, written);
         if (res < 0)
         {
-            CloseDirect(tmp_fd);
-            LOG(ERROR) << "write snapshot failed: " << strerror(-res);
+            CloseDirect(fd);
+            LOG(ERROR) << "write file " << name
+                       << " failed: " << strerror(-res);
             return res;
         }
         if (res == 0)
         {
-            CloseDirect(tmp_fd);
-            LOG(ERROR) << "write temporary file wrote zero bytes.";
+            CloseDirect(fd);
+            LOG(ERROR) << "write file " << name << " wrote zero bytes.";
             return -EIO;
         }
         written += static_cast<size_t>(res);
@@ -3953,17 +3953,69 @@ int IouringMgr::WriteSnapshot(LruFD::Ref dir_fd,
     }
 
     TEST_KILL_POINT("AtomicWriteFile:Sync")
-    int res = Fdatasync({tmp_fd, true});
+    int res = Fdatasync(fd_idx);
     if (res < 0)
     {
-        CloseDirect(tmp_fd);
-        LOG(ERROR) << "fsync temporary file failed " << strerror(-res);
+        CloseDirect(fd);
+        LOG(ERROR) << "fsync file " << name << " failed " << strerror(-res);
         return res;
+    }
+    return fd;
+}
+
+KvError IouringMgr::WriteKeyLogPart(const TableIdent &tbl_id,
+                                    uint64_t number,
+                                    std::string_view content)
+{
+    auto [dir_fd, err] = OpenFD(tbl_id, LruFD::kDirectory, false, "", 0);
+    CHECK_KV_ERR(err);
+    const std::string name =
+        KeyLogFileName(number, GetActiveBranch(), ProcessTerm());
+    // Nothing refers to the file before the manifest does, so it can be
+    // written under its own name.
+    int fd = WriteWholeFile(dir_fd.FdPair(), name, content);
+    if (fd < 0)
+    {
+        return ToKvError(fd);
+    }
+    CloseDirect(fd);
+    int res = Fdatasync(dir_fd.FdPair());
+    if (res < 0)
+    {
+        LOG(ERROR) << "fsync directory of " << tbl_id << " failed "
+                   << strerror(-res);
+        return ToKvError(res);
+    }
+    return KvError::NoError;
+}
+
+KvError IouringMgr::ReadKeyLogPart(const TableIdent &tbl_id,
+                                   const KeyLogPart &part,
+                                   DirectIoBuffer &content)
+{
+    KvError err =
+        ReadFile(tbl_id,
+                 KeyLogFileName(part.number_, GetActiveBranch(), part.term_),
+                 content);
+    CHECK_KV_ERR(err);
+    return content.size() == part.bytes_ ? KvError::NoError
+                                         : KvError::Corrupted;
+}
+
+int IouringMgr::WriteSnapshot(LruFD::Ref dir_fd,
+                              std::string_view name,
+                              std::string_view content)
+{
+    std::string tmpfile = std::string(name) + TmpSuffix;
+    int tmp_fd = WriteWholeFile(dir_fd.FdPair(), tmpfile, content);
+    if (tmp_fd < 0)
+    {
+        return tmp_fd;
     }
 
     // Switch file on disk.
     TEST_KILL_POINT("AtomicWriteFile:Rename")
-    res = Rename(dir_fd.FdPair(), tmpfile.c_str(), name.data());
+    int res = Rename(dir_fd.FdPair(), tmpfile.c_str(), name.data());
     if (res < 0)
     {
         CloseDirect(tmp_fd);
@@ -8031,7 +8083,7 @@ KvError IouringMgr::ReadFile(const TableIdent &tbl_id,
     const bool is_value_file = type == FileNameValue;
 
     if (!is_data_file && !is_segment_file && !is_value_file &&
-        type != FileNameManifest)
+        type != FileNameManifest && type != FileNameKeyLog)
     {
         LOG(ERROR) << "Unsupported file for upload: " << filename;
         return KvError::InvalidArgs;

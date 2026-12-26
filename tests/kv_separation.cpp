@@ -15,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -42,6 +43,10 @@ namespace
  * several of them. Data files hold 512 pages: the two sizes differ on
  * purpose, so that a position split by the size of the wrong kind of file
  * lands in the wrong place and fails the test.
+ *
+ * With the environment variable ELOQ_TEST_KEY_LOG set to a size in bytes, the
+ * partitions also log the changes to their key pages (KvOptions::key_log),
+ * with that limit (0: the default one).
  * @return The options.
  */
 eloqstore::KvOptions SeparatedOpts()
@@ -50,6 +55,12 @@ eloqstore::KvOptions SeparatedOpts()
     opts.kv_separation = true;
     opts.pages_per_file_shift = 9;
     opts.value_pages_per_file_shift = 8;
+    if (const char *limit = std::getenv("ELOQ_TEST_KEY_LOG");
+        limit != nullptr && *limit != '\0')
+    {
+        opts.key_log = true;
+        opts.key_log_limit = std::strtoull(limit, nullptr, 10);
+    }
     return opts;
 }
 
@@ -2038,8 +2049,10 @@ TEST_CASE("kv separation: counters of data-page GC and file GC",
     const Stats reloaded = store->GetKvSeparationStats();
     REQUIRE(reloaded[Stats::kValueLiveBytes] == s[Stats::kValueLiveBytes]);
     REQUIRE(reloaded[Stats::kValueFileBytes] == s[Stats::kValueFileBytes]);
-    // The key page was not in the cache after the restart.
-    REQUIRE(reloaded[Stats::kKeyPageMissesRead] == 1);
+    // The key page was not in the cache after the restart. Applying a key log
+    // reads the pages that it changes as well.
+    REQUIRE(reloaded[Stats::kKeyPageMissesRead] >= 1);
+    REQUIRE((opts.key_log || reloaded[Stats::kKeyPageMissesRead] == 1));
 
     // With the whole partition truncated nothing is live, and every file
     // that was in the table is dead.

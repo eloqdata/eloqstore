@@ -593,6 +593,29 @@ struct KvOptions
      */
     bool kv_separation = false;
     /**
+     * @brief Log the changes to the key pages of partitions in the separated
+     * layout, instead of writing the changed key pages at every commit.
+     *
+     * A commit then writes the values, the changed key entries and a small
+     * manifest record. The key pages stay in the page cache and are written
+     * when the log has reached its limit (key_log_limit) or takes too much of
+     * the cache. Opening a partition applies its log, which makes the first
+     * access after a restart slower.
+     *
+     * Can be turned on and off for existing partitions. Requires
+     * kv_separation; not supported with cloud storage or a standby yet. See
+     * docs/design/key_log.md.
+     */
+    bool key_log = false;
+    /**
+     * @brief Size of a partition's key log, in bytes, above which its key
+     * pages are written. 0 stands for the size of the partition's key and
+     * index pages, at least 1 MB. The limit in force for a partition is
+     * between half of this and all of it, so that the partitions do not all
+     * write their pages at the same time.
+     */
+    uint64_t key_log_limit = 0;
+    /**
      * @brief Compression is enabled.
      */
     bool enable_compression = false;

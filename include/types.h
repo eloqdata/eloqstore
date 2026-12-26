@@ -87,6 +87,8 @@ static constexpr char FileNameSegment[] = "segment";
 /// Prefix of a value file: a file of the data stream of a partition in the
 /// separated layout (key-value separation).
 static constexpr char FileNameValue[] = "value";
+/// Prefix of a part of a partition's key log (docs/design/key_log.md).
+static constexpr char FileNameKeyLog[] = "keylog";
 static constexpr char FileNameManifest[] = "manifest";
 static constexpr char CurrentTermFileName[] = "CURRENT_TERM";
 /** The store-level file that WriteHasFullCopy() writes. */

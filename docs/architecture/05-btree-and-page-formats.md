@@ -104,7 +104,9 @@ recycled.
 - The cached-page pool (`buffer_pool_size` bytes), LRU eviction via the
   active list; only unpinned pages are evictable. When eviction can't find a
   victim, allocation fails up the stack as `KvError::OutOfMem` → the request
-  is retried (doc 03).
+  is retried (doc 03). Pages that only the key log covers (doc 11, "Key log")
+  are not evictable either, and take at most half of the pool
+  (`HasRoomForUnwritten`).
 - `RootMetaMgr` — the LRU of per-partition `RootMeta` (doc 06).
 - `SeekIndex(mapping, root, key)` — the root-to-leaf descent used by all
   readers; returns the data-page id that may contain the key.

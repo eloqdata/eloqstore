@@ -136,9 +136,24 @@ public:
         return ref_cnt_ > 0;
     }
 
+    /**
+     * @brief Whether the page is on no list and has no content to read yet:
+     * a page being loaded or being filled. An unwritten page is on no list
+     * either, but its content is complete.
+     */
     bool IsDetached() const
     {
-        return prev_ == nullptr && next_ == nullptr;
+        return prev_ == nullptr && next_ == nullptr && !unwritten_;
+    }
+
+    /**
+     * @brief Whether the page exists in memory only (see docs/design/
+     * key_log.md). It cannot be evicted: the mapping snapshots that refer to
+     * it hold it.
+     */
+    bool IsUnwritten() const
+    {
+        return unwritten_;
     }
 
     PageId GetPageId() const
@@ -230,6 +245,11 @@ private:
     MemCachedPage *next_{nullptr};
     MemCachedPage *prev_{nullptr};
     const TableIdent *tbl_ident_{nullptr};
+    /// See IsUnwritten().
+    bool unwritten_{false};
+    /// Mapping snapshots that hold the page, each with one pin
+    /// (MappingSnapshot::held_pages_).
+    uint32_t holders_{0};
     friend class PageManager;
 };
 

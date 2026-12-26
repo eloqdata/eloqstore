@@ -154,6 +154,9 @@ def randomize_dynamic_params():
         # (kv_separation, value_pages_per_file_shift) are permanent: pass them
         # on the command line, never pick them at random here.
         "max_compact_concurrency": random.choice([0, 1, 2]),
+        # Only used with --key_log=true. From a write-back at almost every
+        # commit to one now and then.
+        "key_log_limit": random.choice([1 << 13, 1 << 16, 1 << 19, 0]),
     }
 
 def init_csv_file(test_type):

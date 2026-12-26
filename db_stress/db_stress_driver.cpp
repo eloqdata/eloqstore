@@ -178,6 +178,8 @@ void RunStressTest(int argc, char **argv)
         opts.value_pages_per_file_shift =
             static_cast<uint8_t>(FLAGS_value_pages_per_file_shift);
         opts.max_compact_concurrency = FLAGS_max_compact_concurrency;
+        opts.key_log = FLAGS_key_log;
+        opts.key_log_limit = FLAGS_key_log_limit;
         if (opts.kv_separation && !opts.data_append_mode)
         {
             LOG(FATAL) << "--kv_separation requires --data_append_mode=true";

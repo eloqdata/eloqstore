@@ -9,6 +9,7 @@
 #include "async_io_manager.h"
 #include "error.h"
 #include "storage/data_stream.h"
+#include "storage/key_log.h"
 #include "storage/page_mapper.h"
 
 namespace eloqstore
@@ -47,6 +48,12 @@ public:
     BranchManifestMetadata branch_metadata_;
     /// Data stream of a partition in the separated layout; null if classic.
     std::unique_ptr<DataStream> data_stream_;
+    /**
+     * @brief The partition's key log (docs/design/key_log.md). When it is not
+     * empty, the mapping and the roots are those of the tree the log applies
+     * to, and the partition's content is that tree with the log applied.
+     */
+    KeyLog key_log_;
 
 private:
     /**

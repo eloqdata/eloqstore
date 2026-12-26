@@ -347,6 +347,9 @@ PageMapper::PageMapper(const PageMapper &rhs)
     auto &src_tbl = rhs.mapping_->mapping_tbl_;
     src_tbl.StartCopying();
     mapping_->mapping_tbl_.CopyFrom(src_tbl);
+    // Before the copy ends: this may yield, and only while the source notes
+    // its changes can cached pages be evicted without the copy missing it.
+    mapping_->CopyHeldPages(*rhs.mapping_.Get());
 
     src_tbl.ApplyPendingTo(mapping_->mapping_tbl_);
     src_tbl.FinishCopying();
@@ -378,6 +381,7 @@ void PageMapper::FreePage(PageId page_id)
 {
     auto &map = Mapping();
     assert(page_id < map.size());
+    mapping_->DropHeldPage(page_id);
     uint64_t val = free_page_head_ == MaxPageId
                        ? MappingSnapshot::InvalidValue
                        : MappingSnapshot::EncodePageId(free_page_head_);
@@ -454,6 +458,7 @@ void PageMapper::UpdateMapping(PageId page_id, FilePageId file_page_id)
 {
     auto &map = Mapping();
     assert(page_id < map.size());
+    mapping_->DropHeldPage(page_id);
     uint64_t val = MappingSnapshot::EncodeFilePageId(file_page_id);
     map.Set(page_id, val);
 }
@@ -481,7 +486,79 @@ MappingSnapshot::~MappingSnapshot()
         return;
     }
 
+    DropHeldPages();
     mgr->FreeMappingSnapshot(this);
+}
+
+void MappingSnapshot::HoldPage(PageId page_id, MemCachedPage *page)
+{
+    assert(page_id < mapping_tbl_.size());
+    auto [it, inserted] = held_pages_.try_emplace(page_id, page);
+    if (!inserted)
+    {
+        idx_mgr_->LetGoOfPage(it->second);
+        it->second = page;
+    }
+    idx_mgr_->HoldPage(page);
+    mapping_tbl_.Set(page_id, reinterpret_cast<uint64_t>(page));
+}
+
+void MappingSnapshot::DropHeldPage(PageId page_id)
+{
+    if (held_pages_.empty())
+    {
+        return;
+    }
+    auto it = held_pages_.find(page_id);
+    if (it != held_pages_.end())
+    {
+        idx_mgr_->LetGoOfPage(it->second);
+        held_pages_.erase(it);
+    }
+}
+
+void MappingSnapshot::DropHeldPages()
+{
+    for (const auto &[page_id, page] : held_pages_)
+    {
+        idx_mgr_->LetGoOfPage(page);
+    }
+    held_pages_.clear();
+}
+
+void MappingSnapshot::DetachFromCache()
+{
+    // Entries to look at between two looks at the clock.
+    constexpr PageId entries_per_poll = 128;
+    for (PageId page_id = 0; page_id < mapping_tbl_.size(); ++page_id)
+    {
+        const uint64_t val = mapping_tbl_.Get(page_id);
+        if (IsSwizzlingPointer(val))
+        {
+            mapping_tbl_.Set(page_id, EncodeFilePageId(ToFilePage(val)));
+        }
+        if (page_id % entries_per_poll == entries_per_poll - 1)
+        {
+            MaybeYield();
+        }
+    }
+}
+
+void MappingSnapshot::CopyHeldPages(const MappingSnapshot &src)
+{
+    // Pages to take over between two looks at the clock.
+    constexpr size_t pages_per_poll = 64;
+    held_pages_.reserve(src.held_pages_.size());
+    size_t copied = 0;
+    for (const auto &[page_id, page] : src.held_pages_)
+    {
+        held_pages_.try_emplace(page_id, page);
+        idx_mgr_->HoldPage(page);
+        if (++copied % pages_per_poll == 0)
+        {
+            MaybeYield();
+        }
+    }
 }
 
 FilePageId MappingSnapshot::ToFilePage(PageId page_id) const

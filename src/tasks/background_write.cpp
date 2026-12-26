@@ -136,7 +136,7 @@ void BackgroundWrite::HeapSortFpIdsWithYield(
     }
 }
 
-KvError BackgroundWrite::Compact()
+KvError BackgroundWrite::Compact(bool write_back)
 {
     const KvOptions *opts = Options();
 
@@ -192,6 +192,38 @@ KvError BackgroundWrite::Compact()
         // task's own writes so it can read them back. This is not a sync.
         err = WaitWrite();
         CHECK_KV_ERR(err);
+    }
+
+    if (!cow_meta_.key_log_.log_.Empty() ||
+        !cow_meta_.mapper_->GetMapping()->held_pages_.empty())
+    {
+        // Pages are in memory only (docs/design/key_log.md). The pass over
+        // the data files needs every page to be in one, so commit first: to
+        // the log when the data files need no compaction, otherwise with a
+        // write-back.
+        if (write_back || MapperExceedsAmplification(cow_meta_.mapper_.get(),
+                                                     opts->file_amplify_factor))
+        {
+            log_changes_ = false;
+        }
+        if (cow_meta_.segment_mapper_ != nullptr)
+        {
+            err = DoCompactSegmentFile();
+            CHECK_KV_ERR(err);
+        }
+        err = UpdateMeta(/*trigger_compact=*/false);
+        CHECK_KV_ERR(err);
+        ResetCommitState();
+        err = MakeCowRoot();
+        CHECK_KV_ERR(err);
+        if (!cow_meta_.key_log_.log_.Empty())
+        {
+            shard->KvSepCounters().Add(
+                KvSeparationStats::kFileGcPassesCompaction);
+            RunFileGc();
+            LOG(INFO) << "finish compaction on " << tbl_ident_;
+            return KvError::NoError;
+        }
     }
 
     MovingCachedPages moving_cached(
@@ -1326,10 +1358,15 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag,
         CHECK_KV_ERR(err);
         meta = root_handle.Get();
     }
-    PageId root = meta->root_id_;
+    // Like the manifest, an archive holds the tree in storage and the list of
+    // the log's parts.
+    const KeyLogState &key_log = meta->key_log_;
+    const bool logged = !key_log.log_.Empty();
+    PageId root = logged ? key_log.base_root_id_ : meta->root_id_;
 
-    PageId ttl_root = meta->ttl_root_id_;
-    MappingSnapshot *mapping = meta->mapper_->GetMapping();
+    PageId ttl_root = logged ? key_log.base_ttl_root_id_ : meta->ttl_root_id_;
+    MappingSnapshot *mapping =
+        logged ? key_log.base_mapping_.Get() : meta->mapper_->GetMapping();
     FilePageId max_fp_id = meta->mapper_->FilePgAllocator()->MaxFilePageId();
     std::string_view dict_bytes;
     if (meta->compression_->HasDictionary())
@@ -1358,6 +1395,7 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag,
     {
         meta->data_stream_->AppendSnapshotSection(separated_section,
                                                   branch_metadata.file_ranges);
+        key_log.log_.AppendSection(separated_section);
         value_file_ids = meta->data_stream_->LiveFileIds();
         value_file_end = meta->data_stream_->HeadFileId();
     }
@@ -1483,9 +1521,11 @@ KvError BackgroundWrite::CreateBranch(std::string_view branch_name)
     // walks both data and segment mappings; data-file compaction is gated on
     // data_append_mode internally, and segment compaction only fires when a
     // segment mapper exists.
+    // It also writes back the pages that are in memory only, so that the
+    // branch does not start with a key log of its parent.
     if (Options()->data_append_mode)
     {
-        KvError compact_err = Compact();
+        KvError compact_err = Compact(/*write_back=*/true);
         if (compact_err == KvError::NotFound)
         {
             // Partition has no manifest (e.g. only term files).
@@ -1519,6 +1559,8 @@ KvError BackgroundWrite::CreateBranch(std::string_view branch_name)
         // Treat as empty partition; no branch manifest needed.
         return KvError::NoError;
     }
+
+    CHECK(meta->key_log_.log_.Empty());
 
     // new branch jump to use the next file id to avoid any collision with
     // parent branch

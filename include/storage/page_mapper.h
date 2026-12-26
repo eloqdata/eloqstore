@@ -142,6 +142,34 @@ struct MappingSnapshot
     MemCachedPage::Handle GetSwizzlingHandle(PageId page_id) const;
     void AddSwizzling(PageId page_id, MemCachedPage *idx_page);
 
+    /**
+     * @brief Map a page to a cached page that is not written to storage, and
+     * hold it there until the snapshot goes or maps the page elsewhere.
+     * @param page_id The page.
+     * @param page The cached page, unwritten.
+     */
+    void HoldPage(PageId page_id, MemCachedPage *page);
+    /**
+     * @brief Let go of the unwritten page held for a page id, if there is
+     * one. The caller changes the mapping of the page.
+     * @param page_id The page.
+     */
+    void DropHeldPage(PageId page_id);
+    /// Let go of every page the snapshot holds. The mapping stays as it is.
+    void DropHeldPages();
+    /**
+     * @brief Hold the pages another snapshot holds. The mapping table has
+     * been copied from that snapshot. May yield.
+     * @param src The other snapshot, which must not change meanwhile.
+     */
+    void CopyHeldPages(const MappingSnapshot &src);
+    /**
+     * @brief Replace every pointer to a cached page by the file page the page
+     * is in, so that the mapping no longer depends on the cache. May yield;
+     * the snapshot must be registered in its root's list of snapshots.
+     */
+    void DetachFromCache();
+
     static bool IsSwizzlingPointer(uint64_t val);
     static bool IsFilePageId(uint64_t val);
     static ValType GetValType(uint64_t val);
@@ -181,6 +209,13 @@ struct MappingSnapshot
      * keeps a value file for as long as a live snapshot lists it.
      */
     std::shared_ptr<const std::vector<FileId>> value_files_;
+    /**
+     * @brief The cached pages that were not written to storage when this
+     * snapshot mapped them (see docs/design/key_log.md), each pinned once.
+     *
+     * A page written since stays here until the snapshot goes.
+     */
+    absl::flat_hash_map<PageId, MemCachedPage *> held_pages_;
 
     void AddRef();
     void Release();

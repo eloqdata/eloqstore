@@ -70,6 +70,11 @@ bool GetRetainedFiles(absl::flat_hash_set<RetainedFileKey> &result,
             // Swizzling pointers only appear in data mapping tables.
             MemCachedPage *idx_page = reinterpret_cast<MemCachedPage *>(val);
             FilePageId fp_id = idx_page->GetFilePageId();
+            if (fp_id == MaxFilePageId)
+            {
+                // Not written to any file (docs/design/key_log.md).
+                continue;
+            }
             FileId file_id = fp_id >> per_file_shift;
 
             std::string branch_name;
@@ -168,6 +173,7 @@ void SeedActiveBranchGuardFromInMemory(const TableIdent &tbl_id,
     // active tail; it and anything after it is in flight.
     guard.least_unflushed_value_file_id_ =
         meta.data_stream_ ? meta.data_stream_->HeadFileId() : 0;
+    guard.next_key_log_part_ = meta.key_log_.log_.NextNumber();
 
     branch_guards.emplace(std::string(active_branch), guard);
 }
@@ -260,6 +266,7 @@ KvError ExecuteLocalGC(const TableIdent &tbl_id,
                        RetainedFiles &retained_files,
                        RetainedFiles &retained_segment_files,
                        RetainedFiles &retained_value_files,
+                       RetainedFiles &retained_key_log_parts,
                        IouringMgr *io_mgr)
 {
     DLOG(INFO) << "ExecuteLocalGC: starting for table " << tbl_id.tbl_name_
@@ -287,6 +294,7 @@ KvError ExecuteLocalGC(const TableIdent &tbl_id,
     std::vector<std::string> manifest_branch_names;
     std::vector<std::string> segment_files;
     std::vector<std::string> value_files;
+    std::vector<std::string> key_log_files;
     ClassifyFiles(local_files,
                   archive_files,
                   archive_tags,
@@ -295,7 +303,8 @@ KvError ExecuteLocalGC(const TableIdent &tbl_id,
                   manifest_terms,
                   manifest_branch_names,
                   &segment_files,
-                  &value_files);
+                  &value_files,
+                  &key_log_files);
 
     // No need to check term expired for local mode.
 
@@ -322,6 +331,7 @@ KvError ExecuteLocalGC(const TableIdent &tbl_id,
         retained_files,
         retained_segment_files,
         retained_value_files,
+        retained_key_log_parts,
         branch_guards,
         io_mgr->options_->pages_per_file_shift,
         io_mgr->options_->segments_per_file_shift,
@@ -371,6 +381,27 @@ KvError ExecuteLocalGC(const TableIdent &tbl_id,
         return err;
     }
 
+    // 4b. delete the parts of key logs that no root and no manifest lists.
+    // They are never held open.
+    std::vector<std::string> dead_parts =
+        SelectDeadKeyLogParts(key_log_files,
+                              retained_key_log_parts,
+                              branch_guards,
+                              io_mgr->GetActiveBranch());
+    const fs::path dir_path = tbl_id.StorePath(
+        io_mgr->options_->store_path, io_mgr->options_->store_path_lut);
+    for (std::string &file_name : dead_parts)
+    {
+        file_name = (dir_path / file_name).string();
+    }
+    err = io_mgr->DeleteFiles(dead_parts);
+    if (err != KvError::NoError)
+    {
+        LOG(ERROR) << "ExecuteLocalGC: failed to delete key log parts, error="
+                   << static_cast<int>(err);
+        return err;
+    }
+
     // 5. If the partition is now empty except for the current manifest, clean
     // the manifest as well so the local directory can be removed without
     // waiting for later root-meta eviction.
@@ -391,6 +422,7 @@ KvError ExecuteLocalGC(const TableIdent &tbl_id,
     manifest_branch_names.clear();
     segment_files.clear();
     value_files.clear();
+    key_log_files.clear();
     ClassifyFiles(local_files,
                   archive_files,
                   archive_tags,
@@ -399,9 +431,11 @@ KvError ExecuteLocalGC(const TableIdent &tbl_id,
                   manifest_terms,
                   manifest_branch_names,
                   &segment_files,
-                  &value_files);
+                  &value_files,
+                  &key_log_files);
 
-    if (data_files.empty() && archive_files.empty() && value_files.empty())
+    if (data_files.empty() && archive_files.empty() && value_files.empty() &&
+        key_log_files.empty())
     {
         err = io_mgr->TryCleanupLocalPartitionDir(tbl_id);
         if (err != KvError::NoError)
@@ -514,7 +548,8 @@ void ClassifyFiles(const std::vector<std::string> &files,
                    std::vector<uint64_t> &manifest_terms,
                    std::vector<std::string> &manifest_branch_names,
                    std::vector<std::string> *segment_files,
-                   std::vector<std::string> *value_files)
+                   std::vector<std::string> *value_files,
+                   std::vector<std::string> *key_log_files)
 {
     archive_files.clear();
     archive_tags.clear();
@@ -530,6 +565,10 @@ void ClassifyFiles(const std::vector<std::string> &files,
     if (value_files != nullptr)
     {
         value_files->clear();
+    }
+    if (key_log_files != nullptr)
+    {
+        key_log_files->clear();
     }
 
     uint64_t poll_i = 0;
@@ -592,8 +631,45 @@ void ClassifyFiles(const std::vector<std::string> &files,
             // value file: value_<file_id>_<branch>_<term>
             value_files->push_back(file_name);
         }
+        else if (ret.first == FileNameKeyLog && key_log_files != nullptr)
+        {
+            // key log part: keylog_<number>_<branch>_<term>
+            key_log_files->push_back(file_name);
+        }
         // Ignore other types of files.
     }
+}
+
+std::vector<std::string> SelectDeadKeyLogParts(
+    const std::vector<std::string> &key_log_files,
+    const RetainedFiles &retained_key_log_parts,
+    const BranchGuardMap &branch_guards,
+    std::string_view active_branch)
+{
+    std::vector<std::string> dead;
+    for (const std::string &file_name : key_log_files)
+    {
+        uint64_t number = 0;
+        std::string_view branch_name;
+        uint64_t term = 0;
+        if (!ParseKeyLogFileSuffix(
+                ParseFileName(file_name).second, number, branch_name, term) ||
+            retained_key_log_parts.contains(
+                RetainedFileKey{number, std::string(branch_name), term}))
+        {
+            continue;
+        }
+        auto it = branch_guards.find(
+            absl::string_view(branch_name.data(), branch_name.size()));
+        const bool garbage = it != branch_guards.end()
+                                 ? number < it->second.next_key_log_part_
+                                 : branch_name == active_branch;
+        if (garbage)
+        {
+            dead.push_back(file_name);
+        }
+    }
+    return dead;
 }
 
 KvError ReadCloudFile(const TableIdent &tbl_id,
@@ -635,6 +711,7 @@ static KvError ProcessOneManifest(
     absl::flat_hash_set<RetainedFileKey> &retained_files,
     absl::flat_hash_set<RetainedFileKey> &retained_segment_files,
     absl::flat_hash_set<RetainedFileKey> &retained_value_files,
+    absl::flat_hash_set<RetainedFileKey> &retained_key_log_parts,
     BranchGuardMap &branch_guards,
     uint8_t pages_per_file_shift,
     uint8_t segments_per_file_shift)
@@ -728,6 +805,20 @@ static KvError ProcessOneManifest(
         // term < newest_term_: ignore (historical or cross-branch reference).
     }
 
+    // The parts of the manifest's key log. They are of the manifest's branch:
+    // a branch starts without a log.
+    const std::string &branch_name = replayer.branch_metadata_.branch_name;
+    for (const KeyLogPart &part : replayer.key_log_.Parts())
+    {
+        retained_key_log_parts.emplace(
+            RetainedFileKey{part.number_, branch_name, part.term_});
+    }
+    if (auto it = branch_guards.find(branch_name); it != branch_guards.end())
+    {
+        it->second.next_key_log_part_ = std::max(
+            it->second.next_key_log_part_, replayer.key_log_.NextNumber());
+    }
+
     DLOG(INFO) << "ProcessOneManifest: processed " << filename
                << ", retained_files now size=" << retained_files.size()
                << ", retained_segment_files now size="
@@ -744,6 +835,7 @@ KvError AugmentRetainedFilesFromBranchManifests(
     absl::flat_hash_set<RetainedFileKey> &retained_files,
     absl::flat_hash_set<RetainedFileKey> &retained_segment_files,
     absl::flat_hash_set<RetainedFileKey> &retained_value_files,
+    absl::flat_hash_set<RetainedFileKey> &retained_key_log_parts,
     BranchGuardMap &branch_guards,
     uint8_t pages_per_file_shift,
     uint8_t segments_per_file_shift,
@@ -817,6 +909,7 @@ KvError AugmentRetainedFilesFromBranchManifests(
                                      retained_files,
                                      retained_segment_files,
                                      retained_value_files,
+                                     retained_key_log_parts,
                                      branch_guards,
                                      pages_per_file_shift,
                                      segments_per_file_shift);
@@ -879,6 +972,7 @@ KvError AugmentRetainedFilesFromBranchManifests(
                                  retained_files,
                                  retained_segment_files,
                                  retained_value_files,
+                                 retained_key_log_parts,
                                  branch_guards,
                                  pages_per_file_shift,
                                  segments_per_file_shift);
@@ -1798,10 +1892,58 @@ KvError DeleteUnreferencedCloudValueFiles(
     return KvError::NoError;
 }
 
+/**
+ * @brief Delete parts of a partition's key log from the cloud.
+ * @param tbl_id The partition.
+ * @param file_names Names of the parts, from SelectDeadKeyLogParts(). Those
+ * of a term newer than the process are left alone.
+ * @param cloud_mgr The I/O manager of the shard.
+ * @return The error of a delete request, or KvError::NoError.
+ */
+static KvError DeleteCloudKeyLogParts(
+    const TableIdent &tbl_id,
+    const std::vector<std::string> &file_names,
+    CloudStoreMgr *cloud_mgr)
+{
+    KvTask *current_task = ThdTask();
+    std::vector<ObjectStore::DeleteTask> delete_tasks;
+    // The object store keeps pointers to the tasks: they must not move.
+    delete_tasks.reserve(file_names.size());
+    for (const std::string &file_name : file_names)
+    {
+        uint64_t number = 0;
+        std::string_view branch_name;
+        uint64_t term = 0;
+        if (!ParseKeyLogFileSuffix(
+                ParseFileName(file_name).second, number, branch_name, term) ||
+            term > cloud_mgr->ProcessTerm())
+        {
+            continue;
+        }
+        ObjectStore::DeleteTask &task =
+            delete_tasks.emplace_back(tbl_id.ToString() + "/" + file_name);
+        task.SetKvTask(current_task);
+        cloud_mgr->AcquireCloudSlot(current_task);
+        cloud_mgr->GetObjectStore().SubmitTask(&task, shard);
+    }
+    current_task->WaitIo();
+    for (const ObjectStore::DeleteTask &task : delete_tasks)
+    {
+        if (task.error_ != KvError::NoError)
+        {
+            LOG(ERROR) << "Failed to delete key log part " << task.remote_path_
+                       << ": " << ErrorString(task.error_);
+            return task.error_;
+        }
+    }
+    return KvError::NoError;
+}
+
 KvError ExecuteCloudGC(const TableIdent &tbl_id,
                        RetainedFiles &retained_files,
                        RetainedFiles &retained_segment_files,
                        RetainedFiles &retained_value_files,
+                       RetainedFiles &retained_key_log_parts,
                        CloudStoreMgr *cloud_mgr)
 {
     // Check term file before proceeding
@@ -1853,6 +1995,7 @@ KvError ExecuteCloudGC(const TableIdent &tbl_id,
     std::vector<std::string> manifest_branch_names;
     std::vector<std::string> segment_files;
     std::vector<std::string> value_files;
+    std::vector<std::string> key_log_files;
     ClassifyFiles(cloud_files,
                   archive_files,
                   archive_tags,
@@ -1861,7 +2004,8 @@ KvError ExecuteCloudGC(const TableIdent &tbl_id,
                   manifest_terms,
                   manifest_branch_names,
                   &segment_files,
-                  &value_files);
+                  &value_files,
+                  &key_log_files);
 
     // 3. check if term expired to avoid deleting invisible files.
     for (auto term : manifest_terms)
@@ -1895,6 +2039,7 @@ KvError ExecuteCloudGC(const TableIdent &tbl_id,
         retained_files,
         retained_segment_files,
         retained_value_files,
+        retained_key_log_parts,
         branch_guards,
         cloud_mgr->options_->pages_per_file_shift,
         cloud_mgr->options_->segments_per_file_shift,
@@ -1971,7 +2116,15 @@ KvError ExecuteCloudGC(const TableIdent &tbl_id,
         return err;
     }
 
-    return KvError::NoError;
+    // 7. delete the parts of key logs that no root and no manifest lists. The
+    // local cache has no copies of them.
+    return DeleteCloudKeyLogParts(
+        tbl_id,
+        SelectDeadKeyLogParts(key_log_files,
+                              retained_key_log_parts,
+                              branch_guards,
+                              cloud_mgr->GetActiveBranch()),
+        cloud_mgr);
 }
 
 }  // namespace FileGarbageCollector

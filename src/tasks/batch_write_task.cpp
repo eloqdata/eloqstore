@@ -280,6 +280,39 @@ KvError BatchWriteTask::Apply(uint64_t expiry_clock)
     return KvError::NoError;
 }
 
+KvError BatchWriteTask::ReplayKeyLog(const TableIdent &tbl_id,
+                                     CowRootMeta &cow_meta,
+                                     std::span<WriteDataEntry> changes,
+                                     std::span<WriteDataEntry> ttl_changes)
+{
+    tbl_ident_ = tbl_id;
+    cow_meta_ = std::move(cow_meta);
+    replaying_ = true;
+    KvError err = KvError::NoError;
+    if (!changes.empty())
+    {
+        SetBatch(changes);
+        err = ApplyBatch(cow_meta_.root_id_, /*update_ttl=*/false, 0);
+    }
+    if (err == KvError::NoError && !ttl_changes.empty())
+    {
+        SetBatch(ttl_changes);
+        err = ApplyBatch(cow_meta_.ttl_root_id_, /*update_ttl=*/false, 0);
+    }
+    // After an error, let go of the pages before the mapping goes.
+    stack_.clear();
+    applying_page_.Clear();
+    for (DataPage &page : leaf_triple_)
+    {
+        page.Clear();
+    }
+    // The pages of the tree in storage that the log replaced were cached
+    // while they were read.
+    RecycleSupersededPages(cow_meta_.old_mapping_.Get());
+    cow_meta = std::move(cow_meta_);
+    return err;
+}
+
 KvError BatchWriteTask::ApplyTTLBatch()
 {
     if (!ttl_batch_.empty())
@@ -309,6 +342,10 @@ KvError BatchWriteTask::ApplyBatch(PageId &root_id,
     // Short key pages are combined with a neighbour. The leaves of the TTL
     // tree hold no pointers and follow the classic rule.
     merge_short_pages_ = Separated() && &root_id == &cow_meta_.root_id_;
+    if (log_changes_)
+    {
+        key_log_writer_.BeginSection(&root_id == &cow_meta_.ttl_root_id_);
+    }
 
     if (root_id != MaxPageId)
     {
@@ -479,7 +516,8 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
             std::string_view val,
             ValueKind kind,
             uint64_t ts,
-            uint64_t expire_ts) -> KvError
+            uint64_t expire_ts,
+            bool changed) -> KvError
         {
             if (kind == ValueKind::Pointer && !Separated())
             {
@@ -494,6 +532,10 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                 err = RetireValue(kind, val);
                 CHECK_KV_ERR(err);
                 UpdateTTL(expire_ts, key, WriteOp::Delete);
+                if (log_changes_)
+                {
+                    key_log_writer_.Delete(key);
+                }
                 return KvError::NoError;
             }
 
@@ -513,7 +555,8 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                                 overflow_ptrs_,
                                 ValueKind::Overflow,
                                 ts,
-                                expire_ts);
+                                expire_ts,
+                                changed);
                 }
 
                 // Finishes the current page.
@@ -531,6 +574,11 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
             }
             assert(curr_page_key <= key);
             prev_key = key;
+            if (changed && log_changes_)
+            {
+                key_log_writer_.Put(
+                    key, val, kind, ts, expire_ts, compression_type);
+            }
             return KvError::NoError;
         });
     while (is_base_iter_valid && change_it != change_end_it)
@@ -558,6 +606,8 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
         uint64_t new_ts;
         uint64_t expire_ts;
         AdvanceType adv_type;
+        // Whether the key gets another entry than the leaf has.
+        bool changed = false;
 
         int cmp_ret = cmp->Compare(base_key, change_key);
         if (cmp_ret < 0)
@@ -569,6 +619,19 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
             new_kind = base_page_iter.Kind();
             expire_ts = base_page_iter.ExpireTs();
             adv_type = AdvanceType::PageIter;
+        }
+        else if (replaying_)
+        {
+            // The entry is as the log has it, whatever the leaf holds.
+            adv_type = cmp_ret == 0 ? AdvanceType::Both : AdvanceType::Changes;
+            expire_ts = change_it->expire_ts_;
+            if (change_it->op_ == WriteOp::Upsert)
+            {
+                new_key = change_key;
+                new_val =
+                    DecodeKeyLogValue(change_val, new_kind, compression_type);
+                new_ts = change_ts;
+            }
         }
         else if (cmp_ret == 0 && relocating_)
         {
@@ -590,6 +653,7 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                 cow_meta_.data_stream_->RetireLive(base_ptr);
                 cow_meta_.data_stream_->AddLive(new_ptr);
                 new_val = change_val;
+                changed = true;
             }
         }
         else if (cmp_ret == 0)
@@ -607,12 +671,20 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                     new_key = std::string_view{};
                     UpdateTTL(base_expire, base_key, WriteOp::Delete);
                     assert(expire_ts == 0 || expire_ts == base_expire);
+                    if (log_changes_)
+                    {
+                        key_log_writer_.Delete(base_key);
+                    }
                 }
                 else if (expire_ts != 0 && expire_ts <= now_ms)
                 {
                     /* DELETE (expired update) */
                     new_key = std::string_view{};
                     UpdateTTL(base_expire, base_key, WriteOp::Delete);
+                    if (log_changes_)
+                    {
+                        key_log_writer_.Delete(base_key);
+                    }
                 }
                 else
                 {
@@ -664,6 +736,7 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
         {
             if (add_change_key)
             {
+                changed = true;
                 if (change_it->HasLargeValue())
                 {
                     err = WriteLargeValue(*change_it);
@@ -697,11 +770,12 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                     compression_type = compression::CompressionType::None;
                 }
             }
-            else
+            else if (!replaying_ || cmp_ret < 0)
             {
                 compression_type = base_page_iter.CompressionType();
             }
-            err = add_to_page(new_key, new_val, new_kind, new_ts, expire_ts);
+            err = add_to_page(
+                new_key, new_val, new_kind, new_ts, expire_ts, changed);
             CHECK_KV_ERR(err);
         }
 
@@ -729,7 +803,7 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
         uint64_t ts = base_page_iter.Timestamp();
         uint64_t expire_ts = base_page_iter.ExpireTs();
         compression_type = base_page_iter.CompressionType();
-        err = add_to_page(key, val, kind, ts, expire_ts);
+        err = add_to_page(key, val, kind, ts, expire_ts, /*changed=*/false);
         CHECK_KV_ERR(err);
         AdvanceDataPageIter(base_page_iter, is_base_iter_valid);
     }
@@ -739,6 +813,24 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
         if (relocating_)
         {
             // The key is gone: its relocated copy is not pointed at.
+            ++change_it;
+            continue;
+        }
+        if (replaying_)
+        {
+            if (change_it->op_ == WriteOp::Upsert)
+            {
+                ValueKind kind = ValueKind::Normal;
+                const std::string_view val =
+                    DecodeKeyLogValue(change_it->val_, kind, compression_type);
+                err = add_to_page(change_it->key_,
+                                  val,
+                                  kind,
+                                  change_it->timestamp_,
+                                  change_it->expire_ts_,
+                                  /*changed=*/true);
+                CHECK_KV_ERR(err);
+            }
             ++change_it;
             continue;
         }
@@ -784,7 +876,7 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
                 kind = ValueKind::Pointer;
                 compression_type = compression::CompressionType::None;
             }
-            err = add_to_page(key, val, kind, ts, expire_ts);
+            err = add_to_page(key, val, kind, ts, expire_ts, /*changed=*/true);
             CHECK_KV_ERR(err);
         }
         else
@@ -2222,6 +2314,9 @@ KvError BatchWriteTask::Truncate(std::string_view trunc_pos)
     {
         return KvError::NoError;
     }
+    // Truncation removes whole pages without looking at their entries, so it
+    // has no changes to log: its commit writes the key pages.
+    log_changes_ = false;
 
     if (trunc_pos.empty())
     {
@@ -2295,6 +2390,7 @@ KvError BatchWriteTask::Drop()
         meta.next_expire_ts_ = 0;
         meta.mapper_.reset();
         shard->IndexManager()->SetDataStream(meta, nullptr);
+        meta.key_log_ = KeyLogState();
         meta.mapping_snapshots_.clear();
         meta.compression_.reset();
         root_meta_mgr->UpdateBytes(entry, 0);

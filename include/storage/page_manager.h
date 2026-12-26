@@ -108,6 +108,45 @@ public:
     void TryRecycleCachedPage(MemCachedPage *page);
 
     /**
+     * @brief Put a complete page into a mapping without writing it to
+     * storage (see docs/design/key_log.md). It stays in memory for as long
+     * as a mapping snapshot refers to it or until WrittenBack().
+     * @param mapping The mapping snapshot of the task that made the page.
+     * @param page_id The page's id.
+     * @param page The page, from AllocPage().
+     */
+    void KeepUnwritten(MappingSnapshot *mapping,
+                       PageId page_id,
+                       MemCachedPage *page);
+
+    /**
+     * @brief An unwritten page has been written, and the manifest that says
+     * where is durable: it becomes an ordinary cached page.
+     * @param page The page, with the file page id it was written to.
+     */
+    void WrittenBack(MemCachedPage *page);
+
+    /// Number of pages that exist in memory only.
+    size_t UnwrittenPages() const
+    {
+        return unwritten_pages_;
+    }
+
+    /**
+     * @brief Whether the cache has room for more unwritten pages. They may
+     * take half of it, so that the other half can still be evicted.
+     */
+    bool HasRoomForUnwritten() const;
+
+    /// Pin a page for a mapping snapshot (MappingSnapshot::held_pages_).
+    void HoldPage(MemCachedPage *page);
+    /**
+     * @brief Undo HoldPage(). An unwritten page that no snapshot holds any
+     * more is freed.
+     */
+    void LetGoOfPage(MemCachedPage *page);
+
+    /**
      * @brief Replace the committed data stream of a partition, keeping the
      * shard's two space gauges in step (KvSeparationStats::kValueFileBytes
      * and kValueLiveBytes): what the old stream counted is taken off and
@@ -156,6 +195,24 @@ public:
 
 private:
     /**
+     * @brief Put a partition's key log on top of the tree its manifest maps
+     * (see docs/design/key_log.md, "Opening a partition").
+     * @param tbl_ident The partition.
+     * @param[in,out] meta Its root, for the list of mapping snapshots. The
+     * snapshot of @p cow_meta is in that list.
+     * @param log The log, from the manifest.
+     * @param[in,out] cow_meta The roots, mapper and data stream from the
+     * manifest. Receives the tree with the log applied, and the state of the
+     * log.
+     * @return The error of reading the log or the tree, or OutOfMem if the
+     * pages do not fit in the cache.
+     */
+    KvError ApplyKeyLog(const TableIdent &tbl_ident,
+                        RootMeta &meta,
+                        KeyLog log,
+                        CowRootMeta &cow_meta);
+
+    /**
      * @brief Returns if memory is full. TODO: Replaces with a reasonable
      * implementation.
      *
@@ -184,6 +241,8 @@ private:
      *
      */
     std::vector<std::unique_ptr<MemCachedPage>> cached_pages_;
+    /// See UnwrittenPages().
+    size_t unwritten_pages_{0};
 
     AsyncIoManager *io_manager_;
     MappingArena mapping_arena_;

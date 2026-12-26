@@ -477,6 +477,15 @@ int KvOptions::LoadFromIni(const char *path)
         kv_separation =
             reader.GetBoolean(sec_permanent, "kv_separation", false);
     }
+    if (reader.HasValue(sec_permanent, "key_log"))
+    {
+        key_log = reader.GetBoolean(sec_permanent, "key_log", false);
+    }
+    if (reader.HasValue(sec_permanent, "key_log_limit"))
+    {
+        key_log_limit =
+            ParseSizeWithUnit(reader.Get(sec_permanent, "key_log_limit", "0"));
+    }
     return 0;
 }
 
@@ -543,7 +552,8 @@ bool KvOptions::operator==(const KvOptions &other) const
            value_pages_per_file_shift == other.value_pages_per_file_shift &&
            overflow_pointers == other.overflow_pointers &&
            data_append_mode == other.data_append_mode &&
-           kv_separation == other.kv_separation;
+           kv_separation == other.kv_separation && key_log == other.key_log &&
+           key_log_limit == other.key_log_limit;
 }
 
 }  // namespace eloqstore

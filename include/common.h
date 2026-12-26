@@ -401,6 +401,51 @@ inline bool ParseValueFileSuffix(std::string_view suffix,
     return ParseDataFileSuffix(suffix, file_id, branch_name, term);
 }
 
+/**
+ * @brief Name of a part of a partition's key log:
+ * keylog_<number>_<branch>_<term>.
+ * @param number Number of the part.
+ * @param branch_name Branch that wrote it.
+ * @param term Term in which it was written.
+ * @return The file name, or an empty string if @p branch_name is invalid.
+ */
+inline std::string KeyLogFileName(uint64_t number,
+                                  std::string_view branch_name,
+                                  uint64_t term)
+{
+    std::string normalized_branch = NormalizeBranchName(branch_name);
+    if (normalized_branch.empty())
+    {
+        return "";
+    }
+    std::string name;
+    name.reserve(std::size(FileNameKeyLog) + normalized_branch.size() + 32);
+    name.append(FileNameKeyLog);
+    name.push_back(FileNameSeparator);
+    name.append(std::to_string(number));
+    name.push_back(FileNameSeparator);
+    name.append(normalized_branch);
+    name.push_back(FileNameSeparator);
+    name.append(std::to_string(term));
+    return name;
+}
+
+/**
+ * @brief Parse the suffix of a key log part's name, "<number>_<branch>_<term>".
+ * @param suffix The part of the file name after the "keylog_" prefix.
+ * @param[out] number Number of the part.
+ * @param[out] branch_name Branch that wrote it.
+ * @param[out] term Term in which it was written.
+ * @return false if the suffix is malformed.
+ */
+inline bool ParseKeyLogFileSuffix(std::string_view suffix,
+                                  uint64_t &number,
+                                  std::string_view &branch_name,
+                                  uint64_t &term)
+{
+    return ParseDataFileSuffix(suffix, number, branch_name, term);
+}
+
 // ManifestFileName - generates manifest filename with term suffix
 inline std::string ManifestFileName(uint64_t term)
 {

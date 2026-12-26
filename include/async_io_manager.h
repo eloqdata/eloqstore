@@ -39,6 +39,7 @@
 
 namespace eloqstore
 {
+struct KeyLogPart;
 class WriteReq;
 class WriteTask;
 class MemCachedPage;
@@ -541,6 +542,36 @@ public:
         __builtin_unreachable();
     }
 
+    /**
+     * @brief Write a part of a partition's key log (docs/design/key_log.md)
+     * and wait until it is durable. A file of the same name, left by a commit
+     * that did not complete, is replaced.
+     * @param tbl_id The partition.
+     * @param number Number of the part. The name also carries the active
+     * branch and the process term.
+     * @param content The file's bytes, aligned in memory and in size.
+     */
+    virtual KvError WriteKeyLogPart(const TableIdent &tbl_id,
+                                    uint64_t number,
+                                    std::string_view content)
+    {
+        return KvError::InvalidArgs;
+    }
+
+    /**
+     * @brief Read a part of a partition's key log that was written in the
+     * active branch.
+     * @param tbl_id The partition.
+     * @param part The part, as the manifest lists it.
+     * @param[out] content The file's bytes.
+     */
+    virtual KvError ReadKeyLogPart(const TableIdent &tbl_id,
+                                   const KeyLogPart &part,
+                                   DirectIoBuffer &content)
+    {
+        return KvError::InvalidArgs;
+    }
+
     virtual bool HasCloudBufferPool() const
     {
         return false;
@@ -1008,6 +1039,12 @@ public:
     KvError ReadFile(const TableIdent &tbl_id,
                      std::string_view filename,
                      DirectIoBuffer &content) override;
+    KvError WriteKeyLogPart(const TableIdent &tbl_id,
+                            uint64_t number,
+                            std::string_view content) override;
+    KvError ReadKeyLogPart(const TableIdent &tbl_id,
+                           const KeyLogPart &part,
+                           DirectIoBuffer &content) override;
     KvError DeleteFiles(const std::vector<std::string> &file_paths);
     KvError CloseFiles(const TableIdent &tbl_id,
                        const std::span<TypedFileId> file_ids);
@@ -1300,6 +1337,18 @@ public:
     virtual int WriteSnapshot(LruFD::Ref dir_fd,
                               std::string_view name,
                               std::string_view content);
+    /**
+     * @brief Create a file, or empty an existing one, write its content and
+     * sync it. The directory is not synced.
+     * @param dir_fd The directory.
+     * @param name Name of the file.
+     * @param content The content, aligned in memory and in size.
+     * @return A direct descriptor of the file, to be closed with
+     * CloseDirect(), or a negative error number.
+     */
+    int WriteWholeFile(FdIdx dir_fd,
+                       const std::string &name,
+                       std::string_view content);
     /**
      * @brief Create a data, value or segment file and preallocate it where
      * it will be appended to (segment files always; data and value files in

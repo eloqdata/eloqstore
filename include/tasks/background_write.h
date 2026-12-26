@@ -49,8 +49,12 @@ public:
      *
      * Per-file under-utilization is re-evaluated inside each rewrite pass, so
      * files above their amplification threshold are skipped cheaply.
+     *
+     * @param write_back Whether to write all key pages that are in memory
+     * only (docs/design/key_log.md). Without it they stay there, and the data
+     * files are left alone, unless the data files need compaction.
      */
-    KvError Compact();
+    KvError Compact(bool write_back = false);
 
     /**
      * @brief Writes an archive of the partition as it is now. Its files are

@@ -106,6 +106,10 @@ when switching it on or off.
   overflow value with continuation pages, which can span value files.
 - `--max_compact_concurrency` is the number of compaction rounds a shard
   runs at a time (0 means no limit).
+- `--key_log=true` logs the changes to key pages instead of writing the pages
+  at every commit (`docs/design/key_log.md`), and `--key_log_limit` is the size
+  in bytes above which a partition's pages are written. Both may differ
+  between two runs over the same data.
 - The counters of the layout (`EloqStore::GetKvSeparationStats`) are logged
   as one `kv_separation stats:` line when the test ends, and every
   `--kv_separation_stats_interval_secs` seconds when that is not 0. They

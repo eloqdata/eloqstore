@@ -333,7 +333,7 @@ void DataStream::ClearChanges()
     changed_.clear();
 }
 
-bool DataStream::ReplaySnapshotSection(std::string_view section,
+bool DataStream::ReplaySnapshotSection(std::string_view &section,
                                        DataStream &stream,
                                        std::vector<FileId> &value_maxima)
 {
@@ -351,7 +351,7 @@ bool DataStream::ReplaySnapshotSection(std::string_view section,
         return false;
     }
     std::string_view table;
-    if (!TakeBlock(section, table) || !section.empty())
+    if (!TakeBlock(section, table))
     {
         return false;
     }
@@ -375,7 +375,7 @@ bool DataStream::ReplaySnapshotSection(std::string_view section,
     return true;
 }
 
-bool DataStream::ReplayLogSection(std::string_view section,
+bool DataStream::ReplayLogSection(std::string_view &section,
                                   DataStream &stream,
                                   std::vector<FileId> &value_maxima)
 {
@@ -386,7 +386,7 @@ bool DataStream::ReplayLogSection(std::string_view section,
         return false;
     }
     std::string_view updates;
-    if (!TakeBlock(section, updates) || !section.empty())
+    if (!TakeBlock(section, updates))
     {
         return false;
     }

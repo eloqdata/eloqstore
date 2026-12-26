@@ -9,6 +9,7 @@
 #include "direct_io_buffer.h"
 #include "error.h"
 #include "storage/data_page.h"
+#include "storage/key_log.h"
 #include "storage/object_store.h"
 #include "storage/page_manager.h"
 #include "storage/page_mapper.h"
@@ -168,6 +169,61 @@ protected:
     std::pair<OverflowPage, KvError> LoadOverflowPage(PageId page_id);
 
     std::pair<PageId, FilePageId> AllocatePage(PageId page_id);
+    /**
+     * @brief Take the next page of the partition's data files, and record the
+     * branch and term of a file it opens.
+     * @return Where the page goes.
+     */
+    FilePageId AllocateFilePage();
+
+    /**
+     * @brief Whether the next page the task makes stays in memory instead of
+     * being written: the task logs its changes and the cache has room, or it
+     * applies a key log.
+     */
+    bool KeepsPages() const;
+    /**
+     * @brief Put a page the task has made into its mapping without writing
+     * it.
+     * @param page_id Id of the page it replaces, or MaxPageId for a new page.
+     * @param page The page, from PageManager::AllocPage().
+     */
+    void KeepPage(PageId page_id, MemCachedPage *page);
+    /**
+     * @brief Whether this commit may leave the key pages in memory and write
+     * the changes to the key log (docs/design/key_log.md, "When a commit
+     * writes back").
+     */
+    bool CanCommitToLog() const;
+    /**
+     * @brief Size that the partition's key log may reach, in bytes. It
+     * differs between partitions and from one write-back to the next, so
+     * that partitions loaded together do not all write back at once.
+     */
+    uint64_t KeyLogLimit() const;
+    /**
+     * @brief Remember the tree in storage, for the first commit that goes to
+     * the log: it is the one the partition's committed root maps.
+     */
+    void KeepBase();
+    /// Write the logged changes of this commit as the key log's next part.
+    KvError WriteKeyLogPart();
+    /**
+     * @brief Write every page that is in memory only, and empty the key log.
+     * Prepares the mapping changes for the manifest: the difference between
+     * the tree in storage and the task's.
+     */
+    KvError WriteBackPages();
+    /**
+     * @brief The manifest with the pages WriteBackPages() wrote is durable:
+     * they become ordinary cached pages.
+     */
+    void FinishWriteBack();
+    /**
+     * @brief Forget the state of a commit, so that the task can start or, after
+     * a commit, make another one.
+     */
+    void ResetCommitState();
 
     /**
      * @brief Allocate a segment on cow_meta_.segment_mapper_.
@@ -231,6 +287,27 @@ protected:
      */
     uint64_t leaf_pages_written_{0};
     ManifestBuilder wal_builder_;
+
+    /**
+     * @brief Whether the task logs its changes to the leaves and keeps the
+     * pages it makes in memory, if it can (docs/design/key_log.md). Set by
+     * MakeCowRoot(); a task whose changes are not logged clears it.
+     */
+    bool log_changes_{false};
+    /**
+     * @brief Whether the task applies a key log to the tree in storage: its
+     * pages all stay in memory, and its changes are not logged.
+     */
+    bool replaying_{false};
+    /// Whether the task has given a page a place in the data files, which
+    /// only a commit that writes back records.
+    bool pages_placed_{false};
+    /// Number of pages the task has kept in memory.
+    uint64_t pages_kept_{0};
+    /// The task's changes to the leaves, while log_changes_ is set.
+    KeyLogWriter key_log_writer_;
+    /// Pages WriteBackPages() has written, until the commit is durable.
+    std::vector<MemCachedPage *> pages_written_back_;
 
     KvError WritePage(DataPage &&page);
     KvError WritePage(OverflowPage &&page);

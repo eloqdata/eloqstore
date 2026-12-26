@@ -58,6 +58,8 @@ DECLARE_uint32(reserve_space_ratio);
 DECLARE_uint32(overflow_pointers);
 DECLARE_bool(data_append_mode);
 DECLARE_bool(kv_separation);
+DECLARE_bool(key_log);
+DECLARE_uint64(key_log_limit);
 DECLARE_uint32(value_pages_per_file_shift);
 DECLARE_uint32(max_compact_concurrency);
 DECLARE_uint32(kv_separation_stats_interval_secs);

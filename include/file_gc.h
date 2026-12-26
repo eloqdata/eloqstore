@@ -57,6 +57,12 @@ struct BranchGuard
     /// Lowest value file id not yet fully captured by a flushed manifest
     /// (separated layout): the file the data stream's head is in.
     FileId least_unflushed_value_file_id_{0};
+    /**
+     * @brief Number of the next part of the branch's key log
+     * (docs/design/key_log.md). A part from here on may belong to a commit in
+     * progress; one below it that no manifest lists is garbage.
+     */
+    uint64_t next_key_log_part_{0};
 };
 using BranchGuardMap = absl::flat_hash_map<std::string, BranchGuard>;
 
@@ -66,11 +72,14 @@ using BranchGuardMap = absl::flat_hash_map<std::string, BranchGuard>;
  * mapping snapshot lists; augmented here from the live tables of the branch
  * and archive manifests on disk. A value file that is in neither and is not
  * protected by the in-flight guard is closed and deleted.
+ * @param retained_key_log_parts Parts of the partition's key log that its
+ * root lists, by (number, branch, term); augmented and used the same way.
  */
 KvError ExecuteLocalGC(const TableIdent &tbl_id,
                        RetainedFiles &retained_files,
                        RetainedFiles &retained_segment_files,
                        RetainedFiles &retained_value_files,
+                       RetainedFiles &retained_key_log_parts,
                        IouringMgr *io_mgr);
 
 // Cloud mode method (coroutine-based)
@@ -78,6 +87,7 @@ KvError ExecuteCloudGC(const TableIdent &tbl_id,
                        RetainedFiles &retained_files,
                        RetainedFiles &retained_segment_files,
                        RetainedFiles &retained_value_files,
+                       RetainedFiles &retained_key_log_parts,
                        CloudStoreMgr *cloud_mgr);
 
 // Local mode implementation
@@ -138,6 +148,23 @@ KvError DeleteUnreferencedLocalValueFiles(
     const BranchGuardMap &branch_guards,
     IouringMgr *io_mgr);
 
+/**
+ * @brief Find the parts of key logs that nothing needs any more
+ * (docs/design/key_log.md).
+ * @param key_log_files Names of the parts that exist.
+ * @param retained_key_log_parts Parts that a root or a manifest lists.
+ * @param branch_guards The next part number per branch. Without an entry, the
+ * parts of the active branch are garbage, because its manifest is gone, and
+ * those of another branch are kept.
+ * @param active_branch The branch this process works on.
+ * @return The names of the parts to delete.
+ */
+std::vector<std::string> SelectDeadKeyLogParts(
+    const std::vector<std::string> &key_log_files,
+    const RetainedFiles &retained_key_log_parts,
+    const BranchGuardMap &branch_guards,
+    std::string_view active_branch);
+
 // Cloud mode implementation
 KvError ListCloudFiles(const TableIdent &tbl_id,
                        std::vector<std::string> &cloud_files,
@@ -151,7 +178,8 @@ void ClassifyFiles(const std::vector<std::string> &files,
                    std::vector<uint64_t> &manifest_terms,
                    std::vector<std::string> &manifest_branch_names,
                    std::vector<std::string> *segment_files = nullptr,
-                   std::vector<std::string> *value_files = nullptr);
+                   std::vector<std::string> *value_files = nullptr,
+                   std::vector<std::string> *key_log_files = nullptr);
 
 KvError ReadCloudFile(const TableIdent &tbl_id,
                       const std::string &cloud_file,
@@ -198,6 +226,7 @@ KvError AugmentRetainedFilesFromBranchManifests(
     absl::flat_hash_set<RetainedFileKey> &retained_files,
     absl::flat_hash_set<RetainedFileKey> &retained_segment_files,
     absl::flat_hash_set<RetainedFileKey> &retained_value_files,
+    absl::flat_hash_set<RetainedFileKey> &retained_key_log_parts,
     BranchGuardMap &branch_guards,
     uint8_t pages_per_file_shift,
     uint8_t segments_per_file_shift,

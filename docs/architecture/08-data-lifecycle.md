@@ -127,7 +127,11 @@ key page rewritten earlier in the task is never moved in its old version.
 Value files (doc 11) are a third class here: retained while a live mapping
 snapshot or a branch or archive manifest lists them in its live table,
 protected by the in-flight guard from the data stream head's file on, and
-otherwise closed and deleted (`DeleteUnreferencedLocalValueFiles`).
+otherwise closed and deleted (`DeleteUnreferencedLocalValueFiles`). Parts of
+key logs (doc 11) are a fourth: retained while the partition's root or a branch
+or archive manifest lists them, protected from the next part number on
+(`BranchGuard::next_key_log_part_`), and otherwise deleted
+(`SelectDeadKeyLogParts`).
 
 
 Deletes data/segment files no longer referenced by any manifest, archive, or

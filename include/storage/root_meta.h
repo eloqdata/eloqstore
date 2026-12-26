@@ -17,6 +17,7 @@
 #include "kv_options.h"
 #include "manifest_buffer.h"
 #include "storage/data_stream.h"
+#include "storage/key_log.h"
 #include "storage/mem_cached_page.h"
 #include "storage/page_mapper.h"
 #include "tasks/task.h"
@@ -43,7 +44,9 @@ namespace eloqstore
 //               per branch range: max_value_file_id(varint64) |
 //               live_tbl_bytes_len(4B) |
 //               per value file: file_id_delta(varint64) |
-//               live_bytes(varint64) ]
+//               live_bytes(varint64) |
+//             key log section (partitions that have used the key log only,
+//             see docs/design/key_log.md): KeyLog::AppendSection ]
 // A separated partition always writes the segment mapping section, even when
 // it is empty, because the replayer finds that section by the bytes that
 // remain.
@@ -59,7 +62,8 @@ namespace eloqstore
 //                per branch range: max_value_file_id(varint64) |
 //                live_updates_bytes_len(4B) |
 //                per changed value file: file_id(varint64) |
-//                live_bytes(varint64), absolute; 0 removes the file ]
+//                live_bytes(varint64), absolute; 0 removes the file |
+//              key log section, as in a snapshot ]
 class PageMapper;
 struct MappingSnapshot;
 class PageManager;
@@ -79,13 +83,15 @@ public:
     /**
      * @brief Append the separated layout's section to a manifest log record,
      * after the segment mapping deltas.
-     * @param section The bytes of DataStream::AppendLogSection.
+     * @param section The bytes of DataStream::AppendLogSection, and of
+     * KeyLog::AppendSection after them.
      */
     void AppendSeparatedSection(std::string_view section);
     /**
      * @param separated_section The bytes of
-     * DataStream::AppendSnapshotSection for a partition in the separated
-     * layout, empty for a classic partition. When it is not empty the
+     * DataStream::AppendSnapshotSection, and of KeyLog::AppendSection after
+     * them, for a partition in the separated layout, empty for a classic
+     * partition. When it is not empty the
      * segment mapping section is written even if @p segment_mapping is null.
      */
     std::string_view Snapshot(PageId root_id,
@@ -118,6 +124,26 @@ private:
     bool resized_for_mapping_bytes_len_{false};
 };
 
+/**
+ * @brief A partition's key log and the tree in storage it applies to (see
+ * docs/design/key_log.md).
+ *
+ * While the log is empty the current tree is the one in storage, and the
+ * other members are not set.
+ */
+struct KeyLogState
+{
+    KeyLog log_;
+    /**
+     * @brief The mapping the manifest holds: that of the last commit that
+     * wrote the key pages. It maps to file pages only, and keeps their files
+     * from being deleted.
+     */
+    MappingSnapshot::Ref base_mapping_{nullptr};
+    PageId base_root_id_{MaxPageId};      ///< Root of the tree in storage.
+    PageId base_ttl_root_id_{MaxPageId};  ///< Root of its TTL tree.
+};
+
 struct RootMeta
 {
     RootMeta();
@@ -134,6 +160,7 @@ struct RootMeta
      * commits, so a reader must not keep the pointer across a yield.
      */
     std::unique_ptr<DataStream> data_stream_{nullptr};
+    KeyLogState key_log_;  ///< The partition's key log.
     absl::flat_hash_set<MappingSnapshot *> mapping_snapshots_;
     absl::flat_hash_set<MappingSnapshot *> segment_mapping_snapshots_;
     absl::flat_hash_set<MemCachedPage *> cached_pages_;
@@ -295,6 +322,7 @@ struct CowRootMeta
     std::unique_ptr<PageMapper> segment_mapper_{nullptr};
     /// The task's own copy of the data stream (separated layout), or null.
     std::unique_ptr<DataStream> data_stream_{nullptr};
+    KeyLogState key_log_;  ///< As in RootMeta, with the task's changes.
     uint64_t manifest_size_{};
     MappingSnapshot::Ref old_mapping_{nullptr};
     MappingSnapshot::Ref old_segment_mapping_{nullptr};

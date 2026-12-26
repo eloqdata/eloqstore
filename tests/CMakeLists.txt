@@ -46,6 +46,7 @@ set(UTEST_SOURCES
     data_page_large_value.cpp
     value_kind.cpp
     kv_separation.cpp
+    key_log.cpp
     iouring_pinned_lookup.cpp
     iouring_tail_scratch.cpp
     segment_allocator.cpp

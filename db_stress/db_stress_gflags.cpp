@@ -118,6 +118,14 @@ DEFINE_bool(kv_separation,
 DEFINE_uint32(value_pages_per_file_shift,
               11,
               "log2 of the pages in a value file (kv_separation)");
+DEFINE_bool(key_log,
+            false,
+            "log the changes to key pages instead of writing the pages at "
+            "every commit (requires kv_separation)");
+DEFINE_uint64(key_log_limit,
+              0,
+              "size of a partition's key log above which its pages are "
+              "written; 0 stands for the size of the pages");
 DEFINE_uint32(max_compact_concurrency,
               1,
               "compaction rounds one shard runs at a time, 0 means no limit");

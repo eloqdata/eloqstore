@@ -349,26 +349,28 @@ public:
 
     /**
      * @brief Rebuild a stream from the snapshot section of a manifest.
-     * @param section The section bytes, to the end of the payload.
+     * @param[in,out] section The payload from the section on; advanced past
+     * the section.
      * @param[in,out] stream The stream to rebuild; its head and live table
      * are replaced.
      * @param[out] value_maxima The value-file maximum of each branch range,
      * in the order of the branch file mapping.
      * @return false if the section is malformed or of an unknown version.
      */
-    static bool ReplaySnapshotSection(std::string_view section,
+    static bool ReplaySnapshotSection(std::string_view &section,
                                       DataStream &stream,
                                       std::vector<FileId> &value_maxima);
 
     /**
      * @brief Apply the log section of a manifest record to a stream.
-     * @param section The section bytes, to the end of the payload.
+     * @param[in,out] section The payload from the section on; advanced past
+     * the section.
      * @param[in,out] stream The stream to update.
      * @param[out] value_maxima The value-file maximum of each branch range,
      * in the order of the branch file mapping.
      * @return false if the section is malformed.
      */
-    static bool ReplayLogSection(std::string_view section,
+    static bool ReplayLogSection(std::string_view &section,
                                  DataStream &stream,
                                  std::vector<FileId> &value_maxima);
 

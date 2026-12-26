@@ -145,6 +145,7 @@ set(ELOQ_STORE_SOURCES
         src/storage/page_mapper.cpp
         src/storage/root_meta.cpp
         src/storage/data_stream.cpp
+        src/storage/key_log.cpp
         src/storage/shard.cpp
         src/standby_service.cpp
         src/checkpoint_push.cpp

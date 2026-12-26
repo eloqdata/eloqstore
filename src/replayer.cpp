@@ -65,6 +65,7 @@ KvError Replayer::Replay(ManifestFile *file)
     max_segment_fp_id_ = 0;
     dict_bytes_.clear();
     data_stream_.reset();
+    key_log_ = KeyLog();
 
     KvError err = ParseNextRecord(file);
     CHECK_KV_ERR(err);
@@ -290,8 +291,10 @@ KvError Replayer::DeserializeSnapshot(std::string_view snapshot)
         data_stream_ = std::make_unique<DataStream>(
             opts_->value_pages_per_file_shift, opts_->data_page_size);
         std::vector<FileId> value_maxima;
+        std::string_view rest = remaining;
         if (!DataStream::ReplaySnapshotSection(
-                remaining, *data_stream_, value_maxima))
+                rest, *data_stream_, value_maxima) ||
+            (!rest.empty() && !KeyLog::ParseSection(rest, key_log_)))
         {
             data_stream_.reset();
             return RejectUnknownContent(remaining, "snapshot");
@@ -416,9 +419,10 @@ KvError Replayer::ReplayLog()
     if (!remaining.empty())
     {
         std::vector<FileId> value_maxima;
+        std::string_view rest = remaining;
         if (data_stream_ == nullptr ||
-            !DataStream::ReplayLogSection(
-                remaining, *data_stream_, value_maxima))
+            !DataStream::ReplayLogSection(rest, *data_stream_, value_maxima) ||
+            (!rest.empty() && !KeyLog::ParseSection(rest, key_log_)))
         {
             return RejectUnknownContent(remaining, "log record");
         }

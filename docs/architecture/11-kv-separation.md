@@ -5,9 +5,10 @@ Source: `include/storage/data_stream.h`, `src/storage/data_stream.cpp`,
 (`AppendValueEntry`, `RetireValue`), `src/tasks/task.cpp`
 (`ReadPointedValue`), `src/tasks/scan_task.cpp` (`ScanIterator::ReadAhead`),
 `src/tasks/background_write.cpp`
-(`DoCompactValueFiles`), `src/file_gc.cpp`, `include/kv_separation_stats.h`
-(the counters), `tests/kv_separation.cpp`, `db_stress/` (stress and crash
-tests with `--kv_separation`).
+(`DoCompactValueFiles`), `include/storage/key_log.h`,
+`src/storage/key_log.cpp`, `src/file_gc.cpp`, `include/kv_separation_stats.h`
+(the counters), `tests/kv_separation.cpp`, `tests/key_log.cpp`, `db_stress/`
+(stress and crash tests with `--kv_separation` and `--key_log`).
 
 This doc describes what the code does. The design, its reasons and the parts
 not built yet are in `docs/design/kv_separation.md` (see "Implementation
@@ -268,6 +269,46 @@ even when empty.
   (`LeaveTailFile`). A branch starts its stream at the next value file id.
 - Archives carry the section, which pins the files in their live table.
 
+## Key log
+
+With `KvOptions::key_log` (default off; local mode only so far) a commit does
+not write the key and index pages it changed. It writes the changed entries to
+a small file, a part of the partition's key log, and the pages stay in the
+cache. The design and its reasons are in `docs/design/key_log.md`. The option
+is not permanent: without it the next commit writes the pages and drops the
+log.
+
+- **Terms.** The *base* is the tree as the data files hold it. A *logged
+  commit* writes a log part; a *write-back* writes every page that is in
+  memory only and empties the log. An *unwritten page* is one that only the
+  log covers.
+- **Commit** (`WriteTask::UpdateMeta`). `CanCommitToLog` decides: the log
+  stays within `KeyLogLimit()` (`key_log_limit`, scaled per partition so that
+  write-backs spread out), and the shard's unwritten pages within half of the
+  page cache. A logged commit writes and syncs its part before
+  `FlushManifest`, whose record then carries the base's roots, no mapping
+  change, and the list of parts. A write-back (`WriteBackPages`) writes copies
+  of the pages and one record with every mapping change since the base.
+- **In memory.** `RootMeta::key_log_` holds the list, the base's mapping and
+  its roots. The list is empty exactly when there is no base. An unwritten
+  page is a `MemCachedPage` without a file page. It is on no eviction list,
+  and every `MappingSnapshot` that uses it holds it (`held_pages_`). It
+  becomes an ordinary cached page once the manifest of the write-back is
+  durable (`FinishWriteBack`), and a write-back that fails leaves it as it was.
+- **Opening a partition.** `PageManager::ApplyKeyLog` reads the parts, keeps
+  the last entry of each key and applies them in one pass through the leaf
+  merge (`BatchWriteTask::ReplayKeyLog`), on the stack of the task that needs
+  the partition. An entry is applied as it is: no timestamp check, no expiry,
+  no change to the live table.
+- **The base lists no value files.** Its key pages may point into files that
+  are gone. Nobody reads through it, and the log replaces each such entry.
+- **Compaction** (`BackgroundWrite::Compact`). Data-page GC logs the pointers
+  it changes. The pass over the data files needs every page to be in one, so
+  a round commits first, and goes on to the data files only when they are over
+  their limit, after a write-back.
+- **Archives** carry the base and the list of parts. A **branch** starts from
+  a write-back, without a log.
+
 ## Garbage collection
 
 Two collectors, both inside `BackgroundWrite::Compact`, then file GC:
@@ -501,6 +542,7 @@ passes:
 | `OpenOrCreateFD:CreateFile` | a new data or value file | an empty, preallocated file |
 | `ValueGc:Relocated` | `DoCompactValueFiles`, after the live entries are copied | copies in new value files that no key page points to |
 | `ValueGc:KeyPages` | after the relocation batch | key pages pointing at the copies, written but not in the manifest |
+| `KeyLog:PartWritten` | `WriteKeyLogPart`, with `--key_log` | a log part that no manifest lists; the next commit replaces it |
 | `AppendManifest:Write`, `:Sync` | the commit | everything of the task written, the record missing or torn |
 
 In each case the manifest decides: without the record the head of the data

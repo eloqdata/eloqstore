@@ -43,6 +43,29 @@ public:
 
     KvError Drop();
 
+    /**
+     * @brief Apply a key log to the tree a manifest maps (see docs/design/
+     * key_log.md, "Opening a partition"). Every page this makes stays in
+     * memory.
+     *
+     * This task object has no coroutine of its own: the task that opens the
+     * partition calls it, and it is that task that yields and does the I/O.
+     *
+     * @param tbl_id The partition.
+     * @param[in,out] cow_meta The partition's root as the manifest has it.
+     * Its mapper is a copy that this task may change, registered with the
+     * partition's root, and old_mapping_ is the original. Receives the root
+     * with the log applied.
+     * @param changes The changes to the main tree, one per key, in key order.
+     * @param ttl_changes The changes to the TTL tree, likewise.
+     * @return OutOfMem if the pages do not fit in the cache, or the error of
+     * reading a page.
+     */
+    KvError ReplayKeyLog(const TableIdent &tbl_id,
+                         CowRootMeta &cow_meta,
+                         std::span<WriteDataEntry> changes,
+                         std::span<WriteDataEntry> ttl_changes);
+
 protected:
     /**
      * @brief Merges the batch into a tree. Data-page GC (BackgroundWrite) also

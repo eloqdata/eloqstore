@@ -12,9 +12,12 @@
 
 #include "absl/container/flat_hash_set.h"
 #include "async_io_manager.h"
+#include "coding.h"
 #include "error.h"
+#include "external/xxhash.h"
 #include "fail_point.h"
 #include "file_gc.h"
+#include "kill_point.h"
 #include "storage/data_page.h"
 #include "storage/mem_cached_page.h"
 #include "storage/page_manager.h"
@@ -119,6 +122,31 @@ KvError BuildRetainedValueFiles(const TableIdent &tbl_id,
                     RetainedFileKey{file_id, std::move(branch_name), term});
             }
         }
+    }
+    return KvError::NoError;
+}
+
+/**
+ * @brief Collect the parts of the partition's key log (docs/design/
+ * key_log.md) that its root lists.
+ * @param tbl_id The partition.
+ * @param[out] retained_key_log_parts The parts, by (number, branch, term).
+ */
+KvError BuildRetainedKeyLogParts(const TableIdent &tbl_id,
+                                 RetainedFiles &retained_key_log_parts)
+{
+    retained_key_log_parts.clear();
+    auto [root_handle, err] = shard->IndexManager()->FindRoot(tbl_id);
+    if (err == KvError::NotFound)
+    {
+        return KvError::NoError;
+    }
+    CHECK_KV_ERR(err);
+    const std::string branch(IoMgr()->GetActiveBranch());
+    for (const KeyLogPart &part : root_handle.Get()->key_log_.log_.Parts())
+    {
+        retained_key_log_parts.emplace(
+            RetainedFileKey{part.number_, branch, part.term_});
     }
     return KvError::NoError;
 }
@@ -274,7 +302,17 @@ void WriteTask::Reset(const TableIdent &tbl_id)
     IoMgr()->RegisterDirBusy(tbl_ident_);
     dir_busy_registered_ = true;
     need_wait_dir_eviction_ = IoMgr()->IsDirEvicting(tbl_ident_);
+    ResetCommitState();
+}
+
+void WriteTask::ResetCommitState()
+{
     write_err_ = KvError::NoError;
+    log_changes_ = false;
+    pages_placed_ = false;
+    pages_kept_ = 0;
+    key_log_writer_.Reset();
+    pages_written_back_.clear();
     wal_builder_.Reset();
     superseded_pages_.clear();
     seg_mapping_deltas_.clear();
@@ -331,6 +369,16 @@ void WriteTask::Abort()
     }
     // Nothing was superseded: the old snapshot stays the live one.
     superseded_pages_.clear();
+    // Nothing was written back: these pages are still in memory only. The
+    // task's mapping holds them.
+    for (MemCachedPage *page : pages_written_back_)
+    {
+        if (page->IsUnwritten())
+        {
+            page->SetFilePageId(MaxFilePageId);
+        }
+    }
+    pages_written_back_.clear();
     cow_meta_ = CowRootMeta();
     last_append_file_id_.reset();
     last_seen_segment_file_id_.reset();
@@ -341,8 +389,47 @@ void WriteTask::Abort()
     ReleaseDirBusy();
 }
 
+bool WriteTask::KeepsPages() const
+{
+    return replaying_ ||
+           (log_changes_ && shard->IndexManager()->HasRoomForUnwritten());
+}
+
+void WriteTask::KeepPage(PageId page_id, MemCachedPage *page)
+{
+    if (page_id == MaxPageId)
+    {
+        page_id = cow_meta_.mapper_->GetPage();
+    }
+    else if (page_id < cow_meta_.old_mapping_->mapping_tbl_.size())
+    {
+        SupersedeCachedPage(page_id);
+    }
+    shard->IndexManager()->KeepUnwritten(
+        cow_meta_.mapper_->GetMapping(), page_id, page);
+    ++pages_kept_;
+}
+
 KvError WriteTask::WritePage(DataPage &&page)
 {
+    if (KeepsPages())
+    {
+        MemCachedPage *kept = shard->IndexManager()->AllocPage();
+        if (kept != nullptr)
+        {
+            const PageId page_id = page.GetPageId();
+            kept->SetPage(page.ExtractPage());
+            KeepPage(page_id, kept);
+            ++leaf_pages_written_;
+            MaybeYield();
+            return KvError::NoError;
+        }
+        if (replaying_)
+        {
+            return KvError::OutOfMem;
+        }
+        // No room in the cache: write the page.
+    }
     SetChecksum({page.PagePtr(), Options()->data_page_size});
     auto [pid, fp_id] = AllocatePage(page.GetPageId());
     ++leaf_pages_written_;
@@ -384,6 +471,12 @@ KvError WriteTask::WritePage(OverflowPage &&page)
 
 KvError WriteTask::WritePage(MemCachedPage::Handle &page)
 {
+    if (KeepsPages())
+    {
+        KeepPage(page->GetPageId(), page.Get());
+        MaybeYield();
+        return KvError::NoError;
+    }
     SetChecksum({page->PagePtr(), Options()->data_page_size});
     auto [page_id, file_page_id] = AllocatePage(page->GetPageId());
     page->SetPageId(page_id);
@@ -678,6 +771,10 @@ KvError WriteTask::MakeCowRoot()
     KvError err = shard->IndexManager()->MakeCowRoot(tbl_ident_, cow_meta_);
     CHECK_KV_ERR(err);
     SnapshotBranchTail();
+    // The log applies to a tree in storage, so a partition's first commit
+    // writes its pages.
+    log_changes_ = Options()->key_log && cow_meta_.data_stream_ != nullptr &&
+                   cow_meta_.manifest_size_ > 0;
     return KvError::NoError;
 }
 
@@ -735,6 +832,15 @@ std::pair<PageId, FilePageId> WriteTask::AllocatePage(PageId page_id)
         page_id = cow_meta_.mapper_->GetPage();
     }
 
+    const FilePageId file_page_id = AllocateFilePage();
+    pages_placed_ = true;
+    cow_meta_.mapper_->UpdateMapping(page_id, file_page_id);
+    wal_builder_.UpdateMapping(page_id, file_page_id);
+    return {page_id, file_page_id};
+}
+
+FilePageId WriteTask::AllocateFilePage()
+{
     FileId file_id_before_allocate =
         cow_meta_.mapper_->FilePgAllocator()->CurrentFileId();
     FilePageId file_page_id = cow_meta_.mapper_->FilePgAllocator()->Allocate();
@@ -759,10 +865,185 @@ std::pair<PageId, FilePageId> WriteTask::AllocatePage(PageId page_id)
                                      IoMgr()->GetActiveBranch(),
                                      IoMgr()->ProcessTerm());
     }
+    return file_page_id;
+}
 
-    cow_meta_.mapper_->UpdateMapping(page_id, file_page_id);
-    wal_builder_.UpdateMapping(page_id, file_page_id);
-    return {page_id, file_page_id};
+bool WriteTask::CanCommitToLog() const
+{
+    if (!log_changes_ || pages_placed_)
+    {
+        return false;
+    }
+    if (cow_meta_.root_id_ == MaxPageId && cow_meta_.ttl_root_id_ == MaxPageId)
+    {
+        // Nothing is left to write, so the log can go.
+        return false;
+    }
+    const KeyLog &log = cow_meta_.key_log_.log_;
+    if (log.Empty() && key_log_writer_.Empty())
+    {
+        // The task has rewritten pages without changing an entry.
+        return false;
+    }
+    return shard->IndexManager()->HasRoomForUnwritten() &&
+           log.Bytes() + key_log_writer_.FileBytes() <= KeyLogLimit();
+}
+
+uint64_t WriteTask::KeyLogLimit() const
+{
+    uint64_t limit = Options()->key_log_limit;
+    if (limit == 0)
+    {
+        limit = std::max<uint64_t>(uint64_t{cow_meta_.mapper_->MappingCount()} *
+                                       Options()->data_page_size,
+                                   1 * MB);
+    }
+    const KeyLog &log = cow_meta_.key_log_.log_;
+    const uint64_t first =
+        log.Empty() ? log.NextNumber() : log.Parts().front().number_;
+    std::string name = tbl_ident_.ToString();
+    PutFixed64(&name, first);
+    // Somewhere between half of the limit and all of it.
+    constexpr uint64_t steps = 1024;
+    const uint64_t step = XXH3_64bits(name.data(), name.size()) % steps;
+    return limit / 2 + limit / 2 / steps * step;
+}
+
+void WriteTask::KeepBase()
+{
+    KeyLogState &state = cow_meta_.key_log_;
+    if (state.base_mapping_ != nullptr)
+    {
+        return;
+    }
+    RootMeta *root = cow_meta_.root_handle_.Get();
+    // A copy: the committed snapshot itself keeps the value files it can
+    // point into, and the base must not, because nobody reads through it.
+    PageMapper base(*root->mapper_);
+    state.base_mapping_ = base.GetMappingSnapshot();
+    root->mapping_snapshots_.insert(state.base_mapping_.Get());
+    state.base_mapping_->DetachFromCache();
+    state.base_root_id_ = root->root_id_;
+    state.base_ttl_root_id_ = root->ttl_root_id_;
+}
+
+KvError WriteTask::WriteKeyLogPart()
+{
+    if (key_log_writer_.Empty())
+    {
+        return KvError::NoError;
+    }
+    KeyLog &log = cow_meta_.key_log_.log_;
+    const std::string_view part = key_log_writer_.Finish();
+    KvError err = IoMgr()->WriteKeyLogPart(tbl_ident_, log.NextNumber(), part);
+    CHECK_KV_ERR(err);
+    log.Add(IoMgr()->ProcessTerm(), static_cast<uint32_t>(part.size()));
+    TEST_KILL_POINT("KeyLog:PartWritten")
+    TEST_FAIL_POINT_RETURN("KeyLogPartWritten", KvError::IoFail);
+    return KvError::NoError;
+}
+
+KvError WriteTask::WriteBackPages()
+{
+    // Pages to look at between two looks at the clock. Looking at a page that
+    // is in memory can cost a cache miss.
+    constexpr PageId pages_per_poll = 128;
+    const size_t page_size = Options()->data_page_size;
+    KeyLogState &state = cow_meta_.key_log_;
+    MappingSnapshot *mapping = cow_meta_.mapper_->GetMapping();
+    const PageId page_cnt = mapping->mapping_tbl_.size();
+    pages_written_back_.reserve(mapping->held_pages_.size());
+    for (PageId page_id = 0; page_id < page_cnt; ++page_id)
+    {
+        if (page_id % pages_per_poll == pages_per_poll - 1)
+        {
+            MaybeYield();
+        }
+        const uint64_t val = mapping->mapping_tbl_.Get(page_id);
+        if (!MappingSnapshot::IsSwizzlingPointer(val))
+        {
+            continue;
+        }
+        auto *page = reinterpret_cast<MemCachedPage *>(val);
+        if (!page->IsUnwritten())
+        {
+            continue;
+        }
+        const FilePageId file_page_id = AllocateFilePage();
+        page->SetFilePageId(file_page_id);
+        pages_written_back_.push_back(page);
+        // The write takes a copy: the page stays in use, and its state must
+        // not change before the commit is durable.
+        Page copy(true);
+        std::memcpy(copy.Ptr(), page->PagePtr(), page_size);
+        SetChecksum({copy.Ptr(), page_size});
+        KvError err = WritePage(VarPage(std::move(copy)), file_page_id);
+        CHECK_KV_ERR(err);
+        MaybeYield();
+    }
+
+    // The manifest holds the mapping of the tree in storage; give it what has
+    // changed since. An empty partition gets a new manifest instead (see
+    // FlushManifest).
+    wal_builder_.Reset();
+    if (cow_meta_.root_id_ != MaxPageId || cow_meta_.ttl_root_id_ != MaxPageId)
+    {
+        const MappingSnapshot *base = state.base_mapping_ != nullptr
+                                          ? state.base_mapping_.Get()
+                                          : cow_meta_.old_mapping_.Get();
+        const PageId base_cnt = base->mapping_tbl_.size();
+        for (PageId page_id = 0; page_id < page_cnt; ++page_id)
+        {
+            if (page_id % pages_per_poll == pages_per_poll - 1)
+            {
+                MaybeYield();
+            }
+            const FilePageId old_page =
+                page_id < base_cnt ? base->ToFilePage(page_id) : MaxFilePageId;
+            const FilePageId new_page = mapping->ToFilePage(page_id);
+            if (old_page == new_page)
+            {
+                continue;
+            }
+            if (new_page != MaxFilePageId)
+            {
+                wal_builder_.UpdateMapping(page_id, new_page);
+            }
+            else
+            {
+                wal_builder_.DeleteMapping(page_id);
+            }
+        }
+    }
+    state.log_.Clear();
+    state.base_mapping_ = MappingSnapshot::Ref();
+    state.base_root_id_ = MaxPageId;
+    state.base_ttl_root_id_ = MaxPageId;
+    return KvError::NoError;
+}
+
+void WriteTask::FinishWriteBack()
+{
+    if (pages_written_back_.empty())
+    {
+        return;
+    }
+    // Pages to hand over between two looks at the clock.
+    constexpr size_t pages_per_poll = 32;
+    PageManager *mgr = shard->IndexManager();
+    MappingSnapshot *mapping = cow_meta_.mapper_->GetMapping();
+    size_t handed_over = 0;
+    for (MemCachedPage *page : pages_written_back_)
+    {
+        mgr->WrittenBack(page);
+        mapping->DropHeldPage(page->GetPageId());
+        if (++handed_over % pages_per_poll == 0)
+        {
+            MaybeYield();
+        }
+    }
+    pages_written_back_.clear();
+    assert(mapping->held_pages_.empty());
 }
 
 std::pair<PageId, FilePageId> WriteTask::AllocateSegment(PageId page_id)
@@ -953,13 +1234,27 @@ void WriteTask::RecordSegmentMappingDelete(PageId page_id)
 
 KvError WriteTask::FlushManifest()
 {
+    // While the partition has a key log, the manifest keeps the tree in
+    // storage: its roots and its mapping. A commit to the log changes only
+    // the sections after them.
+    const KeyLogState &key_log = cow_meta_.key_log_;
+    const bool logged = !key_log.log_.Empty();
+    if (logged && pages_kept_ == 0 && key_log_writer_.Empty() &&
+        seg_mapping_deltas_.empty())
+    {
+        return KvError::NoError;
+    }
+    const PageId root_id = logged ? key_log.base_root_id_ : cow_meta_.root_id_;
+    const PageId ttl_root_id =
+        logged ? key_log.base_ttl_root_id_ : cow_meta_.ttl_root_id_;
+
     // If wal_builder_ is empty but roots are MaxPageId and we have existing
     // manifest, we need to write a snapshot to mark the partition as empty
     bool need_empty_snapshot =
-        wal_builder_.Empty() && cow_meta_.root_id_ == MaxPageId &&
+        !logged && wal_builder_.Empty() && cow_meta_.root_id_ == MaxPageId &&
         cow_meta_.ttl_root_id_ == MaxPageId && cow_meta_.manifest_size_ > 0;
 
-    if (wal_builder_.Empty() && !need_empty_snapshot)
+    if (!logged && wal_builder_.Empty() && !need_empty_snapshot)
     {
         return KvError::NoError;
     }
@@ -984,7 +1279,8 @@ KvError WriteTask::FlushManifest()
     YieldToLowPQ();
 
     // Prepare data and segment mapping parameters for manifest serialization.
-    MappingSnapshot *mapping = cow_meta_.mapper_->GetMapping();
+    MappingSnapshot *mapping =
+        logged ? key_log.base_mapping_.Get() : cow_meta_.mapper_->GetMapping();
     FilePageId max_fp_id =
         cow_meta_.mapper_->FilePgAllocator()->MaxFilePageId();
     MappingSnapshot *seg_mapping = cow_meta_.segment_mapper_
@@ -1011,6 +1307,8 @@ KvError WriteTask::FlushManifest()
                                            branch_metadata.file_ranges);
         data_stream->AppendLogSection(separated_log,
                                       branch_metadata.file_ranges);
+        key_log.log_.AppendSection(separated_snapshot);
+        key_log.log_.AppendSection(separated_log);
     }
 
     if (need_empty_snapshot)
@@ -1045,13 +1343,13 @@ KvError WriteTask::FlushManifest()
     // limit guard and the manifest_size_ update.
     std::string branch_metadata_str =
         SerializeBranchManifestMetadata(branch_metadata);
-    // CurrentSize() already accounts for the 4-byte mapping_len field
-    // (resized_for_mapping_bytes_len_ is always true here because Empty()
-    // returned false above, meaning at least one mapping entry was appended).
+    // CurrentSize() accounts for the 4-byte mapping_len field once a mapping
+    // entry has been appended, which a commit to the key log does not do.
     // Branch metadata is appended with a Fixed32 length prefix in
     // AppendBranchManifestMetadata, so account for those 4 extra bytes here.
     const uint64_t log_physical_size =
-        (wal_builder_.CurrentSize() + sizeof(uint32_t) +
+        (wal_builder_.CurrentSize() +
+         (wal_builder_.Empty() ? sizeof(uint32_t) : 0) + sizeof(uint32_t) +
          branch_metadata_str.size() + seg_delta_section_size +
          separated_log.size() + alignment - 1) &
         ~(alignment - 1);
@@ -1068,8 +1366,7 @@ KvError WriteTask::FlushManifest()
         wal_builder_.AppendSegmentMapping({seg_len_buf, sizeof(seg_len_buf)});
         wal_builder_.AppendSegmentMapping(seg_mapping_deltas_);
         wal_builder_.AppendSeparatedSection(separated_log);
-        std::string_view blob =
-            wal_builder_.Finalize(cow_meta_.root_id_, cow_meta_.ttl_root_id_);
+        std::string_view blob = wal_builder_.Finalize(root_id, ttl_root_id);
         err = IoMgr()->AppendManifest(tbl_ident_, blob, manifest_size);
         CHECK_KV_ERR(err);
         // Use the actual blob size (aligned) to keep manifest_size_ accurate.
@@ -1080,16 +1377,15 @@ KvError WriteTask::FlushManifest()
     }
     else
     {
-        std::string_view snapshot =
-            wal_builder_.Snapshot(cow_meta_.root_id_,
-                                  cow_meta_.ttl_root_id_,
-                                  mapping,
-                                  max_fp_id,
-                                  dict_bytes,
-                                  branch_metadata,
-                                  seg_mapping,
-                                  max_seg_fp_id,
-                                  separated_snapshot);
+        std::string_view snapshot = wal_builder_.Snapshot(root_id,
+                                                          ttl_root_id,
+                                                          mapping,
+                                                          max_fp_id,
+                                                          dict_bytes,
+                                                          branch_metadata,
+                                                          seg_mapping,
+                                                          max_seg_fp_id,
+                                                          separated_snapshot);
         err = IoMgr()->SwitchManifest(tbl_ident_, snapshot);
         CHECK_KV_ERR(err);
         cow_meta_.manifest_size_ = snapshot.size();
@@ -1112,19 +1408,41 @@ KvError WriteTask::DeleteArchive(uint64_t term, std::string_view tag)
 
 KvError WriteTask::UpdateMeta(bool trigger_compact)
 {
+    KvError err = KvError::NoError;
+    const bool had_log = !cow_meta_.key_log_.log_.Empty();
+    const bool to_log = CanCommitToLog();
+    if (to_log)
+    {
+        KeepBase();
+        wal_builder_.Reset();
+    }
+    else if (had_log || !cow_meta_.mapper_->GetMapping()->held_pages_.empty())
+    {
+        err = WriteBackPages();
+        CHECK_KV_ERR(err);
+    }
+
     // Flush data pages.
-    KvError err = WaitWrite();
+    err = WaitWrite();
     CHECK_KV_ERR(err);
 
     err = IoMgr()->SyncData(tbl_ident_);
     CHECK_KV_ERR(err);
 
+    if (to_log)
+    {
+        err = WriteKeyLogPart();
+        CHECK_KV_ERR(err);
+    }
+
     err = WaitPendingUploads();
     CHECK_KV_ERR(err);
 
     // Update meta data in storage and then in memory.
+    TEST_FAIL_POINT_RETURN("BeforeManifest", KvError::IoFail);
     err = FlushManifest();
     CHECK_KV_ERR(err);
+    FinishWriteBack();
 
     // Hooks after modified partition. Each mapping is evaluated against its
     // own amplify factor; the overflow signal itself remains coarse — a single
@@ -1139,7 +1457,8 @@ KvError WriteTask::UpdateMeta(bool trigger_compact)
     if (trigger_compact)
     {
         const KvOptions *opts = Options();
-        if (opts->data_append_mode)
+        // Data files get garbage only when pages are written back.
+        if (opts->data_append_mode && !to_log)
         {
             CompactIfNeeded(cow_meta_.mapper_.get(), opts->file_amplify_factor);
         }
@@ -1174,6 +1493,10 @@ KvError WriteTask::UpdateMeta(bool trigger_compact)
         shard->KvSepCounters().Add(KvSeparationStats::kValueFilesDead,
                                    cow_meta_.data_stream_->TakeNewlyDead());
     }
+    // The parts of a log that was written back are garbage now. A compaction
+    // that is due deletes them too.
+    const bool parts_garbage = trigger_compact && had_log && !to_log &&
+                               !shard->HasPendingCompact(tbl_ident_);
 
     // Keep the old snapshot past the move: it is where the pages this task
     // superseded are still cached.
@@ -1183,6 +1506,10 @@ KvError WriteTask::UpdateMeta(bool trigger_compact)
     if (file_gc_due)
     {
         shard->KvSepCounters().Add(KvSeparationStats::kFileGcRequestsDeadFiles);
+        shard->TryAddFileGc(tbl_ident_);
+    }
+    else if (parts_garbage)
+    {
         shard->TryAddFileGc(tbl_ident_);
     }
     return KvError::NoError;
@@ -1216,7 +1543,9 @@ bool WriteTask::MapperExceedsAmplification(const PageMapper *mapper,
         << "MapperExceedsAmplification requires an AppendAllocator";
     uint32_t mapping_cnt = mapper->MappingCount();
     size_t space_size = alloc->SpaceSize();
-    assert(space_size >= mapping_cnt);
+    // Pages that are in memory only take no space.
+    assert(space_size >= mapping_cnt ||
+           !mapper->GetMapping()->held_pages_.empty());
     // When both mapping_cnt and space_size are 0, compaction should NOT be
     // triggered. This indicates that the manifest does not exist yet, or the
     // table has not been initialized.
@@ -1304,6 +1633,9 @@ KvError WriteTask::RunFileGc() const
                    << " err=" << static_cast<int>(build_err);
         return build_err;
     }
+    RetainedFiles retained_key_log_parts;
+    build_err = BuildRetainedKeyLogParts(tbl_ident_, retained_key_log_parts);
+    CHECK_KV_ERR(build_err);
 
     // Check if we're in cloud mode or local mode
     if (eloq_store->Mode() == StoreMode::Cloud)
@@ -1322,6 +1654,7 @@ KvError WriteTask::RunFileGc() const
                                                  retained_files,
                                                  retained_segment_files,
                                                  retained_value_files,
+                                                 retained_key_log_parts,
                                                  cloud_mgr);
 
         if (gc_err != KvError::NoError)
@@ -1340,6 +1673,7 @@ KvError WriteTask::RunFileGc() const
                                                  retained_files,
                                                  retained_segment_files,
                                                  retained_value_files,
+                                                 retained_key_log_parts,
                                                  io_mgr);
 
         if (gc_err != KvError::NoError)
@@ -1372,6 +1706,9 @@ KvError WriteTask::RunLocalFileGc() const
     RetainedFiles retained_value_files;
     build_err = BuildRetainedValueFiles(tbl_ident_, retained_value_files);
     CHECK_KV_ERR(build_err);
+    RetainedFiles retained_key_log_parts;
+    build_err = BuildRetainedKeyLogParts(tbl_ident_, retained_key_log_parts);
+    CHECK_KV_ERR(build_err);
 
     IouringMgr *io_mgr = static_cast<IouringMgr *>(shard->IoManager());
     KvError gc_err =
@@ -1379,6 +1716,7 @@ KvError WriteTask::RunLocalFileGc() const
                                              retained_files,
                                              retained_segment_files,
                                              retained_value_files,
+                                             retained_key_log_parts,
                                              io_mgr);
     if (gc_err != KvError::NoError)
     {
