@@ -133,8 +133,12 @@ public:
     }
 
     /**
-     * @brief Whether the cache has room for more unwritten pages. They may
-     * take half of it, so that the other half can still be evicted.
+     * @brief Whether the cache has room for more unwritten pages.
+     *
+     * They may take three quarters of it; the rest can still be evicted. A
+     * commit holds the old and the new copy of each page it changes, so
+     * partitions that are written at the same time need room for their key
+     * pages twice.
      */
     bool HasRoomForUnwritten() const;
 
@@ -243,6 +247,14 @@ private:
     std::vector<std::unique_ptr<MemCachedPage>> cached_pages_;
     /// See UnwrittenPages().
     size_t unwritten_pages_{0};
+
+    /**
+     * @brief Count a page that became an unwritten one or stopped being one:
+     * unwritten_pages_ and the shard's gauge
+     * KvSeparationStats::kUnwrittenPageBytes.
+     * @param added Whether it became one.
+     */
+    void CountUnwritten(bool added);
 
     AsyncIoManager *io_manager_;
     MappingArena mapping_arena_;

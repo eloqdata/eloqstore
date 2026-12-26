@@ -463,11 +463,6 @@ bool EloqStore::ValidateOptions(KvOptions &opts)
         LOG(ERROR) << "key_log requires kv_separation";
         return false;
     }
-    if (opts.key_log && DeriveStoreMode(opts) != StoreMode::Local)
-    {
-        LOG(ERROR) << "key_log is supported by local stores only so far";
-        return false;
-    }
     if (opts.kv_separation && !opts.standby_master_addr.empty())
     {
         // CheckpointPusher copies value files to a backup, but the rsync job

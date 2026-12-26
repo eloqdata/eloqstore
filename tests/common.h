@@ -79,6 +79,23 @@ const eloqstore::KvOptions cloud_archive_opts = {
     .data_append_mode = true,
 };
 /**
+ * @brief Turn on the key log (KvOptions::key_log) when the environment
+ * variable ELOQ_TEST_KEY_LOG is set to a size in bytes, which becomes the
+ * limit of a partition's log (0: the default one). The suites of the separated
+ * layout run with it as well as without.
+ * @param[in,out] opts Options of a store in the separated layout.
+ */
+inline void SetKeyLogFromEnvironment(eloqstore::KvOptions &opts)
+{
+    if (const char *limit = std::getenv("ELOQ_TEST_KEY_LOG");
+        limit != nullptr && *limit != '\0')
+    {
+        opts.key_log = true;
+        opts.key_log_limit = std::strtoull(limit, nullptr, 10);
+    }
+}
+
+/**
  * Create (or replace) the per-binary test store. Stops and destroys any
  * previously created store first, so at most one EloqStore instance is ever
  * started in the process — required by the process-global Options() pointer.

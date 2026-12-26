@@ -96,6 +96,10 @@ KvOptions NodeOptions(Node node)
     options.fd_limit += utils::CountUsedFD();
     options.kv_separation = separated_layout;
     options.value_pages_per_file_shift = options.pages_per_file_shift;
+    if (separated_layout)
+    {
+        SetKeyLogFromEnvironment(options);
+    }
     return options;
 }
 

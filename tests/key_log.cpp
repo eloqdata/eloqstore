@@ -324,21 +324,26 @@ TEST_CASE("key log: commits log changes until the limit", "[key_log]")
     // Up to 250 parts of 4 KB fit in 1 MB. The write-back empties the log and
     // asks for a file GC, which deletes the parts.
     size_t max_parts = 0;
-    size_t write_backs = 0;
-    size_t before = 20;
     verify.SetAutoValidate(false);
     for (size_t commit = 0; commit < 600; ++commit)
     {
         verify.Upsert(commit * 7 % 3000);
-        const size_t now = Files(opts, "keylog_").size();
-        max_parts = std::max(max_parts, now);
-        write_backs += now < before ? 1 : 0;
-        before = now;
+        max_parts = std::max(max_parts, Files(opts, "keylog_").size());
     }
     REQUIRE(max_parts >= 128);
     REQUIRE(max_parts <= 257);
+    const KvSeparationStats stats = store->GetKvSeparationStats();
+    const uint64_t write_backs = stats[KvSeparationStats::kKeyLogWriteBacks];
     REQUIRE(write_backs >= 2);
     REQUIRE(write_backs <= 5);
+    // Rounds of garbage collection commit too, some with larger parts.
+    const uint64_t parts = stats[KvSeparationStats::kKeyLogParts];
+    REQUIRE(parts + write_backs >= 600);
+    REQUIRE(parts <= 600 + write_backs);
+    REQUIRE(stats[KvSeparationStats::kKeyLogBytes] >= parts * 4096);
+    REQUIRE(stats[KvSeparationStats::kKeyLogPagesWrittenBack] >= write_backs);
+    REQUIRE(stats[KvSeparationStats::kKeyLogNoRoom] == 0);
+    REQUIRE(stats[KvSeparationStats::kUnwrittenPageBytes] > 0);
     verify.Validate();
     Restart(store);
     verify.Validate();
@@ -536,13 +541,55 @@ TEST_CASE("key log: turning the option on and off", "[key_log]")
     classic.kv_separation = false;
     classic.key_log = true;
     REQUIRE_FALSE(EloqStore::ValidateOptions(classic));
-    KvOptions cloud = KeyLogOpts(0);
-    cloud.cloud_store_path = "bucket/path";
-    REQUIRE_FALSE(EloqStore::ValidateOptions(cloud));
+    KvOptions standby = KeyLogOpts(0);
+    standby.enable_local_standby = true;
+    REQUIRE(EloqStore::ValidateOptions(standby));
 }
 
-TEST_CASE("key log: pages in memory take at most half of the cache",
-          "[key_log]")
+TEST_CASE("key log: a missing or damaged part is an error", "[key_log]")
+{
+    const KvOptions opts = KeyLogOpts(kNoLimit);
+    EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.Upsert(0, 1000);
+    verify.Upsert(0, 10);
+    verify.Upsert(20, 30);
+    verify.Upsert(40, 50);
+    store->Stop();
+    const std::filesystem::path part =
+        std::filesystem::path(opts.store_path.front()) /
+        test_tbl_id.ToString() / "keylog_1_main_0";
+    const std::filesystem::path aside = opts.store_path.front() + ".aside";
+    std::filesystem::rename(part, aside);
+
+    // Not "not found": the partition would pass for an empty one, and a write
+    // would replace it.
+    auto require_error = [&](KvError expected)
+    {
+        REQUIRE(store->Start(MainBranchName, 0) == KvError::NoError);
+        REQUIRE(verify.CheckKey(500) == expected);
+        std::vector<WriteDataEntry> batch;
+        batch.emplace_back(
+            test_util::Key(1, 7), "x", uint64_t{1} << 62, WriteOp::Upsert);
+        BatchWriteRequest req;
+        req.SetArgs(test_tbl_id, std::move(batch));
+        store->ExecSync(&req);
+        REQUIRE(req.Error() == expected);
+        store->Stop();
+    };
+    require_error(KvError::ResourceMissing);
+    std::filesystem::copy_file(aside, part);
+    std::filesystem::resize_file(part, 2048);
+    require_error(KvError::Corrupted);
+
+    std::filesystem::remove(part);
+    std::filesystem::rename(aside, part);
+    REQUIRE(store->Start(MainBranchName, 0) == KvError::NoError);
+    verify.Validate();
+}
+
+TEST_CASE("key log: pages in memory leave room in the cache", "[key_log]")
 {
     KvOptions opts = KeyLogOpts(kNoLimit);
     opts.buffer_pool_size = 2 << 20;  // 512 pages.
@@ -554,6 +601,7 @@ TEST_CASE("key log: pages in memory take at most half of the cache",
     // fit, and has to write them.
     verify.Upsert(0, 60000);
     size_t max_parts = 0;
+    uint64_t no_room = 0;
     for (int round = 0; round < 8; ++round)
     {
         verify.WriteRnd(0, 60000, 5, 2);
@@ -561,13 +609,20 @@ TEST_CASE("key log: pages in memory take at most half of the cache",
         {
             verify.Upsert(key * 100);
             max_parts = std::max(max_parts, Files(opts, "keylog_").size());
+            // Three quarters of the cache, and the pages of one commit.
+            REQUIRE(store->GetKvSeparationStats()
+                        [KvSeparationStats::kUnwrittenPageBytes] <=
+                    opts.buffer_pool_size / 4 * 3 + 16 * 4096);
         }
         if (round % 4 == 3)
         {
+            no_room +=
+                store->GetKvSeparationStats()[KvSeparationStats::kKeyLogNoRoom];
             Restart(store);
         }
     }
     REQUIRE(max_parts > 0);
+    REQUIRE(no_room > 0);
     verify.Validate();
     Restart(store);
     verify.Validate();
@@ -654,4 +709,93 @@ TEST_CASE("key log: readers during writes and write-backs", "[key_log]")
     tester.Init();
     tester.Run(300, 40, 0);
     tester.Clear();
+}
+
+TEST_CASE("key log: parts in the cloud", "[key_log][cloud]")
+{
+    KvOptions opts = cloud_options;
+    opts.kv_separation = true;
+    opts.value_pages_per_file_shift = 7;
+    opts.key_log = true;
+    opts.key_log_limit = kNoLimit;
+    EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+    // The parts among the partition's objects, sorted by name.
+    auto parts = [&]
+    {
+        std::vector<std::string> names =
+            ListCloudFiles(opts, opts.cloud_store_path, test_tbl_id.ToString());
+        std::erase_if(names,
+                      [](const std::string &name)
+                      { return !name.starts_with("keylog_"); });
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    // Start as a node that has nothing in its local cache.
+    auto start_empty = [&](uint64_t term)
+    {
+        store->Stop();
+        CleanupLocalStore(opts);
+        REQUIRE(store->Start(MainBranchName, term) == KvError::NoError);
+    };
+
+    verify.Upsert(0, 3000);
+    for (int i = 0; i < 5; ++i)
+    {
+        verify.WriteRnd(0, 3000, 20, 5);
+    }
+    REQUIRE(parts().size() == 5);
+    REQUIRE(Files(opts, "keylog_").empty());
+    verify.Validate();
+    start_empty(0);
+    verify.Validate();
+
+    // The next owner adds to the log in its own term.
+    start_empty(3);
+    verify.Validate();
+    verify.WriteRnd(0, 3000, 20, 5);
+    REQUIRE(parts().size() == 6);
+    REQUIRE(parts().back() == "keylog_5_main_3");
+    start_empty(3);
+    verify.Validate();
+    Run<CompactRequest>(store);
+    Run<FileGcRequest>(store);
+    start_empty(3);
+    verify.Validate();
+
+    // A branch starts without a log, and deleting it deletes its parts.
+    CreateBranchRequest create;
+    create.SetTableId(test_tbl_id);
+    create.branch_name = "side";
+    store->ExecSync(&create);
+    REQUIRE(create.Error() == KvError::NoError);
+    Run<FileGcRequest>(store);
+    REQUIRE(parts().empty());
+    verify.WriteRnd(0, 3000, 20, 5);
+    REQUIRE(parts().size() == 1);
+    start_empty(3);
+    verify.Validate();
+
+    // Without the option the next commit writes the pages, and the parts go.
+    store->Stop();
+    CleanupLocalStore(opts);
+    KvOptions off = opts;
+    off.key_log = false;
+    {
+        EloqStore plain(off);
+        REQUIRE(plain.Start(MainBranchName, 4) == KvError::NoError);
+        verify.SetStore(&plain);
+        verify.Validate();
+        verify.WriteRnd(0, 3000, 20, 5);
+        Run<FileGcRequest>(&plain);
+        REQUIRE(parts().empty());
+        verify.Validate();
+        plain.Stop();
+    }
+    CleanupLocalStore(opts);
+    REQUIRE(store->Start(MainBranchName, 5) == KvError::NoError);
+    verify.SetStore(store);
+    verify.Validate();
 }

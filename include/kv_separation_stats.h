@@ -225,6 +225,24 @@ struct KvSeparationStats
         /** Short key pages that took entries from their left neighbour. */
         kKeyPagesEvened,
 
+        // The key log (docs/design/key_log.md).
+
+        /** Log parts written: commits that wrote no key page. */
+        kKeyLogParts,
+        /** Size of those parts. */
+        kKeyLogBytes,
+        /** Commits that wrote every page that was in memory only. */
+        kKeyLogWriteBacks,
+        /** Pages written by those commits. */
+        kKeyLogPagesWrittenBack,
+        /**
+         * Commits that wrote their pages instead of logging the changes
+         * because pages in memory only had used up their share of the cache.
+         */
+        kKeyLogNoRoom,
+        /** Gauge: size of the pages that are in memory only. */
+        kUnwrittenPageBytes,
+
         /** Number of fields; not a counter. */
         kFieldCount
     };
@@ -275,7 +293,8 @@ struct KvSeparationStats
      */
     static constexpr bool IsGauge(Field field)
     {
-        return field == kValueFileBytes || field == kValueLiveBytes;
+        return field == kValueFileBytes || field == kValueLiveBytes ||
+               field == kUnwrittenPageBytes;
     }
 
     /**

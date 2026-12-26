@@ -3990,17 +3990,103 @@ KvError IouringMgr::WriteKeyLogPart(const TableIdent &tbl_id,
     return KvError::NoError;
 }
 
-KvError IouringMgr::ReadKeyLogPart(const TableIdent &tbl_id,
-                                   const KeyLogPart &part,
-                                   DirectIoBuffer &content)
+/**
+ * @brief Check what reading a part of a key log gave.
+ * @param tbl_id The partition.
+ * @param part The part, as the manifest lists it.
+ * @param err Result of the read.
+ * @param content The bytes read.
+ * @return ResourceMissing if the part does not exist, Corrupted if its size is
+ * wrong, otherwise @p err.
+ */
+static KvError CheckKeyLogPart(const TableIdent &tbl_id,
+                               const KeyLogPart &part,
+                               KvError err,
+                               const DirectIoBuffer &content)
 {
-    KvError err =
-        ReadFile(tbl_id,
-                 KeyLogFileName(part.number_, GetActiveBranch(), part.term_),
-                 content);
-    CHECK_KV_ERR(err);
-    return content.size() == part.bytes_ ? KvError::NoError
-                                         : KvError::Corrupted;
+    if (err == KvError::NotFound)
+    {
+        err = KvError::ResourceMissing;
+    }
+    else if (err == KvError::NoError && content.size() != part.bytes_)
+    {
+        err = KvError::Corrupted;
+    }
+    LOG_IF(ERROR, err != KvError::NoError)
+        << "cannot read part " << part.number_ << " of term " << part.term_
+        << " of the key log of " << tbl_id << " (" << content.size() << " of "
+        << part.bytes_ << " bytes): " << ErrorString(err);
+    return err;
+}
+
+KvError IouringMgr::ReadKeyLogParts(const TableIdent &tbl_id,
+                                    const std::vector<KeyLogPart> &parts,
+                                    std::vector<DirectIoBuffer> &contents)
+{
+    contents.clear();
+    contents.reserve(parts.size());
+    for (const KeyLogPart &part : parts)
+    {
+        DirectIoBuffer &content = contents.emplace_back();
+        KvError err = ReadFile(
+            tbl_id,
+            KeyLogFileName(part.number_, GetActiveBranch(), part.term_),
+            content);
+        err = CheckKeyLogPart(tbl_id, part, err, content);
+        CHECK_KV_ERR(err);
+    }
+    return KvError::NoError;
+}
+
+KvError CloudStoreMgr::WriteKeyLogPart(const TableIdent &tbl_id,
+                                       uint64_t number,
+                                       std::string_view content)
+{
+    return UploadFile(tbl_id,
+                      KeyLogFileName(number, GetActiveBranch(), ProcessTerm()),
+                      nullptr,
+                      content);
+}
+
+KvError CloudStoreMgr::ReadKeyLogParts(const TableIdent &tbl_id,
+                                       const std::vector<KeyLogPart> &parts,
+                                       std::vector<DirectIoBuffer> &contents)
+{
+    KvTask *current_task = ThdTask();
+    // The object store keeps pointers to the tasks: they must not move. The
+    // parts are small and all kept until the log is applied, so they get
+    // memory of their own instead of buffers of the pool.
+    std::vector<ObjectStore::DownloadTask> tasks;
+    tasks.reserve(parts.size());
+    KvError result = KvError::NoError;
+    for (const KeyLogPart &part : parts)
+    {
+        result = AcquireLoadSlot(current_task);
+        if (result != KvError::NoError)
+        {
+            break;
+        }
+        ObjectStore::DownloadTask &task = tasks.emplace_back(
+            &tbl_id,
+            KeyLogFileName(part.number_, GetActiveBranch(), part.term_));
+        task.SetKvTask(current_task);
+        obj_store_.SubmitTask(&task, shard);
+    }
+    current_task->WaitIo();
+    contents.clear();
+    contents.reserve(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i)
+    {
+        const DirectIoBuffer &content =
+            contents.emplace_back(std::move(tasks[i].response_data_));
+        const KvError err =
+            CheckKeyLogPart(tbl_id, parts[i], tasks[i].error_, content);
+        if (result == KvError::NoError)
+        {
+            result = err;
+        }
+    }
+    return result;
 }
 
 int IouringMgr::WriteSnapshot(LruFD::Ref dir_fd,
@@ -7061,6 +7147,14 @@ KvError CloudStoreMgr::DeleteBranchFiles(const TableIdent &tbl_id,
             value_prefix,
             [&](const std::string &suffix)
             { return suffix.find(branch_marker) != std::string::npos; });
+        // 5. And for the parts of its key log, keylog_<number>_<branch>_<term>.
+        std::string key_log_prefix = tbl_id.ToString() + "/" +
+                                     std::string(FileNameKeyLog) +
+                                     std::string(1, FileNameSeparator);
+        list_and_collect(
+            key_log_prefix,
+            [&](const std::string &suffix)
+            { return suffix.find(branch_marker) != std::string::npos; });
     }
 
     KvTask *current_task = ThdTask();
@@ -8287,7 +8381,7 @@ KvError CloudStoreMgr::UploadFile(const TableIdent &tbl_id,
             return KvError::InvalidArgs;
         }
     }
-    else if (prefix != FileNameManifest)
+    else if (prefix != FileNameManifest && prefix != FileNameKeyLog)
     {
         LOG(ERROR) << "Unsupported upload filename: " << upload_task->filename_;
         return KvError::InvalidArgs;

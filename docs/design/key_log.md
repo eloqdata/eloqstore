@@ -70,8 +70,12 @@ would lose the entries of the other.
 - The log, with this commit's part, would exceed the limit
   (`key_log_limit`; 0 stands for the size of the partition's key and index
   pages, at least 1 MB).
-- The shard's unwritten pages exceed half of its page cache, or no cache slot
-  was free for a rewritten page.
+- The shard's unwritten pages exceed three quarters of its page cache, or no
+  cache slot was free for a rewritten page. A commit holds the old and the new
+  copy of every page it changes until it is durable. When all partitions of a
+  shard commit at the same time and their changes touch most key pages, the
+  cache therefore has to be more than 2.7 times as large as the key pages.
+  With a smaller one, most commits write back and the log saves little.
 - The task needs the base to match memory: truncation, compaction of data
   files, creation of a branch.
 - The partition has no manifest yet, or the option is off while a log exists.
@@ -97,7 +101,14 @@ has a number the manifest does not list; the next commit of the same term
 replaces it, and a new term writes under its own name.
 
 In cloud mode a part is uploaded from memory and is not kept in the local
-cache: it is read only when a partition is opened.
+cache: it is read only when a partition is opened, all parts of the log at the
+same time. The upload starts when the commit's values are in the object store,
+because an upload holds a transfer buffer until it is done and a write task
+may not wait for one while it holds others.
+
+A part that the manifest lists and storage does not have is reported as
+`ResourceMissing`, never as `NotFound`: callers read `NotFound` as "the
+partition does not exist", and the next write would start an empty one.
 
 ### Format
 
@@ -197,10 +208,13 @@ read does not queue behind background work.
 ## Standby
 
 - **Object store shared with the owner**: a reopen reads the new manifest and
-  applies the log. When the base has not changed since the last reopen, only
-  the parts that were added are read and applied to the pages in memory.
+  applies the whole log to the base again. Most of the base's pages are in the
+  cache; the parts are downloaded each time. When the base has not changed
+  since the last reopen, it would be enough to read the parts that were added
+  and to apply them to the pages in memory. That is not built.
 - **Pushed copies** (`CheckpointPusher`): the parts are listed with the
-  archive's files and sent once each, before the manifest.
+  archive's files (`ArchivedFiles::key_log_parts_`) and sent once each, before
+  the manifest. The backup applies them like any other log.
 
 ## Alternatives considered
 
@@ -217,7 +231,8 @@ read does not queue behind background work.
 | Part | State |
 | --- | --- |
 | Local mode: logged commits, write-back, recovery, file GC | done: `tests/key_log.cpp`; `tests/kv_separation.cpp` with `ELOQ_TEST_KEY_LOG` set; `db_stress --key_log` with kill points |
-| Cloud mode: upload before the manifest, download on open, cloud GC | not started |
-| Standby: added parts only, pushed copies | not started |
+| Cloud mode: upload before the manifest, download on open, cloud GC | done: `tests/key_log.cpp`; `tests/cloud.cpp` and `tests/cloud_takeover.cpp` with `ELOQ_TEST_KEY_LOG` set |
+| Standby with pushed copies | done: `tests/checkpoint_push.cpp`, also with `ELOQ_TEST_KEY_LOG` set |
+| Standby: applying only the parts that were added | not started |
 | Options of the data store service (`eloq_store_key_log`, `eloq_store_key_log_limit`) | done |
-| Metrics | not started |
+| Metrics (doc 11, "Metrics") | done |

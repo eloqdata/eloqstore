@@ -276,14 +276,16 @@ std::pair<RootMetaMgr::Handle, KvError> PageManager::FindRoot(
             std::string last_branch_name;
             for (size_t i = 0; i < ranges.size(); ++i)
             {
+                // Two entries have the same number when the later owner has
+                // written value files and key log parts, but no data file. A
+                // data file belongs to the first entry that reaches it.
                 if (i > 0 &&
-                    ranges[i].max_file_id_ <= ranges[i - 1].max_file_id_)
+                    ranges[i].max_file_id_ < ranges[i - 1].max_file_id_)
                 {
-                    LOG(ERROR)
-                        << "branch_metadata file_ranges: max_file_id not "
-                           "strictly ascending at index "
-                        << i << " (prev=" << ranges[i - 1].max_file_id_
-                        << ", cur=" << ranges[i].max_file_id_ << ")";
+                    LOG(ERROR) << "branch_metadata file_ranges: max_file_id "
+                                  "descending at index "
+                               << i << " (prev=" << ranges[i - 1].max_file_id_
+                               << ", cur=" << ranges[i].max_file_id_ << ")";
                     return KvError::Corrupted;
                 }
                 const std::string &bn = ranges[i].branch_name_;
@@ -410,21 +412,17 @@ KvError PageManager::ApplyKeyLog(const TableIdent &tbl_ident,
         // The sections refer to the bytes of the parts.
         std::vector<DirectIoBuffer> parts;
         std::vector<KeyLogSection> sections;
-        for (const KeyLogPart &part : cow_meta.key_log_.log_.Parts())
+        const std::vector<KeyLogPart> &listed = cow_meta.key_log_.log_.Parts();
+        KvError err = IoMgr()->ReadKeyLogParts(tbl_ident, listed, parts);
+        CHECK_KV_ERR(err);
+        for (size_t i = 0; i < parts.size(); ++i)
         {
-            DirectIoBuffer &buffer = parts.emplace_back();
-            KvError err = IoMgr()->ReadKeyLogPart(tbl_ident, part, buffer);
-            if (err == KvError::NoError &&
-                !ParseKeyLogPart(buffer.view(), sections))
+            if (!ParseKeyLogPart(parts[i].view(), sections))
             {
-                err = KvError::Corrupted;
-            }
-            if (err != KvError::NoError)
-            {
-                LOG(ERROR) << "cannot read part " << part.number_ << " of term "
-                           << part.term_ << " of the key log of " << tbl_ident
-                           << ": " << ErrorString(err);
-                return err;
+                LOG(ERROR) << "malformed part " << listed[i].number_
+                           << " of term " << listed[i].term_
+                           << " of the key log of " << tbl_ident;
+                return KvError::Corrupted;
             }
         }
         if (!MergeKeyLog(
@@ -1038,15 +1036,35 @@ void PageManager::KeepUnwritten(MappingSnapshot *mapping,
     page->file_page_id_ = MaxFilePageId;
     page->tbl_ident_ = mapping->tbl_ident_;
     page->unwritten_ = true;
-    unwritten_pages_++;
+    CountUnwritten(true);
     mapping->HoldPage(page_id, page);
+}
+
+void PageManager::CountUnwritten(bool added)
+{
+    unwritten_pages_ += added ? 1 : -1;
+    // A page manager built outside a shard (unit tests) has no counters.
+    if (shard == nullptr)
+    {
+        return;
+    }
+    const uint64_t page_size = Options()->data_page_size;
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    if (added)
+    {
+        counters.Add(KvSeparationStats::kUnwrittenPageBytes, page_size);
+    }
+    else
+    {
+        counters.Sub(KvSeparationStats::kUnwrittenPageBytes, page_size);
+    }
 }
 
 void PageManager::WrittenBack(MemCachedPage *page)
 {
     assert(page->unwritten_ && page->file_page_id_ != MaxFilePageId);
     page->unwritten_ = false;
-    unwritten_pages_--;
+    CountUnwritten(false);
     auto *entry = root_meta_mgr_.FindNoErase(*page->tbl_ident_);
     if (entry != nullptr)
     {
@@ -1057,8 +1075,8 @@ void PageManager::WrittenBack(MemCachedPage *page)
 
 bool PageManager::HasRoomForUnwritten() const
 {
-    return unwritten_pages_ * 2 * Options()->data_page_size <
-           GetBufferPoolLimit();
+    return unwritten_pages_ * Options()->data_page_size <
+           GetBufferPoolLimit() / 4 * 3;
 }
 
 void PageManager::HoldPage(MemCachedPage *page)
@@ -1078,7 +1096,7 @@ void PageManager::LetGoOfPage(MemCachedPage *page)
     }
     // No mapping refers to the page any more, and storage does not have it.
     page->unwritten_ = false;
-    unwritten_pages_--;
+    CountUnwritten(false);
     page->tbl_ident_ = nullptr;
     if (page->IsPinned())
     {

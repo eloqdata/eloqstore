@@ -559,15 +559,17 @@ public:
     }
 
     /**
-     * @brief Read a part of a partition's key log that was written in the
+     * @brief Read the parts of a partition's key log. They belong to the
      * active branch.
      * @param tbl_id The partition.
-     * @param part The part, as the manifest lists it.
-     * @param[out] content The file's bytes.
+     * @param parts The parts, as the manifest lists them.
+     * @param[out] contents The bytes of each part, in the same order.
+     * @return ResourceMissing if a part does not exist. Never NotFound, which
+     * would stand for a partition that does not exist.
      */
-    virtual KvError ReadKeyLogPart(const TableIdent &tbl_id,
-                                   const KeyLogPart &part,
-                                   DirectIoBuffer &content)
+    virtual KvError ReadKeyLogParts(const TableIdent &tbl_id,
+                                    const std::vector<KeyLogPart> &parts,
+                                    std::vector<DirectIoBuffer> &contents)
     {
         return KvError::InvalidArgs;
     }
@@ -1042,9 +1044,9 @@ public:
     KvError WriteKeyLogPart(const TableIdent &tbl_id,
                             uint64_t number,
                             std::string_view content) override;
-    KvError ReadKeyLogPart(const TableIdent &tbl_id,
-                           const KeyLogPart &part,
-                           DirectIoBuffer &content) override;
+    KvError ReadKeyLogParts(const TableIdent &tbl_id,
+                            const std::vector<KeyLogPart> &parts,
+                            std::vector<DirectIoBuffer> &contents) override;
     KvError DeleteFiles(const std::vector<std::string> &file_paths);
     KvError CloseFiles(const TableIdent &tbl_id,
                        const std::span<TypedFileId> file_ids);
@@ -1851,6 +1853,20 @@ public:
     void Stop() override;
     KvError SwitchManifest(const TableIdent &tbl_id,
                            std::string_view snapshot) override;
+    /**
+     * @brief Upload a part of a partition's key log from memory. The local
+     * cache gets no copy: a part is read only when a partition is opened.
+     */
+    KvError WriteKeyLogPart(const TableIdent &tbl_id,
+                            uint64_t number,
+                            std::string_view content) override;
+    /**
+     * @brief Download the parts of a partition's key log into memory, all at
+     * the same time.
+     */
+    KvError ReadKeyLogParts(const TableIdent &tbl_id,
+                            const std::vector<KeyLogPart> &parts,
+                            std::vector<DirectIoBuffer> &contents) override;
     KvError CreateArchive(const TableIdent &tbl_id,
                           std::string_view branch_name,
                           uint64_t term,

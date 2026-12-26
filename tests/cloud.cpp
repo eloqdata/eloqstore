@@ -2297,6 +2297,7 @@ eloqstore::KvOptions SeparatedCloudOpts()
     eloqstore::KvOptions opts = cloud_options;
     opts.kv_separation = true;
     opts.value_pages_per_file_shift = 7;
+    SetKeyLogFromEnvironment(opts);
     return opts;
 }
 

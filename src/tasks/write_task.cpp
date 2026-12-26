@@ -938,6 +938,9 @@ KvError WriteTask::WriteKeyLogPart()
     KvError err = IoMgr()->WriteKeyLogPart(tbl_ident_, log.NextNumber(), part);
     CHECK_KV_ERR(err);
     log.Add(IoMgr()->ProcessTerm(), static_cast<uint32_t>(part.size()));
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::kKeyLogParts);
+    counters.Add(KvSeparationStats::kKeyLogBytes, part.size());
     TEST_KILL_POINT("KeyLog:PartWritten")
     TEST_FAIL_POINT_RETURN("KeyLogPartWritten", KvError::IoFail);
     return KvError::NoError;
@@ -1028,6 +1031,10 @@ void WriteTask::FinishWriteBack()
     {
         return;
     }
+    KvSeparationCounters &counters = shard->KvSepCounters();
+    counters.Add(KvSeparationStats::kKeyLogWriteBacks);
+    counters.Add(KvSeparationStats::kKeyLogPagesWrittenBack,
+                 pages_written_back_.size());
     // Pages to hand over between two looks at the clock.
     constexpr size_t pages_per_poll = 32;
     PageManager *mgr = shard->IndexManager();
@@ -1411,6 +1418,11 @@ KvError WriteTask::UpdateMeta(bool trigger_compact)
     KvError err = KvError::NoError;
     const bool had_log = !cow_meta_.key_log_.log_.Empty();
     const bool to_log = CanCommitToLog();
+    if (log_changes_ &&
+        (pages_placed_ || !shard->IndexManager()->HasRoomForUnwritten()))
+    {
+        shard->KvSepCounters().Add(KvSeparationStats::kKeyLogNoRoom);
+    }
     if (to_log)
     {
         KeepBase();
@@ -1429,14 +1441,16 @@ KvError WriteTask::UpdateMeta(bool trigger_compact)
     err = IoMgr()->SyncData(tbl_ident_);
     CHECK_KV_ERR(err);
 
+    err = WaitPendingUploads();
+    CHECK_KV_ERR(err);
+
     if (to_log)
     {
+        // After the uploads: they hold transfer buffers until they are done,
+        // and in cloud mode this one needs a buffer too.
         err = WriteKeyLogPart();
         CHECK_KV_ERR(err);
     }
-
-    err = WaitPendingUploads();
-    CHECK_KV_ERR(err);
 
     // Update meta data in storage and then in memory.
     TEST_FAIL_POINT_RETURN("BeforeManifest", KvError::IoFail);

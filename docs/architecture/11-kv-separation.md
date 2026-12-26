@@ -271,12 +271,11 @@ even when empty.
 
 ## Key log
 
-With `KvOptions::key_log` (default off; local mode only so far) a commit does
-not write the key and index pages it changed. It writes the changed entries to
-a small file, a part of the partition's key log, and the pages stay in the
-cache. The design and its reasons are in `docs/design/key_log.md`. The option
-is not permanent: without it the next commit writes the pages and drops the
-log.
+With `KvOptions::key_log` (default off) a commit does not write the key and
+index pages it changed. It writes the changed entries to a small file, a part of
+the partition's key log, and the pages stay in the cache. The design and its
+reasons are in `docs/design/key_log.md`. The option is not permanent: without it
+the next commit writes the pages and drops the log.
 
 - **Terms.** The *base* is the tree as the data files hold it. A *logged
   commit* writes a log part; a *write-back* writes every page that is in
@@ -284,8 +283,8 @@ log.
   log covers.
 - **Commit** (`WriteTask::UpdateMeta`). `CanCommitToLog` decides: the log
   stays within `KeyLogLimit()` (`key_log_limit`, scaled per partition so that
-  write-backs spread out), and the shard's unwritten pages within half of the
-  page cache. A logged commit writes and syncs its part before
+  write-backs spread out), and the shard's unwritten pages within three
+  quarters of the page cache. A logged commit writes and syncs its part before
   `FlushManifest`, whose record then carries the base's roots, no mapping
   change, and the list of parts. A write-back (`WriteBackPages`) writes copies
   of the pages and one record with every mapping change since the base.
@@ -492,9 +491,9 @@ Where they come out:
   `GetKvSeparationStats(shard_id)` gives one. Callable from any thread.
 - With `ELOQSTORE_WITH_TXSERVICE`, each field is a metric of the shard's
   meter, named `eloqstore_kvsep_<field>` (`KvSeparationMetricNames`): a
-  counter, or a gauge for the two space gauges. `Shard::WorkOneRound` exports
-  them with the other gauges, every 1,000 rounds, a counter as its increase
-  since the last export.
+  counter, or a gauge for the fields that are current values.
+  `Shard::WorkOneRound` exports them with the other gauges, every 1,000 rounds,
+  a counter as its increase since the last export.
 - `db_stress` logs the fields that are not zero as one `kv_separation stats:`
   line (see Stress and crash tests).
 
@@ -514,6 +513,7 @@ The fields, by group (`KvSeparationStats::Name` gives the exact names):
 | Dead files and file GC | `value_files_dead`, `value_files_deleted`, `value_file_bytes_deleted`, `file_gc_passes`, `file_gc_passes_compaction`, `file_gc_requests_dead_files` | A file is dead when it leaves the live table in a committed write (`DataStream::TakeNewlyDead`). Dead minus deleted is what waits for file GC. In cloud mode the files counted as deleted are the objects. |
 | Scans | `scan_entries_returned` | Entries returned from separated partitions. With `value_read_pages_scan` it gives the data pages read per entry. |
 | Short key pages | `key_pages_merged`, `key_pages_evened` | See Short key pages. |
+| Key log | `key_log_parts`, `key_log_bytes`, `key_log_write_backs`, `key_log_pages_written_back`, `key_log_no_room`, gauge `unwritten_page_bytes` | See `docs/design/key_log.md`. `key_log_no_room` counts commits that wrote their pages because the pages in memory only had used up their share of the cache: if it keeps growing, the cache is too small for the log to save anything. |
 
 Per-partition numbers are not exported: a metric per partition would be a
 time series per partition. The two space gauges are the per-shard sums.

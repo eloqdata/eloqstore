@@ -1442,6 +1442,7 @@ KvError BackgroundWrite::CreateArchive(std::string_view tag,
                                  max_seg_fp_id,
                                  value_file_ids.get(),
                                  value_file_end,
+                                 key_log.log_,
                                  branch_metadata.file_ranges,
                                  *files);
     }
@@ -1459,6 +1460,7 @@ KvError BackgroundWrite::ListArchivedFiles(
     FilePageId max_seg_fp_id,
     const std::vector<FileId> *value_file_ids,
     FileId value_file_end,
+    const KeyLog &key_log,
     const BranchFileMapping &file_ranges,
     ArchivedFiles &files) const
 {
@@ -1498,6 +1500,13 @@ KvError BackgroundWrite::ListArchivedFiles(
         LOG(ERROR) << "The archive of partition " << tbl_ident_
                    << " refers to a file whose name is unknown";
         return KvError::Corrupted;
+    }
+    files.key_log_parts_.reserve(key_log.Parts().size());
+    for (const KeyLogPart &part : key_log.Parts())
+    {
+        files.key_log_parts_.push_back({part.number_,
+                                        std::string(IoMgr()->GetActiveBranch()),
+                                        part.term_});
     }
     files.data_files_.assign(data_files.begin(), data_files.end());
     files.segment_files_.assign(segment_files.begin(), segment_files.end());

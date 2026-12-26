@@ -82,6 +82,7 @@ private:
      * @param value_file_ids The value files in the archive's live table; may be
      * nullptr.
      * @param value_file_end The value file that the next value page goes to.
+     * @param key_log The archive's key log.
      * @param file_ranges The branch and term each file was written in.
      * @param[out] files The files.
      * @return Corrupted if the name of one of them is unknown.
@@ -92,6 +93,7 @@ private:
                               FilePageId max_seg_fp_id,
                               const std::vector<FileId> *value_file_ids,
                               FileId value_file_end,
+                              const KeyLog &key_log,
                               const BranchFileMapping &file_ranges,
                               ArchivedFiles &files) const;
 

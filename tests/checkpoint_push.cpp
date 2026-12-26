@@ -90,6 +90,10 @@ public:
         eloqstore::KvOptions opts;
         opts.enable_local_standby = true;
         opts.kv_separation = separated_;
+        if (separated_)
+        {
+            SetKeyLogFromEnvironment(opts);
+        }
         opts.pages_per_file_shift = 4;
         opts.value_pages_per_file_shift = 4;
         opts.file_amplify_factor = 2;
@@ -235,7 +239,7 @@ eloqstore::PushedCheckpoint PushAndInstall(eloqstore::CheckpointPusher &pusher,
 /**
  * @brief The names of a partition's files of one type.
  * @param dir The partition's directory.
- * @param type "data", "value" or "manifest".
+ * @param type "data", "value", "keylog" or "manifest".
  * @return The names.
  */
 std::vector<std::string> FilesOf(const fs::path &dir, std::string_view type)
@@ -538,6 +542,108 @@ TEST_CASE_METHOD(PushFixture,
 }
 
 TEST_CASE_METHOD(PushFixture,
+                 "a pushed checkpoint brings the key log",
+                 "[checkpoint_push]")
+{
+    if (!separated_)
+    {
+        return;
+    }
+    for (eloqstore::KvOptions *opts : {&primary_, &backup_})
+    {
+        opts->key_log = true;
+        // Between two and four parts of 4 KB.
+        opts->key_log_limit = 20000;
+    }
+    const TableIdent partition{"t", 0};
+    eloqstore::PushedCheckpoint last;
+    size_t max_parts = 0;
+    bool written_back = false;
+    {
+        eloqstore::EloqStore primary(primary_);
+        REQUIRE(primary.Start("main", 3) == KvError::NoError);
+        Write(primary, partition, 0, 5000, kOld);
+        eloqstore::CheckpointPusher pusher(
+            &primary, kShard, LocationOf(backup_));
+        PushAndInstall(pusher, "push_1", {}, backup_);
+
+        uint64_t pushed_parts = 0;
+        for (uint64_t i = 0; i < 12; ++i)
+        {
+            Write(primary, partition, i * 10, i * 10 + 10, kNew);
+            const eloqstore::KvSeparationStats stats =
+                primary.GetKvSeparationStats();
+            const uint64_t parts =
+                stats[eloqstore::KvSeparationStats::kKeyLogParts];
+            const eloqstore::PushedCheckpoint pushed = PushAndInstall(
+                pusher, "push_2_" + std::to_string(i), {partition}, backup_);
+            if (parts > pushed_parts)
+            {
+                // One new part, and the tails of the other two file types.
+                CHECK(pushed.files_ <= 5);
+            }
+            pushed_parts = parts;
+            max_parts = std::max(
+                max_parts, FilesOf(DirOf(backup_, partition), "keylog").size());
+        }
+        written_back =
+            primary.GetKvSeparationStats()
+                [eloqstore::KvSeparationStats::kKeyLogWriteBacks] > 0;
+        Write(primary, partition, 1000, 1010, kNew);
+        Write(primary, partition, 0, 10, kThird);
+        REQUIRE(pusher.Push("push_3", {partition}, "", KeepGoing, last) ==
+                KvError::NoError);
+        primary.Stop();
+    }
+    CHECK(max_parts >= 2);
+    CHECK(written_back);
+
+    // A running backup applies the log each time it reopens the partition.
+    eloqstore::EloqStore backup(backup_);
+    REQUIRE(backup.StartInstance() == KvError::NoError);
+    REQUIRE(backup.AttachShard(kShard, 3, /*read_only=*/true) ==
+            KvError::NoError);
+    Verify(backup, partition, 0, 120, kNew);
+    Verify(backup, partition, 120, 5000, kOld);
+    REQUIRE(Install(backup_, last) == KvError::NoError);
+    eloqstore::GlobalReopenRequest reopen;
+    reopen.SetPartitions({partition});
+    backup.ExecSync(&reopen);
+    REQUIRE(reopen.Error() == KvError::NoError);
+    Verify(backup, partition, 0, 10, kThird);
+    Verify(backup, partition, 10, 120, kNew);
+    Verify(backup, partition, 120, 1000, kOld);
+    Verify(backup, partition, 1000, 1010, kNew);
+
+    // As the new primary it goes on with the log, and deletes the parts that
+    // are not used any more, whoever wrote them.
+    REQUIRE(backup.DetachShard(kShard) == KvError::NoError);
+    REQUIRE(backup.AttachShard(kShard, 4) == KvError::NoError);
+    for (uint64_t i = 0; i < 12; ++i)
+    {
+        Write(backup, partition, 2000 + i * 10, 2010 + i * 10, kThird);
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    size_t parts = 0;
+    do
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        parts = FilesOf(DirOf(backup_, partition), "keylog").size();
+    } while (parts > 4 && std::chrono::steady_clock::now() < deadline);
+    CHECK(parts <= 4);
+    backup.Stop();
+
+    eloqstore::EloqStore again(backup_);
+    REQUIRE(again.Start("main", 5) == KvError::NoError);
+    Verify(again, partition, 0, 10, kThird);
+    Verify(again, partition, 10, 120, kNew);
+    Verify(again, partition, 2000, 2120, kThird);
+    Verify(again, partition, 2120, 5000, kOld);
+    again.Stop();
+}
+
+TEST_CASE_METHOD(PushFixture,
                  "a table dropped in a later term stays dropped",
                  "[checkpoint_push]")
 {
@@ -759,7 +865,9 @@ TEST_CASE_METHOD(PushFixture,
 
         Write(primary, partition, 0, kKeys, kNew);
         Write(primary, partition, kKeys, kKeys + 100, large);
-        const std::vector<std::string> sent = ContentFilesOf(dir);
+        // With the key log the data files are needed until a write-back.
+        const std::vector<std::string> sent =
+            primary_.key_log ? FilesOf(dir, "value") : ContentFilesOf(dir);
         // The files that hold the state being pushed.
         auto left = [&]()
         {

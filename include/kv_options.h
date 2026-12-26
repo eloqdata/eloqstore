@@ -613,8 +613,8 @@ struct KvOptions
      * access after a restart slower.
      *
      * Can be turned on and off for existing partitions. Requires
-     * kv_separation; not supported with cloud storage or a standby yet. See
-     * docs/design/key_log.md.
+     * kv_separation. Saves little if the page cache is not several times as
+     * large as the key pages. See docs/design/key_log.md.
      */
     bool key_log = false;
     /**

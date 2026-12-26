@@ -67,6 +67,12 @@ constexpr std::array<std::string_view, KvSeparationStats::kFieldCount>
         "scan_entries_returned",
         "key_pages_merged",
         "key_pages_evened",
+        "key_log_parts",
+        "key_log_bytes",
+        "key_log_write_backs",
+        "key_log_pages_written_back",
+        "key_log_no_room",
+        "unwritten_page_bytes",
 };
 
 /**

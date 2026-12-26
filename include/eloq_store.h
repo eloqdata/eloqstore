@@ -639,6 +639,11 @@ struct ArchivedFiles
     /** Only a partition in the separated layout has value files. */
     std::vector<RetainedFileKey> value_files_;
     /**
+     * The parts of the partition's key log (docs/design/key_log.md), with the
+     * number of a part as its file id. A part never changes.
+     */
+    std::vector<RetainedFileKey> key_log_parts_;
+    /**
      * The data file that the next page goes to. The files before it are full
      * and never change again.
      */
