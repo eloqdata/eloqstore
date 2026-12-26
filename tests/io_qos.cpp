@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cstdlib>
 #include <limits>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -529,6 +530,65 @@ TEST_CASE("rate budget: value files are charged by length and class",
     REQUIRE(large.rate_.admitted_ops_ - small.rate_.admitted_ops_ >= 150);
     REQUIRE(large.rate_.admitted_bytes_ - small.rate_.admitted_bytes_ >=
             600 * 1024);
+}
+
+TEST_CASE("ready queues: reads and background work do not starve each other",
+          "[io_qos]")
+{
+    // A round runs the reads that are ready and one background task.
+    const uint64_t limit = eloqstore::FLAGS_max_processing_time_microseconds;
+    eloqstore::FLAGS_max_processing_time_microseconds = 0;
+    eloqstore::KvOptions opts = SeparatedOpts();
+    opts.value_pages_per_file_shift = 8;
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store, false);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+    verify.SetValueSize(2000);
+    constexpr uint64_t kKeys = 2000;
+    verify.Upsert(0, kKeys);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reads{0};
+    std::atomic<uint64_t> failed_reads{0};
+    std::vector<std::thread> readers;
+    for (uint64_t reader = 0; reader < 8; ++reader)
+    {
+        readers.emplace_back(
+            [&, reader]
+            {
+                for (uint64_t i = reader; !stop; i += 7)
+                {
+                    const std::string key = test_util::Key(i % kKeys, kKeyLen);
+                    eloqstore::ReadRequest req;
+                    req.SetArgs(test_tbl_id, key);
+                    store->ExecSync(&req);
+                    failed_reads += req.Error() != eloqstore::KvError::NoError;
+                    ++reads;
+                }
+            });
+    }
+
+    // Writes and compactions finish although reads are ready all the time, and
+    // reads go on meanwhile.
+    for (int round = 0; round < 3; ++round)
+    {
+        const uint64_t before = reads;
+        verify.WriteRnd(0, kKeys, 0, 70);
+        CHECK(reads > before);
+        eloqstore::CompactRequest compact;
+        compact.SetTableId(test_tbl_id);
+        store->ExecSync(&compact);
+        CHECK(compact.Error() == eloqstore::KvError::NoError);
+    }
+    stop = true;
+    for (std::thread &reader : readers)
+    {
+        reader.join();
+    }
+    eloqstore::FLAGS_max_processing_time_microseconds = limit;
+    REQUIRE(failed_reads == 0);
+    verify.Validate();
 }
 
 TEST_CASE("io window: a scan's value reads need more than the window",

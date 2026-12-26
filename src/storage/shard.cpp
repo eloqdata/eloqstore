@@ -45,11 +45,13 @@ std::atomic<uint64_t> Shard::tsc_cycles_per_microsecond_{0};
 #ifdef NDEBUG
 DEFINE_uint64(max_processing_time_microseconds,
               400,
-              "Max processing time in microseconds for low priority tasks.");
+              "Max time in microseconds that a round spends on background "
+              "and low priority tasks.");
 #else
 DEFINE_uint64(max_processing_time_microseconds,
               UINT64_MAX,
-              "Max processing time in microseconds for low priority tasks.");
+              "Max time in microseconds that a round spends on background "
+              "and low priority tasks.");
 #endif
 
 // Per-segment cooperative yield budget. Any long-running task loop polls
@@ -1528,45 +1530,58 @@ bool Shard::ExecuteReadyTasks()
     {
         standby->ProcessReadyTasks(shard_id_);
     }
-    bool busy = ready_tasks_.Size() > 0;
-    while (ready_tasks_.Size() > 0)
+    const bool busy =
+        ready_tasks_.Size() > 0 || background_ready_tasks_.Size() > 0;
+    // Every foreground task that is ready now: clients wait for them, and there
+    // are at most as many as requests in flight. One that becomes ready again
+    // meanwhile waits for the next round.
+    for (size_t ready = ready_tasks_.Size(); ready > 0; --ready)
     {
-        KvTask *task = ready_tasks_.Peek();
-        ready_tasks_.Dequeue();
-        assert(task->status_ == TaskStatus::Ongoing);
-        SwitchToTask(task);
-        task->coro_ = task->coro_.resume();
-        if (task->status_ == TaskStatus::Finished)
-        {
-            OnTaskFinished(task);
-        }
-        if (DurationMicroseconds(ts_) >= FLAGS_max_processing_time_microseconds)
-        {
-            // run at least one low-priority task to avoid starvation.
-            break;
-        }
+        RunNextTask(ready_tasks_);
     }
-
-    while (low_priority_ready_tasks_.Size() > 0)
+    // Only background tasks have a time limit. If they shared the queue or the
+    // time with the reads, a read would wait for a turn behind each of them,
+    // twice: before it is sent and when its data has arrived.
+    const uint64_t start_us = ReadTimeMicroseconds();
+    if (RunBackgroundTasks(background_ready_tasks_, start_us))
     {
-        KvTask *task = low_priority_ready_tasks_.Peek();
-        low_priority_ready_tasks_.Dequeue();
-        task->status_ = TaskStatus::Ongoing;
-        SwitchToTask(task);
-        task->coro_ = task->coro_.resume();
-        if (task->status_ == TaskStatus::Finished)
-        {
-            OnTaskFinished(task);
-        }
-        if (DurationMicroseconds(ts_) >= FLAGS_max_processing_time_microseconds)
-        {
-            goto finish;
-        }
+        RunBackgroundTasks(low_priority_ready_tasks_, start_us);
     }
-
-finish:
+    else if (low_priority_ready_tasks_.Size() > 0)
+    {
+        // At least one, so that they cannot starve.
+        RunNextTask(low_priority_ready_tasks_);
+    }
     LeaveTask();
     return busy;
+}
+
+bool Shard::RunBackgroundTasks(CircularQueue<KvTask *> &queue,
+                               uint64_t start_us)
+{
+    while (queue.Size() > 0)
+    {
+        RunNextTask(queue);
+        if (DurationMicroseconds(start_us) >=
+            FLAGS_max_processing_time_microseconds)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Shard::RunNextTask(CircularQueue<KvTask *> &queue)
+{
+    KvTask *task = queue.Peek();
+    queue.Dequeue();
+    assert(task->status_ == TaskStatus::Ongoing);
+    SwitchToTask(task);
+    task->coro_ = task->coro_.resume();
+    if (task->status_ == TaskStatus::Finished)
+    {
+        OnTaskFinished(task);
+    }
 }
 
 void Shard::RetryOomRequest(KvRequest *req)
@@ -1849,7 +1864,7 @@ void Shard::WorkOneRound()
     PromoteReadyDelayedReopenRequests();
 
     // Admit new requests only after PollComplete and Promote, matching
-    // WorkLoop: everything already in flight is enqueued on ready_tasks_
+    // WorkLoop: everything already in flight is in its ready queue
     // ahead of this round's arrivals, so a burst of new requests cannot
     // take precedence over tasks the shard has already started. The
     // dequeue itself stays above (is_idle_round depends on nreqs); only

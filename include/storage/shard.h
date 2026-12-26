@@ -169,7 +169,21 @@ public:
      * (AsyncIoManager::ProcessTerm). 0 in local mode and between tasks.
      */
     uint64_t running_term_{0};
+    /**
+     * @brief Puts a task that can go on into the ready queue of its class.
+     * @param task The task.
+     */
+    void EnqueueReady(KvTask *task)
+    {
+        (task->IsBackground() ? background_ready_tasks_ : ready_tasks_)
+            .Enqueue(task);
+    }
+
+    /** Foreground tasks that can go on, in the order they became ready. */
     CircularQueue<KvTask *> ready_tasks_;
+    /** Background tasks (KvTask::IsBackground) that can go on. */
+    CircularQueue<KvTask *> background_ready_tasks_;
+    /** Tasks that gave up the thread in a long loop (YieldToLowPQ). */
     CircularQueue<KvTask *> low_priority_ready_tasks_;
 
 private:
@@ -178,8 +192,35 @@ private:
 #ifdef ELOQSTORE_WITH_TXSERVICE
     void CollectPeriodicGauges(metrics::Meter *meter);
 #endif
+    /**
+     * @brief Runs the tasks that can go on: the foreground ones first, then the
+     * background ones and those that yielded.
+     *
+     * All foreground tasks that are ready at the start run. The second part has
+     * max_processing_time_microseconds, and runs at least one task.
+     *
+     * @return Whether any task that was not merely yielding was ready.
+     */
     bool ExecuteReadyTasks();
     void OnTaskFinished(KvTask *task);
+
+    /**
+     * @brief Runs background tasks of a queue until it is empty or the time is
+     * used up, but at least one if there is any.
+     * @param queue The queue.
+     * @param start_us When the time began that
+     * max_processing_time_microseconds limits.
+     * @return Whether there is time left.
+     */
+    bool RunBackgroundTasks(CircularQueue<KvTask *> &queue, uint64_t start_us);
+
+    /**
+     * @brief Takes the first task out of a queue and lets it run until it
+     * waits, yields or ends.
+     * @param queue The queue, not empty.
+     */
+    void RunNextTask(CircularQueue<KvTask *> &queue);
+
     void RetryOomRequest(KvRequest *req);
     void OnReceivedReq(KvRequest *req);
     bool ProcessReq(KvRequest *req);
@@ -299,14 +340,14 @@ private:
 
     /**
      * @brief Create a task's coroutine SUSPENDED and admit it through
-     * ready_tasks_ instead of executing its first segment inline.
+     * its ready queue instead of executing its first segment inline.
      *
      * The coroutine body yields straight back to the creator before running
      * the request lambda, so callcc only pays the creation prologue here;
      * the scheduler's ordinary resume in ExecuteReadyTasks runs the first
-     * segment. This makes ready_tasks_ the single scheduling point for new
-     * and in-flight work: previously each dequeued request executed its
-     * first segment inline during intake (up to 128 per loop iteration),
+     * segment. This makes the queue the single scheduling point for new
+     * and in-flight work of a class: previously each dequeued request executed
+     * its first segment inline during intake (up to 128 per loop iteration),
      * ahead of tasks already resumed by IO completions or budget grants,
      * which gradually starved mid-flight tasks under high load and inflated
      * tail latency.
@@ -373,7 +414,7 @@ private:
         // The prologue cannot finish the task; it is admitted like any
         // resumed task, in arrival order relative to them.
         assert(task->status_ == TaskStatus::Ongoing);
-        ready_tasks_.Enqueue(task);
+        EnqueueReady(task);
     }
 
     moodycamel::BlockingConcurrentQueue<KvRequest *> requests_;

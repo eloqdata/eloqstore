@@ -56,7 +56,7 @@ void KvTask::Resume()
                status_ == TaskStatus::BlockedIO ||
                Type() == TaskType::EvictFile || Type() == TaskType::Prewarm);
         status_ = TaskStatus::Ongoing;
-        shard->ready_tasks_.Enqueue(this);
+        shard->EnqueueReady(this);
     }
 }
 
