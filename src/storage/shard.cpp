@@ -1530,15 +1530,16 @@ bool Shard::ExecuteReadyTasks()
     {
         standby->ProcessReadyTasks(shard_id_);
     }
+    // The tasks that wanted to wait for this round, behind those that became
+    // ready since the last one.
+    for (size_t waiting = next_round_tasks_.Size(); waiting > 0; --waiting)
+    {
+        ready_tasks_.Enqueue(next_round_tasks_.Peek());
+        next_round_tasks_.Dequeue();
+    }
     const bool busy =
         ready_tasks_.Size() > 0 || background_ready_tasks_.Size() > 0;
-    // Every foreground task that is ready now: clients wait for them, and there
-    // are at most as many as requests in flight. One that becomes ready again
-    // meanwhile waits for the next round.
-    for (size_t ready = ready_tasks_.Size(); ready > 0; --ready)
-    {
-        RunNextTask(ready_tasks_);
-    }
+    RunForegroundTasks();
     // Only background tasks have a time limit. If they shared the queue or the
     // time with the reads, a read would wait for a turn behind each of them,
     // twice: before it is sent and when its data has arrived.
@@ -1552,8 +1553,22 @@ bool Shard::ExecuteReadyTasks()
         // At least one, so that they cannot starve.
         RunNextTask(low_priority_ready_tasks_);
     }
+    // A background task may have released what a read waits for.
+    RunForegroundTasks();
     LeaveTask();
     return busy;
+}
+
+void Shard::RunForegroundTasks()
+{
+    // Clients wait for these tasks, so there is no time limit. The loop ends:
+    // I/O completions and new requests are collected between rounds, so a task
+    // can only become ready here because another one released something, and a
+    // long one goes to next_round_tasks_.
+    while (ready_tasks_.Size() > 0)
+    {
+        RunNextTask(ready_tasks_);
+    }
 }
 
 bool Shard::RunBackgroundTasks(CircularQueue<KvTask *> &queue,

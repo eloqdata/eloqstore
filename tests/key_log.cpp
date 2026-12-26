@@ -10,9 +10,11 @@
 #include "storage/key_log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <filesystem>
+#include <functional>
 #include <random>
 #include <string>
 #include <utility>
@@ -21,6 +23,7 @@
 #include "common.h"
 #include "comparator.h"
 #include "fail_point.h"
+#include "storage/shard.h"
 #include "test_utils.h"
 
 using namespace eloqstore;
@@ -709,6 +712,61 @@ TEST_CASE("key log: readers during writes and write-backs", "[key_log]")
     tester.Init();
     tester.Run(300, 40, 0);
     tester.Clear();
+}
+
+TEST_CASE("key log: other reads go on while a long log is applied", "[key_log]")
+{
+    EloqStore *store = InitStore(KeyLogOpts(kNoLimit));
+    MapVerifier verify(test_tbl_id, store);
+    verify.SetAutoClean(false);
+    verify.SetAutoValidate(false);
+    // Many entries for few pages, so that merging them takes most of the time.
+    for (int i = 0; i < 30; ++i)
+    {
+        verify.Upsert(0, 10000);
+    }
+    const TableIdent other{"t1", 0};
+    MapVerifier other_verify(other, store, false);
+    other_verify.SetAutoClean(false);
+    other_verify.Upsert(0, 10);
+    Restart(store);
+
+    // The first read opens the partition and applies its log. Meanwhile, reads
+    // of another partition follow each other, one per round.
+    ReadRequest first;
+    first.SetArgs(test_tbl_id, test_util::Key(5, 7));
+    ReadRequest next;
+    std::atomic<bool> opened{false};
+    std::atomic<bool> stopped{false};
+    uint64_t begin = 0;
+    uint64_t last = 0;
+    uint64_t longest = 0;
+    const std::function<void(KvRequest *)> read_again = [&](KvRequest *)
+    {
+        // The time when this round began.
+        const uint64_t now = shard->ts_;
+        begin = begin == 0 ? now : begin;
+        longest = std::max(longest, last == 0 ? 0 : now - last);
+        last = now;
+        if (opened)
+        {
+            stopped = true;
+            stopped.notify_all();
+            return;
+        }
+        next.SetArgs(other, "none");
+        store->ExecAsyn(&next, 0, read_again);
+    };
+    next.SetArgs(other, "none");
+    store->ExecAsyn(&next, 0, read_again);
+    store->ExecAsyn(&first, 0, [&](KvRequest *) { opened = true; });
+    stopped.wait(false);
+    REQUIRE(first.Error() == KvError::NoError);
+    // No round took a large part of the time: applying the log gives up the
+    // rest of a round after 100 us.
+    CAPTURE(longest, last - begin);
+    REQUIRE(longest * 5 < last - begin);
+    verify.Validate();
 }
 
 TEST_CASE("key log: parts in the cloud", "[key_log][cloud]")

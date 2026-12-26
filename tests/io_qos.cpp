@@ -10,11 +10,14 @@
  */
 #include <gflags/gflags.h>
 
+#include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <cstdlib>
+#include <functional>
 #include <limits>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -23,6 +26,7 @@
 #include "async_io_manager.h"
 #include "common.h"
 #include "fail_point.h"
+#include "storage/shard.h"
 #include "test_utils.h"
 
 using test_util::MapVerifier;
@@ -79,6 +83,71 @@ void WriteScattered(MapVerifier &verify, uint64_t keys, uint64_t batches)
         verify.ExecWrite(&req);
     }
 }
+
+/**
+ * @brief Sends a request without waiting for it.
+ * @param store The store.
+ * @param req The request.
+ * @param[out] round The round that ended the request, named by the time when it
+ * began (Shard::ts_). Set before @p then runs.
+ * @param then Runs on the shard's thread in that round. The requests it sends
+ * arrive in the next one.
+ */
+void SendAndNoteRound(
+    eloqstore::EloqStore *store,
+    eloqstore::KvRequest *req,
+    std::atomic<uint64_t> &round,
+    std::function<void()> then = [] {})
+{
+    const bool sent = store->ExecAsyn(req,
+                                      0,
+                                      [&round, then](eloqstore::KvRequest *)
+                                      {
+                                          const uint64_t ended =
+                                              eloqstore::shard->ts_;
+                                          then();
+                                          round = ended;
+                                          round.notify_all();
+                                      });
+    CHECK(sent);
+}
+
+/** Reads of one key that are on their way together. */
+struct ReadGroup
+{
+    /**
+     * @brief Sends the reads.
+     * @param store The store.
+     * @param key The key, in the test partition.
+     */
+    void Send(eloqstore::EloqStore *store, const std::string &key)
+    {
+        for (size_t i = 0; i < reads_.size(); ++i)
+        {
+            reads_[i].SetArgs(test_tbl_id, key);
+            SendAndNoteRound(store, &reads_[i], rounds_[i]);
+        }
+    }
+
+    /**
+     * @brief Waits for the reads.
+     * @return The rounds that ended them, without repetition.
+     */
+    std::set<uint64_t> Rounds()
+    {
+        std::set<uint64_t> rounds;
+        for (std::atomic<uint64_t> &round : rounds_)
+        {
+            round.wait(0);
+            rounds.insert(round);
+        }
+        return rounds;
+    }
+
+    std::array<eloqstore::ReadRequest, 40> reads_;
+    /** For each read, the round that ended it. */
+    std::array<std::atomic<uint64_t>, 40> rounds_{};
+};
 }  // namespace
 
 TEST_CASE("defaults: rate limiting on, unit workload never blocks", "[io_qos]")
@@ -590,6 +659,83 @@ TEST_CASE("ready queues: reads and background work do not starve each other",
     eloqstore::FLAGS_max_processing_time_microseconds = limit;
     REQUIRE(failed_reads == 0);
     verify.Validate();
+}
+
+TEST_CASE("ready queues: reads that another read wakes end in its round",
+          "[io_qos]")
+{
+    eloqstore::EloqStore *store = InitStore(SeparatedOpts());
+    MapVerifier verify(test_tbl_id, store, false);
+    verify.SetAutoClean(false);
+    verify.Upsert(0, 2000);
+    store->Stop();
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) ==
+            eloqstore::KvError::NoError);
+
+    // One of the reads opens the partition and loads the pages, the others wait
+    // for it. There is no such key, so that no read has I/O of its own.
+    ReadGroup group;
+    eloqstore::ReadRequest first;
+    first.SetArgs({"t1", 0}, "none");
+    std::atomic<uint64_t> first_round{0};
+    SendAndNoteRound(
+        store,
+        &first,
+        first_round,
+        [&] { group.Send(store, test_util::Key(1000, kKeyLen) + "x"); });
+    REQUIRE(group.Rounds().size() == 1);
+    for (const eloqstore::ReadRequest &read : group.reads_)
+    {
+        REQUIRE(read.Error() == eloqstore::KvError::NotFound);
+    }
+}
+
+TEST_CASE("ready queues: reads that background work wakes end in its round",
+          "[io_qos]")
+{
+    // Two partitions without keys: opening one takes I/O, reading it does not.
+    const eloqstore::TableIdent open_partition{"t1", 0};
+    eloqstore::EloqStore *store = InitStore(SeparatedOpts());
+    for (const eloqstore::TableIdent &partition : {test_tbl_id, open_partition})
+    {
+        MapVerifier verify(partition, store, false);
+        verify.SetAutoClean(false);
+        verify.Upsert(0, 10);
+        verify.Delete(0, 10);
+    }
+    store->Stop();
+    REQUIRE(store->Start(eloqstore::MainBranchName, 0) ==
+            eloqstore::KvError::NoError);
+
+    // The first read opens its partition. The next round starts the clean-up,
+    // which opens the other partition, and ends the second read, which sends
+    // the reads that find the partition being opened.
+    ReadGroup group;
+    eloqstore::CleanExpiredRequest clean_up;
+    clean_up.SetTableId(test_tbl_id);
+    std::array<eloqstore::ReadRequest, 2> before;
+    std::array<std::atomic<uint64_t>, 2> before_rounds{};
+    std::atomic<uint64_t> clean_up_round{0};
+    for (eloqstore::ReadRequest &read : before)
+    {
+        read.SetArgs(open_partition, "none");
+    }
+    SendAndNoteRound(store,
+                     &before[0],
+                     before_rounds[0],
+                     [&]
+                     {
+                         SendAndNoteRound(store, &clean_up, clean_up_round);
+                         SendAndNoteRound(store,
+                                          &before[1],
+                                          before_rounds[1],
+                                          [&] { group.Send(store, "none"); });
+                     });
+    const std::set<uint64_t> rounds = group.Rounds();
+    clean_up_round.wait(0);
+    REQUIRE(clean_up.Error() == eloqstore::KvError::NoError);
+    REQUIRE(before_rounds[1] < clean_up_round);
+    REQUIRE(rounds == std::set<uint64_t>{clean_up_round});
 }
 
 TEST_CASE("rate budget: background reads count as chosen", "[io_qos]")

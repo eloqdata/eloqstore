@@ -77,9 +77,10 @@ only when the embedding runtime (EloqKV's tx service, with bthread) defines
   may call them; a module hook (`Process`) must not, since `DetachShard`
   waits for every worker shard, its own included.
 
-A round runs all foreground tasks that are ready, then background tasks (doc 04)
-until `max_processing_time_microseconds` (a flag) is used up, but at least one
-ready and one low-priority task. The host's own work waits for a round, so an
+A round runs all foreground tasks that can go on, those included that become
+ready during the round, and background tasks (doc 04) until
+`max_processing_time_microseconds` (a flag) is used up, but at least one ready
+and one low-priority task. The host's own work waits for a round, so an
 embedding runtime with latency-critical work on the same thread wants the limit
 small; EloqKV sets 20 µs (`eloq_store_max_processing_time_us`).
 

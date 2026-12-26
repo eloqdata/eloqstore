@@ -34,20 +34,30 @@ shard context without parameter plumbing.
 4. Dequeue up to 128 new `KvRequest`s from the MPSC `requests_` queue
    (blocking with 100 ms timeout only when fully idle) and feed each to
    `OnReceivedReq`.
-5. `ExecuteReadyTasks()` — resume coroutines: every foreground task in
-   `ready_tasks_`, then for at most `max_processing_time_microseconds`, but at
-   least one, background tasks (`KvTask::IsBackground`) from
+5. `ExecuteReadyTasks()` — resume coroutines: foreground tasks until
+   `ready_tasks_` is empty; then for at most `max_processing_time_microseconds`,
+   but at least one, background tasks (`KvTask::IsBackground`) from
    `background_ready_tasks_` and tasks that yielded in a long loop from
-   `low_priority_ready_tasks_`.
+   `low_priority_ready_tasks_`; then the foreground tasks that those woke.
 6. `io_mgr_->FlushSubmit()` — issue the SQEs this round prepared.
 
 **Foreground and background tasks share neither a queue nor a time limit.** A
 point read needs two turns, one to send its I/O and one when the data has
 arrived. In a common queue with a common limit it would wait twice behind every
 checkpoint write and compaction task that is ready, which on a busy shard is
-milliseconds, far more than the I/O. The foreground part needs no limit: it is
-short per task, and there are no more tasks than requests in flight. The
-background work keeps its time when reads keep coming.
+milliseconds, far more than the I/O. The background work keeps its time when
+reads keep coming.
+
+**No foreground task that can go on waits for the next round.** A task that
+another one wakes, for example because the page it waited for has been loaded,
+runs in the same round: leaving it would only add the time between two rounds to
+its request. The foreground part needs no time limit to end. I/O completions and
+new requests are collected between rounds, so within a round a task becomes
+ready only because another one released something, and there are no more tasks
+than requests in flight. A foreground task with a long piece of work, such as
+opening a partition, gives up the rest of the round with `YieldToNextRound`: it
+goes to `next_round_tasks_`, which the next `ExecuteReadyTasks` moves behind the
+tasks that became ready in the meantime.
 
 **The order is load-bearing.** Four producers feed the ready queues — rate-budget
 grants (step 1), I/O completions (step 2), delayed reopens (step 3), and new

@@ -49,7 +49,8 @@ void KvTask::YieldToLowPQ()
 
 void KvTask::YieldToNextRound()
 {
-    shard->EnqueueReady(this);
+    (IsBackground() ? shard->background_ready_tasks_ : shard->next_round_tasks_)
+        .Enqueue(this);
     shard->main_ = shard->main_.resume();
 }
 

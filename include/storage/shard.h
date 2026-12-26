@@ -181,6 +181,11 @@ public:
 
     /** Foreground tasks that can go on, in the order they became ready. */
     CircularQueue<KvTask *> ready_tasks_;
+    /**
+     * Foreground tasks that go on in the next round (YieldToNextRound), which
+     * begins by moving them to ready_tasks_.
+     */
+    CircularQueue<KvTask *> next_round_tasks_;
     /** Background tasks (KvTask::IsBackground) that can go on. */
     CircularQueue<KvTask *> background_ready_tasks_;
     /** Tasks that gave up the thread in a long loop (YieldToLowPQ). */
@@ -193,16 +198,24 @@ private:
     void CollectPeriodicGauges(metrics::Meter *meter);
 #endif
     /**
-     * @brief Runs the tasks that can go on: the foreground ones first, then the
-     * background ones and those that yielded.
+     * @brief Runs the tasks that can go on: the foreground ones, then the
+     * background ones and those that yielded, then the foreground ones that the
+     * second part woke.
      *
-     * All foreground tasks that are ready at the start run. The second part has
+     * No foreground task that can go on is left for the next round, except one
+     * that asked for it (YieldToNextRound). The second part has
      * max_processing_time_microseconds, and runs at least one task.
      *
      * @return Whether any task that was not merely yielding was ready.
      */
     bool ExecuteReadyTasks();
     void OnTaskFinished(KvTask *task);
+
+    /**
+     * @brief Runs foreground tasks until none is ready, those included that
+     * become ready meanwhile.
+     */
+    void RunForegroundTasks();
 
     /**
      * @brief Runs background tasks of a queue until it is empty or the time is
