@@ -388,7 +388,7 @@ bool MergeKeyLog(std::vector<KeyLogSection> &sections,
             }
             if (++polled % kEntriesPerPoll == 0)
             {
-                MaybeYield();
+                MaybeYieldToNextRound();
             }
         }
     }

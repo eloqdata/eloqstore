@@ -381,6 +381,12 @@ KvError BatchWriteTask::ApplyBatch(PageId &root_id,
         }
         err = ApplyOnePage(cidx, now_ms);
         CHECK_KV_ERR(err);
+        if (replaying_)
+        {
+            // Most pages are in memory and none is written, so nothing else
+            // makes the task wait.
+            MaybeYieldToNextRound();
+        }
     }
     // The last data page of the batch is written partly filled.
     err = FinishValuePage();

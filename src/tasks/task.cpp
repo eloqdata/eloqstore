@@ -47,6 +47,12 @@ void KvTask::YieldToLowPQ()
     shard->main_ = shard->main_.resume();
 }
 
+void KvTask::YieldToNextRound()
+{
+    shard->EnqueueReady(this);
+    shard->main_ = shard->main_.resume();
+}
+
 void KvTask::Resume()
 {
     // Resume the task only if it is blocked.
@@ -832,6 +838,16 @@ void MaybeYield()
     if (shard->CurResumeElapsedUs() >= FLAGS_eloqstore_yield_budget_us)
     {
         shard->running_->YieldToLowPQ();
+    }
+}
+
+void MaybeYieldToNextRound()
+{
+    constexpr uint64_t slice_us = 100;
+    if (shard != nullptr && shard->running_ != nullptr &&
+        shard->CurResumeElapsedUs() >= slice_us)
+    {
+        shard->running_->YieldToNextRound();
     }
 }
 

@@ -54,6 +54,13 @@ const Comparator *Comp();
 // read.
 void MaybeYield();
 
+/**
+ * @brief Like MaybeYield(), for a long piece of work that clients may be
+ * waiting for, such as opening a partition: the slices are longer, and the task
+ * goes on in the next round instead of behind the background work.
+ */
+void MaybeYieldToNextRound();
+
 enum class TaskStatus : uint8_t
 {
     Idle = 0,
@@ -271,6 +278,12 @@ public:
     }
     void Yield();
     void YieldToLowPQ();
+    /**
+     * @brief Lets the other tasks and the worker's other work run, and goes on
+     * in the next round. A background task may go on in the same round if that
+     * has time left.
+     */
+    void YieldToNextRound();
     /**
      * @brief Re-schedules the task to run. Note: the resumed task does not run
      * in place.

@@ -174,6 +174,10 @@ about as much again. The first access to a partition after a restart or on a
 new machine waits for that. This was accepted; `key_log_limit` trades it
 against how often key pages are written.
 
+Nearly all of that is computing, so the task stops every 100 us and goes on in
+the shard's next round (`MaybeYieldToNextRound`). It keeps its class: a client's
+read does not queue behind background work.
+
 ## Garbage collection and files
 
 - **Value files**: a round moves entries and logs their new pointers. It no

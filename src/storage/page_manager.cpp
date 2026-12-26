@@ -56,7 +56,7 @@ void FreeInSteps(std::vector<WriteDataEntry> &changes)
     while (changes.size() > entries_per_poll)
     {
         changes.erase(changes.end() - entries_per_poll, changes.end());
-        MaybeYield();
+        MaybeYieldToNextRound();
     }
     changes = std::vector<WriteDataEntry>();
 }
