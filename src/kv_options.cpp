@@ -251,11 +251,6 @@ int KvOptions::LoadFromIni(const char *path)
     {
         rate_bg_ratio = reader.GetUnsigned(sec_run, "rate_bg_ratio", 25);
     }
-    if (reader.HasValue(sec_run, "rate_limit_bg_reads"))
-    {
-        rate_limit_bg_reads =
-            reader.GetBoolean(sec_run, "rate_limit_bg_reads", true);
-    }
     if (reader.HasValue(sec_run, "max_inflight_io"))
     {
         max_inflight_io = reader.GetUnsigned(sec_run, "max_inflight_io", 0);
@@ -514,7 +509,6 @@ bool KvOptions::operator==(const KvOptions &other) const
            rate_limit_burst_ms == other.rate_limit_burst_ms &&
            rate_limit_io_unit == other.rate_limit_io_unit &&
            rate_bg_ratio == other.rate_bg_ratio &&
-           rate_limit_bg_reads == other.rate_limit_bg_reads &&
            max_inflight_io == other.max_inflight_io &&
            max_write_batch_pages == other.max_write_batch_pages &&
            coroutine_stack_size == other.coroutine_stack_size &&

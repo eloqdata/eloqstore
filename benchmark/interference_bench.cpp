@@ -458,6 +458,13 @@ void ReportQosDelta(const char *name,
         << d(begin.bg_rate_.blocked_us_, end.bg_rate_.blocked_us_)
         << " bg_rate_borrowed="
         << d(begin.bg_rate_.borrowed_ops_, end.bg_rate_.borrowed_ops_)
+        << " bg_read_rate_blocked="
+        << d(begin.bg_read_rate_.blocked_count_,
+             end.bg_read_rate_.blocked_count_)
+        << " bg_read_rate_blocked_us="
+        << d(begin.bg_read_rate_.blocked_us_, end.bg_read_rate_.blocked_us_)
+        << " bg_read_rate_ops="
+        << d(begin.bg_read_rate_.admitted_ops_, end.bg_read_rate_.admitted_ops_)
         << " io_hwm=" << end.io_window_hwm_ << " io_blocked="
         << d(begin.io_window_blocked_, end.io_window_blocked_);
 }

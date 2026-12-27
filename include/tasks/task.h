@@ -257,11 +257,10 @@ public:
         return Type() < TaskType::BatchWrite;
     }
     /**
-     * @brief Background tasks' page reads are charged against the background
-     * sub-budget of the read IO budget (docs/design/io_qos.md M2), so they
-     * cannot crowd out foreground point reads at the device. Deliberately
-     * not derived from ReadOnly(): EvictFile and Prewarm are read-only but
-     * background.
+     * @brief Background tasks' page reads have an account of their own in the
+     * device rate budget (docs/design/io_qos.md M4), so they cannot crowd out
+     * foreground point reads at the device. Deliberately not derived from
+     * ReadOnly(): EvictFile and Prewarm are read-only but background.
      */
     bool IsBackground() const
     {

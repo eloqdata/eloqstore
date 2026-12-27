@@ -37,8 +37,8 @@ enum class StoreMode
 struct IoQosStats
 {
     // Device rate budget (M4). rate_ is the foreground class; bg_rate_ is
-    // background (background-task reads and all write-path IO), paced by
-    // its partitioned share.
+    // all write-path IO, paced by its partitioned share; bg_read_rate_ is
+    // the reads of background tasks, paced by what foreground leaves.
     struct Rate
     {
         uint64_t blocked_count_{0};   // acquisitions that had to wait
@@ -51,6 +51,7 @@ struct IoQosStats
     };
     Rate rate_;
     Rate bg_rate_;
+    Rate bg_read_rate_;
     // Single class-blind in-flight device-command window (max_inflight_io).
     uint32_t io_window_inflight_{0};
     uint32_t io_window_hwm_{0};

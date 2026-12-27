@@ -324,9 +324,10 @@ M2 class policy:
 - *Class policy: partitioned buckets.* The budget is split by class:
   foreground buckets refill at `(100 − rate_bg_ratio)` percent of the
   shard rate and are charged only by foreground reads; background buckets
-  refill at `rate_bg_ratio` percent and are charged by background reads
-  and all write-path IO. (`rate_bg_ratio` is a separate option from
-  `bg_read_ratio` because it governs writes too, not only reads.) A
+  refill at `rate_bg_ratio` percent and are charged by all write-path IO
+  (at first by background reads too, see "Background reads" below).
+  (`rate_bg_ratio` is a separate option from `bg_read_ratio` because it
+  governs writes, not reads.) A
   shared-balance variant — foreground draws freely, background capped at
   a sub-share — was implemented first and measured worse (2026-07-21):
   with writes charged at the device's true accounting granularity, one
@@ -427,17 +428,30 @@ uint32_t rate_limit_io_unit   = 4096; // write ops quantum: ceil(len/unit)
                                      // default on malformed/out-of-range
                                      // values). Coarsen only if the device
                                      // accounts in larger units.
-uint32_t rate_bg_ratio        = 25;  // background share of the rate, percent
-bool rate_limit_bg_reads      = true; // false: background reads are charged to
-                                     // the foreground share, for disks that
-                                     // only limit writes
+uint32_t rate_bg_ratio        = 25;  // share of writes in the rate, percent
 ```
 
-**Background reads.** Value-file GC reads its victims whole, to find the few
-entries that are still live: with `file_amplify_factor` 4 it reads about 20 bytes
-for each one it moves. With a small `rate_bg_ratio` those reads take the share the
-writes need, and GC falls behind. Where the disk only holds back because of
-writes, set `rate_limit_bg_reads` to false.
+**Background reads (2026-12-26).** Value-file GC reads its victims whole, to find
+the few entries that are still live: with `file_amplify_factor` 4 it reads about
+20 bytes for each one it moves. Neither class can pay for that. On the background
+share those reads take what the writes need, and with a small `rate_bg_ratio` GC
+falls behind. On the foreground share they put clients in debt: a 128 KB read
+costs 32 operations, 2.3 ms of the foreground share of a shard with 14,100
+operations per second, and point reads had a p99 of 5.6 ms with 0.18 ms of it in
+the disk.
+
+So the reads of all background tasks are a class of their own
+(`RateClass::BackgroundRead`) without a rate of its own:
+
+- The foreground's refill goes to the foreground bucket first. What does not fit,
+  because foreground reads used less than their share, goes to the background
+  read bucket. Before, that credit was lost.
+- Debt of a background read stays in its bucket. A foreground read never waits
+  for it, and the total stays within the configured rate.
+- While background reads wait or are in debt, they get at least a tenth
+  (`kBgReadMinPct`) of the foreground's refill. Otherwise foreground reads that
+  use their whole share would stop GC, and the files would grow without limit.
+- They do not borrow the writes' surplus, for the reason given above.
 
 **Calibration.** Measure the disk ceiling once with deep-queue fio (4 jobs ×
 QD64 exposes the enforced rate directly as the IOPS plateau; the latency

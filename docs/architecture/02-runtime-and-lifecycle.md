@@ -248,7 +248,7 @@ state:
   (`max_write_batch_pages` is deprecated and ignored.)
 - **IO QoS** (doc 07, `docs/design/io_qos.md` M4): `disk_rate_limit_iops`
   /`disk_rate_limit_mbps` (per-disk device rate limit, on by default,
-  divided across shards), `rate_bg_ratio` (background share of the rate —
+  divided across shards), `rate_bg_ratio` (the share of writes in the rate —
   the tail-predictability policy knob), `rate_limit_burst_ms`,
   `rate_limit_io_unit` (write ops quantum, minimum 4KB), and `max_inflight_io` (optional
   class-blind in-flight command window). The former count budgets

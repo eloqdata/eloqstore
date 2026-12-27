@@ -109,11 +109,13 @@ Scheduling primitives:
   recorded cost before waking it) is the only wake source, so waiter progress
   depends only on the shard loop running, never on another task completing.
   Background tasks (`KvTask::IsBackground()`: BatchWrite, BackgroundWrite,
-  EvictFile, Prewarm) draw from the background class share (`rate_bg_ratio`)
-  on a separate FIFO zone; foreground may borrow background's idle surplus but
+  EvictFile, Prewarm) write on the background class share (`rate_bg_ratio`) and
+  read on what foreground leaves of its share (at least a tenth of it), each on a
+  separate FIFO zone; foreground may borrow background's idle surplus but
   background never borrows foreground's, so foreground's share is a hard
-  guarantee. The optional `max_inflight_io` window is the only occupancy cap
-  that releases per CQE. See `docs/design/io_qos.md` (M4); the acquire order is
+  guarantee (nine tenths of it while background reads are waiting). The optional
+  `max_inflight_io` window is the only occupancy cap that releases per CQE. See
+  `docs/design/io_qos.md` (M4); the acquire order is
   FD/mutex → pools/buffers → rate budget → window → SQE, with no voluntary
   yield after admission. (The former `IoBudget` count budgets are retired.)
 

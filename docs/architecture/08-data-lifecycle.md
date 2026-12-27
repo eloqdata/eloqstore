@@ -80,13 +80,13 @@ runs at most `max_compact_concurrency` internally triggered rounds at a time
 being queued, so its writes go on (doc 04).
 
 All of these run as background tasks (`KvTask::IsBackground()`), so their
-data-page reads — compaction move batches in particular — and all their page
-writes are charged against the **background share** of the device rate budget
-(`rate_bg_ratio`, doc 07 / `docs/design/io_qos.md` M4) and cannot crowd out
-foreground reads at the device (their reads only with `rate_limit_bg_reads`, the
-default). A pure-write/compaction phase with no concurrent foreground reads
-therefore runs at `rate_bg_ratio` of the device rate by design (foreground does
-not lend to background).
+page writes are charged against the **background share** of the device rate
+budget (`rate_bg_ratio`, doc 07 / `docs/design/io_qos.md` M4). Their page reads —
+compaction move batches in particular — use what foreground reads leave of their
+share, and at least a tenth of it. Neither can crowd out foreground reads at the
+device. The writes of a pure-write/compaction phase therefore run at
+`rate_bg_ratio` of the device rate by design (foreground does not lend to
+writes).
 
 - **Compaction** (`Compact()`, append mode only): one `MakeCowRoot`; rewrite
   pass over under-utilized data files (live pages re-written to the tail,

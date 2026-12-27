@@ -54,11 +54,13 @@ Responsibilities:
   never deadlocks. There is **no completion-time release** — a rate budget
   meters issuance, so tokens are spent by sending and only time (refill)
   restores them. The budget is **partitioned by class**: foreground buckets
-  refill at `(100 − rate_bg_ratio)%`, background (background-task reads and all
-  write-path IO) at `rate_bg_ratio%`. With `rate_limit_bg_reads` off the reads
-  of background tasks are charged to the foreground's buckets instead
-  (`ReadsAsBackground`), for disks that only limit writes. Foreground may borrow
-  background's idle surplus (background never borrows); admission is
+  refill at `(100 − rate_bg_ratio)%`, background (all write-path IO) at
+  `rate_bg_ratio%`. Reads of background tasks (`RateClass::BackgroundRead`) have
+  buckets of their own, filled with what does not fit into the full foreground
+  buckets and with at least a tenth of the foreground's refill while they need
+  it (`RefillReads`); a large garbage collection read leaves its debt there, so
+  no client read waits for it. Foreground may borrow background's idle surplus
+  (the other classes never borrow); admission is
   peek-and-grant — the refill charges the FIFO head's recorded cost before
   waking it. Per-disk limits (`disk_rate_limit_iops`/`disk_rate_limit_mbps`, on
   by default) are divided across shards (`× store paths / num_threads`). A

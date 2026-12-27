@@ -56,6 +56,20 @@ public:
 };
 
 /**
+ * @brief Who pays for an IO in the RateBudget.
+ */
+enum class RateClass : uint8_t
+{
+    /** Reads of clients. */
+    Foreground = 0,
+    /** All write-path IO, fdatasync included. */
+    Background,
+    /** Reads of background tasks: garbage collection, compaction, batch
+     * writes, prewarm. */
+    BackgroundRead,
+};
+
+/**
  * @brief Per-shard device rate budget (docs/design/io_qos.md M4).
  *
  * Two token buckets — device operations and bytes — refilled lazily from
@@ -72,11 +86,10 @@ public:
  * The budget is PARTITIONED by class, not shared: foreground buckets
  * refill at (100 - rate_bg_ratio) percent of the rate and are charged
  * only by foreground IO; background buckets refill at rate_bg_ratio
- * percent and are charged by background IO (background reads and all
- * write-path IO). A shared balance was tried first and rejected: one
- * large background debit (a merged write charged at the device's
- * accounting granularity) drove the common balance negative and stalled
- * every foreground read behind the write's debt for ~0.5 ms per MB
+ * percent and are charged by all write-path IO. A shared balance was tried
+ * first and rejected: one large background debit (a merged write charged at
+ * the device's accounting granularity) drove the common balance negative and
+ * stalled every foreground read behind the write's debt for ~0.5 ms per MB
  * (measured 2026-07-21, storm p99 1.0 ms shared vs 0.4 ms partitioned).
  * Partitioning alone would waste idle-background headroom; ASYMMETRIC
  * borrowing repairs that: FOREGROUND ONLY may admit on background's
@@ -87,6 +100,16 @@ public:
  * worst one IO-cost below zero. Background never borrows — foreground's
  * share is a guarantee against background, and symmetric borrowing
  * measurably collapsed that guarantee (see CanAdmit).
+ *
+ * Reads of background tasks have buckets of their own, without a rate of
+ * their own: they get what foreground leaves of its share, that is, the
+ * refill that finds the foreground bucket full. One garbage collection read
+ * costs more than a whole foreground bucket holds; its debt stays in the
+ * background read buckets, so no foreground read waits for it, and the total
+ * stays within the rate. While background reads wait or are in debt they get
+ * at least kBgReadMinPct percent of the foreground's refill, so that a
+ * foreground that uses its whole share cannot stop garbage collection.
+ *
  * There is deliberately no Release(): a rate budget meters issuance per
  * second, not occupancy. A token is consumed by sending the IO, and how
  * fast the device completes it is irrelevant — refunding on completion
@@ -115,8 +138,31 @@ public:
         return fg_ops_rate_ != 0 || fg_bytes_rate_ != 0 || bg_ops_rate_ != 0 ||
                bg_bytes_rate_ != 0;
     }
-    void Acquire(uint32_t ops, uint64_t bytes, bool background);
+    void Acquire(uint32_t ops, uint64_t bytes, RateClass io_class);
     void RefillAndWake(uint64_t now_us);
+
+    /**
+     * @brief Admission test with asymmetric borrow-when-idle.
+     *
+     * A class is admissible on its own positive balances; foreground
+     * additionally on background's — while background has NO waiters (the
+     * instant its demand appears, lending stops) and a positive balance
+     * (surplus is lent, debt is never transferred). The borrow debit
+     * lands on background's buckets, so its refill repays the loan and it
+     * restarts at worst one IO-cost below zero. The other classes never
+     * borrow.
+     *
+     * @param io_class The class requesting admission.
+     * @return True if an acquisition of this class may proceed now.
+     */
+    bool CanAdmit(RateClass io_class) const;
+
+    /**
+     * Percentage of the foreground's refill that background reads get while
+     * they need it, whatever foreground uses.
+     */
+    static constexpr uint32_t kBgReadMinPct = 10;
+
     IoQosStats::Rate Stats() const
     {
         return {blocked_count_.load(std::memory_order_relaxed),
@@ -133,6 +179,15 @@ public:
                 bg_admitted_bytes_.load(std::memory_order_relaxed),
                 bg_borrowed_ops_.load(std::memory_order_relaxed)};
     }
+    /** @brief The counters of the reads of background tasks. */
+    IoQosStats::Rate BgReadStats() const
+    {
+        return {bg_read_blocked_count_.load(std::memory_order_relaxed),
+                bg_read_blocked_us_.load(std::memory_order_relaxed),
+                bg_read_admitted_ops_.load(std::memory_order_relaxed),
+                bg_read_admitted_bytes_.load(std::memory_order_relaxed),
+                0};
+    }
 
 private:
     static constexpr int64_t kScale = 1'000'000;
@@ -140,27 +195,32 @@ private:
     /**
      * @brief Whether the class's own balances are all positive.
      */
-    bool Positive(bool background) const;
+    bool Positive(RateClass io_class) const;
     /**
-     * @brief Admission test with asymmetric borrow-when-idle.
+     * @brief Splits a refill of the foreground's share between the
+     * foreground bucket and the background read bucket of one dimension.
      *
-     * A class is admissible on its own positive balances; foreground
-     * additionally on background's — while background has NO waiters (the
-     * instant its demand appears, lending stops) and a positive balance
-     * (surplus is lent, debt is never transferred). The borrow debit
-     * lands on background's buckets, so its refill repays the loan and it
-     * restarts at worst one IO-cost below zero. Background never borrows.
-     *
-     * @param background The class requesting admission.
-     * @return True if an acquisition of this class may proceed now.
+     * @param[in,out] fg_bal Balance of the foreground bucket; filled first.
+     * @param[in,out] bg_read_bal Balance of the background read bucket; gets
+     * what does not fit into the foreground's, and at least kBgReadMinPct
+     * percent of the refill while it needs it.
+     * @param rate The foreground's rate of the dimension; 0 if disabled.
+     * @param elapsed_us The time to refill for.
      */
-    bool CanAdmit(bool background) const;
+    void RefillReads(int64_t &fg_bal,
+                     int64_t &bg_read_bal,
+                     uint64_t rate,
+                     uint64_t elapsed_us);
+    /**
+     * @brief The waiting tasks of a class.
+     */
+    WaitingZone &Zone(RateClass io_class);
     /**
      * @brief Charge @p ops / @p bytes to the granting balances (own, or
      * the lender's when borrowing) and update the class's counters. Debt
      * semantics: balances may go negative.
      */
-    void Charge(uint32_t ops, uint64_t bytes, bool background);
+    void Charge(uint32_t ops, uint64_t bytes, RateClass io_class);
     /**
      * @brief Peek-and-grant admission for the class's FIFO: while the
      * class is admissible, charge the head waiter's recorded cost
@@ -169,7 +229,7 @@ private:
      * does nothing — this is the only waker of the rate zones, so a wake
      * means the charge already happened.
      */
-    void GrantWaiters(bool background);
+    void GrantWaiters(RateClass io_class);
 
     // Per-class token rates per second; 0 disables that bucket.
     uint64_t fg_ops_rate_{0};
@@ -183,6 +243,9 @@ private:
     int64_t fg_bytes_bal_{0};
     int64_t bg_ops_bal_{0};
     int64_t bg_bytes_bal_{0};
+    // Refilled from the foreground's rates, see RefillReads.
+    int64_t bg_read_ops_bal_{0};
+    int64_t bg_read_bytes_bal_{0};
     // Observability only; admission reads nothing but rates and balances.
     // Atomic (relaxed) because IoQosStats is sampled from other threads
     // while the shard runs (see the concurrent-sampling test); the shard
@@ -195,11 +258,16 @@ private:
     std::atomic<uint64_t> bg_blocked_us_{0};
     std::atomic<uint64_t> bg_admitted_ops_{0};
     std::atomic<uint64_t> bg_admitted_bytes_{0};
+    std::atomic<uint64_t> bg_read_blocked_count_{0};
+    std::atomic<uint64_t> bg_read_blocked_us_{0};
+    std::atomic<uint64_t> bg_read_admitted_ops_{0};
+    std::atomic<uint64_t> bg_read_admitted_bytes_{0};
     // Ops admitted from the other class's surplus (borrow-when-idle).
     std::atomic<uint64_t> borrowed_ops_{0};
     std::atomic<uint64_t> bg_borrowed_ops_{0};
-    WaitingZone waiting_;     // foreground waiters
-    WaitingZone bg_waiting_;  // background waiters
+    WaitingZone waiting_;          // foreground waiters
+    WaitingZone bg_waiting_;       // background waiters
+    WaitingZone bg_read_waiting_;  // background read waiters
 };
 
 using ManifestFilePtr = std::unique_ptr<ManifestFile>;
@@ -1695,6 +1763,7 @@ public:
         stats.fdatasync_us_ = fdatasync_us_.load(std::memory_order_relaxed);
         stats.rate_ = rate_budget_.Stats();
         stats.bg_rate_ = rate_budget_.BgStats();
+        stats.bg_read_rate_ = rate_budget_.BgReadStats();
         stats.io_window_inflight_ =
             io_window_inflight_.load(std::memory_order_relaxed);
         stats.io_window_hwm_ = io_window_hwm_.load(std::memory_order_relaxed);
@@ -1704,14 +1773,26 @@ public:
     }
 
     /**
-     * @brief Whether a page read is charged to the background share of the
-     * rate budget (KvOptions::rate_limit_bg_reads).
+     * @brief The class of the rate budget that pays for a task's reads.
      * @param task The task that reads.
-     * @return true for the background share, false for the foreground's.
+     * @return BackgroundRead for a background task, otherwise Foreground.
      */
-    bool ReadsAsBackground(const KvTask *task) const
+    static RateClass ReadClass(const KvTask *task)
     {
-        return options_->rate_limit_bg_reads && task->IsBackground();
+        return task->IsBackground() ? RateClass::BackgroundRead
+                                    : RateClass::Foreground;
+    }
+
+    /**
+     * @brief The class of the rate budget that pays for a task's writes and
+     * fdatasyncs.
+     * @param task The task that writes.
+     * @return Background for a background task, otherwise Foreground.
+     */
+    static RateClass WriteClass(const KvTask *task)
+    {
+        return task->IsBackground() ? RateClass::Background
+                                    : RateClass::Foreground;
     }
 
     /**

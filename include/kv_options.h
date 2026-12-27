@@ -94,7 +94,7 @@ struct KvOptions
     /**
      * @brief DEPRECATED — no effect. Formerly the background share of
      * max_inflight_read (M2). Class policy lives in the rate budget's
-     * rate_bg_ratio, which covers background reads and all writes.
+     * rate_bg_ratio.
      * Parsed with a warning for compatibility; scheduled for removal one
      * release after deprecation.
      */
@@ -151,22 +151,13 @@ struct KvOptions
     uint32_t rate_limit_io_unit = 4 * KB;
     /**
      * @brief Background share of the device rate budget, percent (M4).
-     * The rate budget is partitioned: background IO (background-task
-     * reads and all write-path IO) refills at this share, foreground
-     * reads at the remainder; covers writes as well, not only reads
-     * (unlike the retired count-era bg_read_ratio). Clamped to [1, 99].
+     * The rate budget is partitioned: all write-path IO refills at this
+     * share, foreground reads at the remainder. The page reads of background
+     * tasks (compaction, garbage collection, batch writes) get what
+     * foreground reads leave of theirs, and at least a tenth of it, so the
+     * share is a limit for writes alone. Clamped to [1, 99].
      */
     uint32_t rate_bg_ratio = 25;
-    /**
-     * @brief Whether the page reads of background tasks (compaction, garbage
-     * collection, batch writes) count against the background share.
-     *
-     * Turn it off for disks that hold back requests because of what is
-     * written, not because of what is read: rate_bg_ratio then is a limit for
-     * writes alone, and background reads share the foreground's part of the
-     * rate with the reads of clients.
-     */
-    bool rate_limit_bg_reads = true;
     /**
      * @brief Single class-blind cap on in-flight device commands per shard
      * (M4 companion). 0 = off. Smooths the rate bucket's burst release

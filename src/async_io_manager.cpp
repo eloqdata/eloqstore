@@ -296,24 +296,43 @@ void RateBudget::SetRates(uint64_t ops_per_sec,
     burst_us_ = uint64_t{std::max<uint32_t>(burst_ms, 1)} * 1000;
 }
 
-bool RateBudget::Positive(bool background) const
+bool RateBudget::Positive(RateClass io_class) const
 {
-    if (background)
+    if (io_class == RateClass::Background)
     {
         return (bg_ops_rate_ == 0 || bg_ops_bal_ > 0) &&
                (bg_bytes_rate_ == 0 || bg_bytes_bal_ > 0);
+    }
+    if (io_class == RateClass::BackgroundRead)
+    {
+        return (fg_ops_rate_ == 0 || bg_read_ops_bal_ > 0) &&
+               (fg_bytes_rate_ == 0 || bg_read_bytes_bal_ > 0);
     }
     return (fg_ops_rate_ == 0 || fg_ops_bal_ > 0) &&
            (fg_bytes_rate_ == 0 || fg_bytes_bal_ > 0);
 }
 
-bool RateBudget::CanAdmit(bool background) const
+WaitingZone &RateBudget::Zone(RateClass io_class)
 {
-    if (Positive(background))
+    switch (io_class)
+    {
+    case RateClass::Background:
+        return bg_waiting_;
+    case RateClass::BackgroundRead:
+        return bg_read_waiting_;
+    case RateClass::Foreground:
+        break;
+    }
+    return waiting_;
+}
+
+bool RateBudget::CanAdmit(RateClass io_class) const
+{
+    if (Positive(io_class))
     {
         return true;
     }
-    if (background)
+    if (io_class != RateClass::Foreground)
     {
         // Background never borrows. Symmetric borrowing was tried and
         // reverted (2026-07-22): a closed-loop foreground's waiting zone
@@ -331,7 +350,7 @@ bool RateBudget::CanAdmit(bool background) const
     // lent, never debt — background restarts at worst one IO-cost below
     // zero when its demand returns. Lending in this direction can only
     // reduce device contention for the class the tail contract protects.
-    return bg_waiting_.Empty() && Positive(true);
+    return bg_waiting_.Empty() && Positive(RateClass::Background);
 }
 
 void IouringMgr::AcquireIoWindow(uint32_t cost)
@@ -376,23 +395,38 @@ void IouringMgr::ReleaseIoWindow(uint32_t cost)
     io_window_waiting_.WakeN(cost);
 }
 
-void RateBudget::Charge(uint32_t ops, uint64_t bytes, bool background)
+void RateBudget::Charge(uint32_t ops, uint64_t bytes, RateClass io_class)
 {
     // Debt semantics: subtract the full cost, letting the balance go
-    // negative. Callers guarantee CanAdmit(background) held at the moment
+    // negative. Callers guarantee CanAdmit(io_class) held at the moment
     // of the charge. A balance is debited ONLY when its dimension is
     // enabled (rate != 0): a disabled dimension is never refilled and
     // never consulted by Positive(), so debiting it would drive it
     // monotonically negative to int64 overflow on a long-lived shard.
     const int64_t ops_cost = int64_t{ops} * kScale;
     const int64_t bytes_cost = static_cast<int64_t>(bytes) * kScale;
-    if (background)
+    if (io_class == RateClass::BackgroundRead)
+    {
+        assert(Positive(io_class));
+        if (fg_ops_rate_ != 0)
+        {
+            bg_read_ops_bal_ -= ops_cost;
+        }
+        if (fg_bytes_rate_ != 0)
+        {
+            bg_read_bytes_bal_ -= bytes_cost;
+        }
+        bg_read_admitted_ops_.fetch_add(ops, std::memory_order_relaxed);
+        bg_read_admitted_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        return;
+    }
+    if (io_class == RateClass::Background)
     {
         // Background admits only on its own positive balances (CanAdmit
         // never lets it borrow), so a background charge always debits the
         // background buckets — the foreground debit is unreachable by
         // construction, not by luck.
-        assert(Positive(true));
+        assert(Positive(io_class));
         if (bg_ops_rate_ != 0)
         {
             bg_ops_bal_ -= ops_cost;
@@ -408,7 +442,7 @@ void RateBudget::Charge(uint32_t ops, uint64_t bytes, bool background)
     // Foreground: exhausted own balances mean this admission was granted
     // from background's idle surplus (CanAdmit's borrow arm) — the debit
     // lands on the lender so its refill repays the loan.
-    const bool borrowed = !Positive(false);
+    const bool borrowed = !Positive(RateClass::Foreground);
     if (borrowed)
     {
         if (bg_ops_rate_ != 0)
@@ -439,17 +473,17 @@ void RateBudget::Charge(uint32_t ops, uint64_t bytes, bool background)
     }
 }
 
-void RateBudget::Acquire(uint32_t ops, uint64_t bytes, bool background)
+void RateBudget::Acquire(uint32_t ops, uint64_t bytes, RateClass io_class)
 {
     if (!Enabled())
     {
         return;
     }
-    WaitingZone &zone = background ? bg_waiting_ : waiting_;
-    if (zone.Empty() && CanAdmit(background))
+    WaitingZone &zone = Zone(io_class);
+    if (zone.Empty() && CanAdmit(io_class))
     {
         // Fast path: no queue and an admissible balance — charge inline.
-        Charge(ops, bytes, background);
+        Charge(ops, bytes, io_class);
         return;
     }
     // Queue behind existing waiters of the class (FIFO within class) with
@@ -463,13 +497,46 @@ void RateBudget::Acquire(uint32_t ops, uint64_t bytes, bool background)
     KvTask *task = ThdTask();
     task->rate_wait_ops_ = ops;
     task->rate_wait_bytes_ = bytes;
+    std::atomic<uint64_t> *count = &blocked_count_;
+    std::atomic<uint64_t> *waited_us = &blocked_us_;
+    if (io_class == RateClass::Background)
+    {
+        count = &bg_blocked_count_;
+        waited_us = &bg_blocked_us_;
+    }
+    else if (io_class == RateClass::BackgroundRead)
+    {
+        count = &bg_read_blocked_count_;
+        waited_us = &bg_read_blocked_us_;
+    }
     const uint64_t start_us = shard->ReadTimeMicroseconds();
-    (background ? bg_blocked_count_ : blocked_count_)
-        .fetch_add(1, std::memory_order_relaxed);
+    count->fetch_add(1, std::memory_order_relaxed);
     zone.Wait(task);
-    (background ? bg_blocked_us_ : blocked_us_)
-        .fetch_add(shard->DurationMicroseconds(start_us),
-                   std::memory_order_relaxed);
+    waited_us->fetch_add(shard->DurationMicroseconds(start_us),
+                         std::memory_order_relaxed);
+}
+
+void RateBudget::RefillReads(int64_t &fg_bal,
+                             int64_t &bg_read_bal,
+                             uint64_t rate,
+                             uint64_t elapsed_us)
+{
+    if (rate == 0)
+    {
+        return;
+    }
+    const int64_t cap = static_cast<int64_t>(rate * burst_us_);
+    const int64_t credit = static_cast<int64_t>(rate * elapsed_us);
+    const bool needed = !bg_read_waiting_.Empty() || bg_read_bal <= 0;
+    const int64_t guaranteed = needed ? credit * kBgReadMinPct / 100 : 0;
+    fg_bal += credit - guaranteed;
+    bg_read_bal += guaranteed;
+    if (fg_bal > cap)
+    {
+        bg_read_bal += fg_bal - cap;
+        fg_bal = cap;
+    }
+    bg_read_bal = std::min(bg_read_bal, cap);
 }
 
 void RateBudget::RefillAndWake(uint64_t now_us)
@@ -497,18 +564,19 @@ void RateBudget::RefillAndWake(uint64_t now_us)
         const int64_t cap = static_cast<int64_t>(rate * burst_us_);
         bal = std::min(bal + static_cast<int64_t>(rate * elapsed), cap);
     };
-    refill(fg_ops_bal_, fg_ops_rate_);
-    refill(fg_bytes_bal_, fg_bytes_rate_);
+    RefillReads(fg_ops_bal_, bg_read_ops_bal_, fg_ops_rate_, elapsed);
+    RefillReads(fg_bytes_bal_, bg_read_bytes_bal_, fg_bytes_rate_, elapsed);
     refill(bg_ops_bal_, bg_ops_rate_);
     refill(bg_bytes_bal_, bg_bytes_rate_);
     // The classes have disjoint buckets, so grant each independently; the
     // admission test includes the borrow path, so a foreground waiter
     // whose lender just became idle-and-positive is granted too.
-    GrantWaiters(false);
-    GrantWaiters(true);
+    GrantWaiters(RateClass::Foreground);
+    GrantWaiters(RateClass::Background);
+    GrantWaiters(RateClass::BackgroundRead);
 }
 
-void RateBudget::GrantWaiters(bool background)
+void RateBudget::GrantWaiters(RateClass io_class)
 {
     // Peek-and-grant: charge the FIFO head's recorded cost on its behalf,
     // mark it granted, then wake it — exact wake counts with
@@ -516,11 +584,11 @@ void RateBudget::GrantWaiters(bool background)
     // rule is preserved verbatim: each charge may drive the balance
     // negative, and the loop stops exactly where serialized admission
     // would.
-    WaitingZone &zone = background ? bg_waiting_ : waiting_;
-    while (!zone.Empty() && CanAdmit(background))
+    WaitingZone &zone = Zone(io_class);
+    while (!zone.Empty() && CanAdmit(io_class))
     {
         KvTask *head = zone.Head();
-        Charge(head->rate_wait_ops_, head->rate_wait_bytes_, background);
+        Charge(head->rate_wait_ops_, head->rate_wait_bytes_, io_class);
         zone.WakeOne();
     }
 }
@@ -1142,7 +1210,7 @@ std::pair<Page, KvError> IouringMgr::ReadPage(const TableIdent &tbl_id,
             // coroutine waits with independent wake sources (time vs CQE),
             // so ordering cannot deadlock.
             rate_budget_.Acquire(
-                1, options_->data_page_size, ReadsAsBackground(ThdTask()));
+                1, options_->data_page_size, ReadClass(ThdTask()));
             AcquireIoWindow(1);
             const uint64_t t_sqe =
                 io_stats_enabled_ ? shard->ReadTimeMicroseconds() : 0;
@@ -1291,7 +1359,7 @@ KvError IouringMgr::ReadPages(const TableIdent &tbl_id,
         // complete, so a batch larger than the (sub-)budget cannot deadlock.
         // Rate budget (M4) first, same per-page granularity.
         rate_budget_.Acquire(
-            1, options_->data_page_size, ReadsAsBackground(req->task_));
+            1, options_->data_page_size, ReadClass(req->task_));
         AcquireIoWindow(1);
         auto [fd, registered] = req->fd_ref_.FdPair();
         io_uring_sqe *sqe = GetSQE(UserDataType::BaseReqPageRead, req);
@@ -1443,8 +1511,7 @@ KvError IouringMgr::WriteValuePage(const TableIdent &tbl_id,
 void IouringMgr::AdmitRangeRead(RangeReadReq &req, size_t bytes)
 {
     // The rate budget first, then the window, as for a page read.
-    rate_budget_.Acquire(
-        WriteRateOps(bytes), bytes, ReadsAsBackground(req.task_));
+    rate_budget_.Acquire(WriteRateOps(bytes), bytes, ReadClass(req.task_));
     req.window_cost_ = DeviceCmdCost(bytes);
     AcquireIoWindow(req.window_cost_);
 }
@@ -1755,7 +1822,7 @@ KvError IouringMgr::WritePageTo(const TableIdent &tbl_id,
     // write are charged on one consistent scale.
     rate_budget_.Acquire(WriteRateOps(options_->data_page_size),
                          options_->data_page_size,
-                         ThdTask()->IsBackground());
+                         WriteClass(ThdTask()));
     AcquireIoWindow(1);
     io_uring_sqe *sqe = GetSQE(UserDataType::WriteReq, req);
     if (registered)
@@ -2076,7 +2143,7 @@ KvError IouringMgr::SubmitMergedWrite(const TableIdent &tbl_id,
     // WritePage uses), charged against the configured write quantum; the
     // bytes bucket is charged the full length. Debt admission means this
     // single large acquisition never deadlocks against the bucket size.
-    rate_budget_.Acquire(WriteRateOps(bytes), bytes, ThdTask()->IsBackground());
+    rate_budget_.Acquire(WriteRateOps(bytes), bytes, WriteClass(ThdTask()));
     AcquireIoWindow(DeviceCmdCost(bytes));
     io_uring_sqe *sqe = GetSQE(UserDataType::MergedWriteReq, req);
     auto [fd, registered] = req->fd_ref_.FdPair();
@@ -3305,7 +3372,7 @@ KvError IouringMgr::FdatasyncFiles(const TableIdent &tbl_id,
     // Rate budget (M4): one device op per fsync, no bytes. Other metadata
     // ops (open, statx, rename, ...) stay exempt, matching M1.
     rate_budget_.Acquire(
-        static_cast<uint32_t>(fds.size()), 0, ThdTask()->IsBackground());
+        static_cast<uint32_t>(fds.size()), 0, WriteClass(ThdTask()));
     // Instrumented for IO QoS evaluation (io_qos.md): fsync stalls are a
     // distinct interference channel from page-IO queueing.
     const uint64_t fsync_start_us = shard->ReadTimeMicroseconds();

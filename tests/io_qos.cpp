@@ -14,6 +14,7 @@
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <chrono>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -219,8 +220,8 @@ TEST_CASE("rate budget: charges device IO and completes under a tiny rate",
 
     eloqstore::IoQosStats stats = ShardStats(store);
     // The budget is partitioned per class: rate_ meters foreground reads,
-    // bg_rate_ meters background IO (background reads and all write-path
-    // IO). Both classes did device IO here, so both must show charges.
+    // bg_rate_ meters all write-path IO. Both classes did device IO here, so
+    // both must show charges.
     REQUIRE(stats.rate_.admitted_ops_ > 0);
     REQUIRE(stats.rate_.admitted_bytes_ > 0);
     REQUIRE(stats.bg_rate_.admitted_ops_ > 0);
@@ -738,13 +739,11 @@ TEST_CASE("ready queues: reads that background work wakes end in its round",
     REQUIRE(rounds == std::set<uint64_t>{clean_up_round});
 }
 
-TEST_CASE("rate budget: background reads count as chosen", "[io_qos]")
+TEST_CASE("rate budget: background reads have an account of their own",
+          "[io_qos]")
 {
-    const bool limit_reads = GENERATE(true, false);
-    INFO("rate_limit_bg_reads " << limit_reads);
     eloqstore::KvOptions opts = SeparatedOpts();
     opts.disk_rate_limit_iops = 275'000;
-    opts.rate_limit_bg_reads = limit_reads;
     opts.value_pages_per_file_shift = 8;
     eloqstore::EloqStore *store = InitStore(opts);
     MapVerifier verify(test_tbl_id, store, false);
@@ -753,6 +752,7 @@ TEST_CASE("rate budget: background reads count as chosen", "[io_qos]")
     // Every value file ends up about 70 percent garbage, and is collected.
     verify.Upsert(0, 4000);
     verify.WriteRnd(0, 4000, 0, 70);
+    const eloqstore::IoQosStats before = ShardStats(store);
     eloqstore::CompactRequest compact;
     compact.SetTableId(test_tbl_id);
     store->ExecSync(&compact);
@@ -764,17 +764,127 @@ TEST_CASE("rate budget: background reads count as chosen", "[io_qos]")
         store->GetKvSeparationStats()
             [eloqstore::KvSeparationStats::kValueGcBytesRead];
     REQUIRE(collected > 1'000'000);
-    if (limit_reads)
-    {
-        REQUIRE(stats.rate_.admitted_bytes_ == 0);
-        REQUIRE(stats.bg_rate_.admitted_bytes_ > collected);
-    }
-    else
-    {
-        REQUIRE(stats.rate_.admitted_bytes_ >= collected);
-    }
-    // What is written always counts against the background share.
+    REQUIRE(stats.rate_.admitted_bytes_ == 0);
+    REQUIRE(stats.bg_read_rate_.admitted_bytes_ >= collected);
+    // What is written counts against the background share, what is read does
+    // not: the compaction moves less than half of what it reads.
     REQUIRE(stats.bg_rate_.admitted_bytes_ > 8'000'000);
+    REQUIRE(stats.bg_rate_.admitted_bytes_ - before.bg_rate_.admitted_bytes_ <
+            collected);
+    verify.Validate();
+}
+
+TEST_CASE("rate budget: a background read's debt is not the clients'",
+          "[io_qos]")
+{
+    using eloqstore::RateBudget;
+    using eloqstore::RateClass;
+    // 1000 operations per second for the clients, 1000 for writes; a bucket
+    // holds 10 operations.
+    const bool by_bytes = GENERATE(false, true);
+    INFO("by bytes " << by_bytes);
+    constexpr uint64_t kPage = 4096;
+    RateBudget budget;
+    budget.SetRates(by_bytes ? 0 : 2000, by_bytes ? 2000 * kPage : 0, 10, 50);
+    auto charge = [&](uint32_t ops, RateClass io_class)
+    {
+        REQUIRE(budget.CanAdmit(io_class));
+        budget.Acquire(ops, ops * kPage, io_class);
+    };
+    uint64_t now = 1'000'000;
+    auto pass = [&](uint64_t ms)
+    {
+        for (uint64_t i = 0; i < ms; ++i)
+        {
+            now += 1000;
+            budget.RefillAndWake(now);
+        }
+    };
+    // The first bucket goes to the clients but for the guaranteed tenth.
+    budget.RefillAndWake(now);
+    pass(20);
+
+    // Writes in debt lend nothing: from here on clients have their own share.
+    charge(1000, RateClass::Background);
+    charge(40, RateClass::BackgroundRead);
+    REQUIRE(!budget.CanAdmit(RateClass::BackgroundRead));
+    for (int i = 0; i < 10; ++i)
+    {
+        charge(1, RateClass::Foreground);
+    }
+    REQUIRE(!budget.CanAdmit(RateClass::Foreground));
+
+    SECTION("clients that use their whole share leave a tenth")
+    {
+        // 9 operations in 10 ms, all used.
+        for (int round = 0; round < 29; ++round)
+        {
+            pass(10);
+            charge(9, RateClass::Foreground);
+            REQUIRE(!budget.CanAdmit(RateClass::Foreground));
+            REQUIRE(!budget.CanAdmit(RateClass::BackgroundRead));
+        }
+        // The debt of 30 operations is paid after 300 ms.
+        pass(11);
+        REQUIRE(budget.CanAdmit(RateClass::BackgroundRead));
+    }
+    SECTION("idle clients leave everything once their bucket is full")
+    {
+        // 11 ms fill the clients' bucket, 1 of the 30 operations is paid.
+        pass(11);
+        REQUIRE(!budget.CanAdmit(RateClass::BackgroundRead));
+        pass(27);
+        REQUIRE(!budget.CanAdmit(RateClass::BackgroundRead));
+        pass(3);
+        REQUIRE(budget.CanAdmit(RateClass::BackgroundRead));
+    }
+    REQUIRE(budget.BgReadStats().admitted_ops_ == 40);
+    REQUIRE(budget.BgReadStats().blocked_count_ == 0);
+}
+
+TEST_CASE("rate budget: clients do not wait for garbage collection",
+          "[io_qos]")
+{
+    // The collection reads whole value files at a rate that makes it wait all
+    // the time. A client that reads less than its share must not wait at all.
+    eloqstore::KvOptions opts = SeparatedOpts();
+    opts.disk_rate_limit_iops = 4000;
+    opts.rate_bg_ratio = 50;
+    opts.rate_limit_burst_ms = 10;
+    opts.value_pages_per_file_shift = 8;
+    eloqstore::EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store, false);
+    verify.SetAutoClean(false);
+    verify.SetValueSize(2000);
+    verify.Upsert(0, 2000);
+    verify.WriteRnd(0, 2000, 0, 70);
+    // Key pages in memory: a read then needs one page of a value file.
+    const std::string key = test_util::Key(1000, kKeyLen);
+    eloqstore::ReadRequest read;
+    read.SetArgs(test_tbl_id, key);
+    store->ExecSync(&read);
+    const eloqstore::IoQosStats before = ShardStats(store);
+
+    eloqstore::CompactRequest compact;
+    compact.SetTableId(test_tbl_id);
+    std::atomic<bool> done{false};
+    REQUIRE(store->ExecAsyn(
+        &compact, 0, [&done](eloqstore::KvRequest *) { done = true; }));
+    uint64_t reads = 0;
+    while (!done)
+    {
+        read.SetArgs(test_tbl_id, key);
+        store->ExecSync(&read);
+        REQUIRE(read.Error() == eloqstore::KvError::NoError);
+        ++reads;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const eloqstore::IoQosStats after = ShardStats(store);
+    REQUIRE(compact.Error() == eloqstore::KvError::NoError);
+    REQUIRE(reads > 10);
+    REQUIRE(after.rate_.blocked_count_ == before.rate_.blocked_count_);
+    REQUIRE(after.bg_read_rate_.blocked_count_ >
+            before.bg_read_rate_.blocked_count_ + 10);
     verify.Validate();
 }
 
