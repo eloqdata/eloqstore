@@ -271,8 +271,9 @@ even when empty.
 
 ## Key log
 
-With `KvOptions::key_log` (default off) a commit does not write the key and
-index pages it changed. It writes the changed entries to a small file, a part of
+With `KvOptions::key_log` (default off; the data store service turns it on
+together with `kv_separation`) a commit does not write the key and index pages
+it changed. It writes the changed entries to a small file, a part of
 the partition's key log, and the pages stay in the cache. The design and its
 reasons are in `docs/design/key_log.md`. The option is not permanent: without it
 the next commit writes the pages and drops the log.

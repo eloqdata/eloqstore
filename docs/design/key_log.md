@@ -235,5 +235,5 @@ read does not queue behind background work.
 | Cloud mode: upload before the manifest, download on open, cloud GC | done: `tests/key_log.cpp`; `tests/cloud.cpp` and `tests/cloud_takeover.cpp` with `ELOQ_TEST_KEY_LOG` set |
 | Standby with pushed copies | done: `tests/checkpoint_push.cpp`, also with `ELOQ_TEST_KEY_LOG` set |
 | Standby: applying only the parts that were added | not started |
-| Options of the data store service (`eloq_store_key_log`, `eloq_store_key_log_limit`) | done |
+| Options of the data store service (`eloq_store_key_log`, `eloq_store_key_log_limit`) | done; there the log is on by default for stores with `eloq_store_kv_separation` (decided 2026-12-27), while `KvOptions::key_log` stays off by default |
 | Metrics (doc 11, "Metrics") | done |
