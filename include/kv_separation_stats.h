@@ -145,7 +145,7 @@ struct KvSeparationStats
         kValueGcVictims,
         /**
          * Rounds that ended before their last victim, for a waiting write or
-         * a waiting partition.
+         * a waiting partition, or at KvOptions::max_compact_value_files.
          */
         kValueGcRoundsEndedEarly,
         /**

@@ -1166,7 +1166,9 @@ so far for the active tail.
   first, unless somebody is waiting once the partition is back under the
   trigger threshold: a write for this partition, or another partition for a
   round. Then it ends with the victims done so far. Either way it writes each
-  key page at most once per round. There is no other per-round budget.
+  key page at most once per round. With the key log, which spares it these
+  writes, a round of the store's own collects at most `max_compact_value_files`
+  files and then asks for the partition's next one. Decided 2026-12-27.
 
 One round:
 
@@ -1475,6 +1477,7 @@ without an error. See
 | `direct_io_buffer_pool_size` (existing) | In cloud mode a write task of a separated partition holds two cloud buffers, and a reserve is kept for downloads (a quarter of the pool, between one and four buffers). The pool has to be about twice the wanted write concurrency plus the reserve; 32 is the suggested value with 8 MiB files. It must be at least 3, or 0 for no limit. Its memory per shard is the buffer count times the larger of the two file sizes. |
 | `pages_per_file_shift` (existing) | Size of data files only. In a separated partition they hold the index and key pages. The default stays 1 GiB: stores created with it depend on it. |
 | `max_compact_concurrency` (new, default 1) | Compaction rounds one shard runs at a time, both layouts; 0 = no limit. See [Data-page GC](#data-page-gc). Decided 2026-12-23. |
+| `max_compact_value_files` (new, default 16) | Value files one round collects, for the rounds the store starts itself and only with `key_log`; 0 = no limit. See [Data-page GC](#data-page-gc). Decided 2026-12-27. |
 | `value_pages_per_file_shift` (new, permanent; ini key `value_file_size`) | Size of value files: 8 MiB by default (shift 11 with 4 KiB pages). The value file is the GC unit and, in cloud mode, the upload unit, so it is small; a larger value means fewer files per partition and longer GC rounds. Decided 2026-12-23. |
 
 - The layout is fixed when a partition is created and recorded in its

@@ -136,7 +136,7 @@ void BackgroundWrite::HeapSortFpIdsWithYield(
     }
 }
 
-KvError BackgroundWrite::Compact(bool write_back)
+KvError BackgroundWrite::Compact(bool write_back, uint32_t max_value_files)
 {
     const KvOptions *opts = Options();
 
@@ -178,11 +178,12 @@ KvError BackgroundWrite::Compact(bool write_back)
     // installs an AppendAllocator, so segment compaction runs whenever the
     // segment mapping exceeds its amplification threshold, regardless of the
     // data-page mode.
+    bool more_value_files = false;
     if (cow_meta_.data_stream_ != nullptr)
     {
         // Separated layout: data-page GC first. It rewrites key pages and so
         // leaves garbage in the data files, which the pass below collects.
-        err = DoCompactValueFiles();
+        err = DoCompactValueFiles(max_value_files, more_value_files);
         CHECK_KV_ERR(err);
         // That pass copies pages, from the cache or from the data file. A key
         // page data-page GC just rewrote is in neither until its write has
@@ -221,6 +222,10 @@ KvError BackgroundWrite::Compact(bool write_back)
             shard->KvSepCounters().Add(
                 KvSeparationStats::kFileGcPassesCompaction);
             RunFileGc();
+            if (more_value_files)
+            {
+                shard->WaitForNextCompact(tbl_ident_);
+            }
             LOG(INFO) << "finish compaction on " << tbl_ident_;
             return KvError::NoError;
         }
@@ -246,6 +251,10 @@ KvError BackgroundWrite::Compact(bool write_back)
     moving_cached.Finish();
     shard->KvSepCounters().Add(KvSeparationStats::kFileGcPassesCompaction);
     RunFileGc();
+    if (more_value_files)
+    {
+        shard->WaitForNextCompact(tbl_ident_);
+    }
     LOG(INFO) << "finish compaction on " << tbl_ident_;
     return KvError::NoError;
 }
@@ -732,8 +741,10 @@ KvError BackgroundWrite::RelocateOverflowValue(
     return KvError::NoError;
 }
 
-KvError BackgroundWrite::DoCompactValueFiles()
+KvError BackgroundWrite::DoCompactValueFiles(uint32_t max_files,
+                                             bool &more_files)
 {
+    more_files = false;
     DataStream *stream = cow_meta_.data_stream_.get();
     const KvOptions *opts = Options();
     ClearRelocations();
@@ -754,14 +765,21 @@ KvError BackgroundWrite::DoCompactValueFiles()
     // threshold. Until then it keeps going, whoever is waiting: a round that
     // yielded earlier would leave the partition over the threshold under a
     // steady write load, where a write is always waiting, and fall behind.
-    // With nobody waiting it collects every victim. The victims left over
-    // stay in the live table; they are collected when write commits take
-    // the partition over the threshold again.
+    // With nobody waiting it collects every victim, up to max_files. The
+    // victims left over stay in the live table. If the partition is still
+    // over the threshold at max_files, the caller asks for its next round;
+    // otherwise they are collected when write commits take the partition over
+    // the threshold again.
     std::vector<FileId> victims =
         stream->SelectVictims(opts->file_amplify_factor);
     if (victims.empty())
     {
         return KvError::NoError;
+    }
+    const bool limited = max_files != 0 && victims.size() > max_files;
+    if (limited)
+    {
+        victims.resize(max_files);
     }
     KvSeparationCounters &counters = shard->KvSepCounters();
     counters.Add(KvSeparationStats::kValueGcRounds);
@@ -1015,6 +1033,11 @@ KvError BackgroundWrite::DoCompactValueFiles()
             counters.Add(KvSeparationStats::kValueGcRoundsEndedEarly);
             break;
         }
+    }
+    if (limited && victims_done == victims.size())
+    {
+        counters.Add(KvSeparationStats::kValueGcRoundsEndedEarly);
+        more_files = excess > 0;
     }
     victims.resize(victims_done);
     counters.Add(KvSeparationStats::kValueGcVictims, victims_done);

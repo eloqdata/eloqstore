@@ -192,7 +192,8 @@ read does not queue behind background work.
 ## Garbage collection and files
 
 - **Value files**: a round moves entries and logs their new pointers. It no
-  longer rewrites key pages on disk.
+  longer rewrites key pages on disk, so a round may be small: it collects at
+  most `max_compact_value_files` files.
 - **Data files** get garbage only from write-backs, so only a write-back asks
   for their compaction. A round that comes while pages are unwritten commits
   first: to the log when the data files are within their limit, and it leaves

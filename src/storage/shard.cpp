@@ -524,6 +524,16 @@ void Shard::AddPendingCompact(const TableIdent &tbl_id)
     QueueCompact(tbl_id, ds_shard_id);
 }
 
+void Shard::WaitForNextCompact(const TableIdent &tbl_id)
+{
+    // OnTaskFinished calls StartWaitingCompacts when the running round, the
+    // caller, has ended.
+    if (compact_waiting_set_.insert(tbl_id).second)
+    {
+        compact_waiting_.push_back({tbl_id, ThdDsShard()});
+    }
+}
+
 void Shard::QueueCompact(const TableIdent &tbl_id, DsShardId ds_shard_id)
 {
     auto it = pending_queues_.find(tbl_id);
@@ -1419,7 +1429,16 @@ bool Shard::ProcessReq(KvRequest *req)
         {
             return false;
         }
-        auto lbd = [task]() -> KvError { return task->Compact(); };
+        // Only a round that the store started itself is limited: whoever sends
+        // a CompactRequest expects all garbage to be collected.
+        const KvOptions &opts = store_->Options();
+        auto queue_it = pending_queues_.find(req->TableId());
+        const bool internal = queue_it != pending_queues_.end() &&
+                              req == &queue_it->second.compact_req_;
+        const uint32_t max_value_files =
+            internal && opts.key_log ? opts.max_compact_value_files : 0;
+        auto lbd = [task, max_value_files]() -> KvError
+        { return task->Compact(/*write_back=*/false, max_value_files); };
         StartTask(task, req, lbd);
         return true;
     }

@@ -749,6 +749,111 @@ TEST_CASE("kv separation: a GC round hands the partition to a waiting write",
     REQUIRE(files_after[1] >= files_after[0] + 3);
 }
 
+TEST_CASE(
+    "kv separation: a compaction round collects a limited number of files",
+    "[kv_separation][gc]")
+{
+    using Stats = eloqstore::KvSeparationStats;
+    /** How the round is started, and whether the limit applies to it. */
+    struct Case
+    {
+        bool key_log_;   ///< KvOptions::key_log.
+        bool explicit_;  ///< Started by a CompactRequest, not by the store.
+        bool limited_;   ///< Whether max_compact_value_files applies.
+    };
+    for (const Case c : {Case{true, false, true},
+                         Case{true, true, false},
+                         Case{false, false, false}})
+    {
+        CAPTURE(c.key_log_, c.explicit_);
+        const eloqstore::TableIdent tbl{"gcfiles", 0};
+        eloqstore::KvOptions opts = SeparatedOpts();
+        opts.key_log = c.key_log_;
+        // At least 1 MB: the log must not fill up during the test.
+        opts.key_log_limit = 0;
+        opts.max_compact_value_files = 2;
+        // No GC while the garbage is made.
+        opts.file_amplify_factor = 100;
+        CleanupLocalStore(opts);
+        MapVerifier verify(tbl, nullptr);
+        verify.SetAutoClean(false);
+        verify.SetAutoValidate(false);
+        verify.SetValueSize(3000);
+        {
+            eloqstore::EloqStore store(opts);
+            REQUIRE(store.Start(eloqstore::MainBranchName, 0) ==
+                    KvError::NoError);
+            verify.SetStore(&store);
+            // Ten of twelve files are left one fifth live (see the first test
+            // of waiting writes).
+            verify.Upsert(0, 3072);
+            for (uint64_t key = 0; key < 2560; key += 5)
+            {
+                verify.Upsert(key + 1, key + 5);
+            }
+            store.Stop();
+        }
+
+        // Over the threshold by the gain of about three of the ten victims.
+        opts.file_amplify_factor = 2;
+        eloqstore::EloqStore store(opts);
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        verify.SetStore(&store);
+        if (c.explicit_)
+        {
+            RunCompact(&store, tbl);
+        }
+        else
+        {
+            // Its commit asks for the first round. No other write follows, so
+            // the store has to ask for the next one itself.
+            verify.Upsert(9000, 9001);
+        }
+        const uint64_t rounds_expected = c.limited_ ? 2 : 1;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        eloqstore::KvSeparationStats stats;
+        int stable = 0;
+        while (stable < 10 && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const eloqstore::KvSeparationStats now =
+                store.GetKvSeparationStats();
+            const bool moved = now[Stats::kValueGcReclaimedBytes] !=
+                               stats[Stats::kValueGcReclaimedBytes];
+            stats = now;
+            stable = !moved && now[Stats::kValueGcRounds] >= rounds_expected
+                         ? stable + 1
+                         : 0;
+        }
+        const uint64_t rounds = stats[Stats::kValueGcRounds];
+        const uint64_t victims = stats[Stats::kValueGcVictims];
+        CAPTURE(rounds, victims);
+        if (c.limited_)
+        {
+            // Full rounds until the partition is under the threshold.
+            REQUIRE(rounds >= 2);
+            REQUIRE(victims == 2 * rounds);
+            REQUIRE(victims < 10);
+            REQUIRE(stats[Stats::kValueGcRoundsEndedEarly] == rounds);
+            // Each round logged the new places of the values and wrote no key
+            // page, which is what makes small rounds cheap.
+            REQUIRE(stats[Stats::kKeyLogParts] >= rounds);
+            REQUIRE(stats[Stats::kKeyLogPagesWrittenBack] == 0);
+        }
+        else
+        {
+            REQUIRE(rounds == 1);
+            REQUIRE(victims == 10);
+        }
+        verify.Validate();
+        store.Stop();
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        verify.Validate();
+        store.Stop();
+    }
+}
+
 TEST_CASE("kv separation: one compaction round at a time per shard",
           "[kv_separation][gc]")
 {

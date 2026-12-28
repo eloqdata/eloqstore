@@ -59,6 +59,14 @@ public:
     void AddPendingCompact(const TableIdent &tbl_id);
     bool HasPendingCompact(const TableIdent &tbl_id);
     /**
+     * @brief Puts a partition whose round is about to end at the end of the
+     * line for the next one. That round starts once this one has ended, the
+     * partitions before it had theirs, and the partition's waiting writes are
+     * done.
+     * @param tbl_id The partition. Its round calls this.
+     */
+    void WaitForNextCompact(const TableIdent &tbl_id);
+    /**
      * @brief Whether a partition of this shard is waiting for a compaction
      * round because the shard is at KvOptions::max_compact_concurrency. A
      * running round polls this to make room once it may stop.

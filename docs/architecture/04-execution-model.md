@@ -155,7 +155,9 @@ partition on `compact_waiting_`, first come first served, so the partition's
 writes are not held up while it waits. `StartWaitingCompacts`, called at the
 end of `OnTaskFinished` and of `FailPendingRequestsOf`, queues the round of
 the next waiting partition once another round has ended, creating the
-partition's pending queue if no write is in flight. Why one at a time: rounds
+partition's pending queue if no write is in flight. A round that stopped at
+`max_compact_value_files` puts its own partition on the list again
+(`WaitForNextCompact`, doc 11). Why one at a time: rounds
 that run together share the device, so each takes longer and each holds back
 its partition's writes for that long; one round finishes its work quickly and
 only one partition's writes wait (numbers in doc 11).

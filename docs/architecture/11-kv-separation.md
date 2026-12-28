@@ -370,6 +370,22 @@ is under the threshold, and the commit trigger queues the next round when
 writes take it over again. The value file is the unit here, which is one
 reason it is small (see Terms).
 
+**A limited number of files per round.** With the key log a round that the
+store starts itself collects at most `max_compact_value_files` files (default
+16). If the partition is still over the threshold then, the round puts it at
+the end of the shard's line for the next one (`Shard::WaitForNextCompact()`),
+so its waiting writes run first and the partitions take turns. Without the
+limit, a partition far over the threshold keeps its round until it is back
+under it. Measured on 2026-12-27, 250,000 SETs/s of 1 KB on 14 shards: rounds
+of 90 s and more. A checkpoint of EloqKV has to write to every partition of a
+shard before the next one starts, so the shard's unsaved keys filled its memory
+meanwhile. The garbage still shrinks: at factor F a round over the threshold
+frees at least (F - 1) / F of the files it collects. Without the key log there
+is no limit, because every round writes each key page it changes, and small
+rounds would write the same pages again and again. With 16 files the same load
+had rounds of 7 to 8 s on all shards, at most 10 s. Rounds asked for with a
+`CompactRequest`, and those before an archive or a branch, are not limited.
+
 **One round at a time per shard.** A waiting write waits for the round to
 finish its current victim, and how long that takes depends on how many rounds
 share the shard's background I/O. With `max_compact_concurrency` at its

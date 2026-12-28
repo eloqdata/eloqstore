@@ -258,7 +258,9 @@ state:
   `cloud_request_threads`, `allow_reuse_local_caches`, `prewarm_cloud_cache`.
 - **Compaction/GC**: `file_amplify_factor`, `segment_file_amplify_factor`,
   `max_compact_concurrency` (compaction rounds one shard runs at a time,
-  default 1; doc 04), `num_retained_archives`, `archive_interval_secs`.
+  default 1; doc 04), `max_compact_value_files` (value files one round
+  collects with the key log, default 16; doc 11), `num_retained_archives`,
+  `archive_interval_secs`.
 - **Zero-copy / large values** (doc 09): `segment_size`,
   `global_registered_memories` XOR `pinned_memory_chunks`,
   `gc_global_mem_size_per_shard`, `pinned_tail_scratch_slots`,

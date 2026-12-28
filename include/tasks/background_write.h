@@ -53,8 +53,11 @@ public:
      * @param write_back Whether to write all key pages that are in memory
      * only (docs/design/key_log.md). Without it they stay there, and the data
      * files are left alone, unless the data files need compaction.
+     * @param max_value_files The most value files to collect; 0 for no limit.
+     * If the partition is still over the threshold then, its next round is
+     * asked for (Shard::WaitForNextCompact()).
      */
-    KvError Compact(bool write_back = false);
+    KvError Compact(bool write_back = false, uint32_t max_value_files = 0);
 
     /**
      * @brief Writes an archive of the partition as it is now. Its files are
@@ -137,8 +140,13 @@ private:
      * rewrites the key pages that held them. A victim whose live bytes are
      * all found leaves the live table; file GC then deletes it. Does NOT call
      * UpdateMeta or RunFileGc, like the other passes.
+     *
+     * @param max_files The most victims to collect, those with the least live
+     * data first; 0 for no limit.
+     * @param[out] more_files Whether it stopped at the limit while the
+     * partition is still over the threshold.
      */
-    KvError DoCompactValueFiles();
+    KvError DoCompactValueFiles(uint32_t max_files, bool &more_files);
 
     /**
      * @brief Whether a key page still points at an entry of the data stream.

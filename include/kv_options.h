@@ -275,6 +275,22 @@ struct KvOptions
      */
     uint32_t max_compact_concurrency = 1;
     /**
+     * @brief The most value files that one compaction round collects, for the
+     * rounds the store starts by itself; 0 for no limit. Only with key_log.
+     *
+     * A partition's writes wait for its round, so a round that collects all
+     * the garbage of a partition can hold them up for minutes. With a limit
+     * the partition goes to the end of the line of max_compact_concurrency
+     * after each round, as long as its files are over file_amplify_factor.
+     *
+     * A round over that factor F frees at least (F - 1) / F of the files it
+     * collects, because it begins with those that have the least live data.
+     * That has to be more than the partition's writes add in between, or the
+     * garbage grows. Without key_log every round writes all key pages it
+     * changes, so many small rounds would write them many times.
+     */
+    uint32_t max_compact_value_files = 16;
+    /**
      * @brief Number of dedicated threads that process cloud HTTP requests.
      * Each thread runs curl's multi loop and handles a subset of shards.
      */
