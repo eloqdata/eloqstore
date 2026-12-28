@@ -16,6 +16,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <set>
@@ -774,6 +775,23 @@ TEST_CASE("rate budget: background reads have an account of their own",
     verify.Validate();
 }
 
+namespace
+{
+/**
+ * @brief Limits of one disk, half of them for writes, with buckets that hold
+ * 10 ms.
+ * @param ops Operations of 4 KB per second.
+ * @param by_bytes Whether to set the limit in bytes instead of operations.
+ */
+eloqstore::RateBudget::Limits HalfForWrites(uint64_t ops, bool by_bytes)
+{
+    return {.ops_ = by_bytes ? 0 : ops,
+            .bytes_ = by_bytes ? ops * 4096 : 0,
+            .write_pct_ = 50,
+            .burst_ms_ = 10};
+}
+}  // namespace
+
 TEST_CASE("rate budget: a background read's debt is not the clients'",
           "[io_qos]")
 {
@@ -785,7 +803,7 @@ TEST_CASE("rate budget: a background read's debt is not the clients'",
     INFO("by bytes " << by_bytes);
     constexpr uint64_t kPage = 4096;
     RateBudget budget;
-    budget.SetRates(by_bytes ? 0 : 2000, by_bytes ? 2000 * kPage : 0, 10, 50);
+    budget.SetLimits(HalfForWrites(2000, by_bytes));
     auto charge = [&](uint32_t ops, RateClass io_class)
     {
         REQUIRE(budget.CanAdmit(io_class));
@@ -851,8 +869,8 @@ TEST_CASE("rate budget: a shard's rates follow its share", "[io_qos]")
     constexpr uint64_t kPage = 4096;
     RateBudget budget;
     // All shards together: 8000 operations per second, half of them for writes.
-    budget.SetShare(1, 4);
-    budget.SetRates(by_bytes ? 0 : 8000, by_bytes ? 8000 * kPage : 0, 10, 50);
+    budget.SetShare({1, 4});
+    budget.SetLimits(HalfForWrites(8000, by_bytes));
     REQUIRE(budget.Enabled());
     uint64_t now = 1'000'000;
     // Writes one operation at a time for a second.
@@ -875,16 +893,16 @@ TEST_CASE("rate budget: a shard's rates follow its share", "[io_qos]")
     REQUIRE(written >= 989);
     REQUIRE(written <= 1011);
     // A larger share applies from the next round on, and so does a smaller one.
-    budget.SetShare(3, 8);
+    budget.SetShare({3, 8});
     written = written_in_a_second();
     REQUIRE(written >= 1484);
     REQUIRE(written <= 1516);
-    budget.SetShare(1, 8);
+    budget.SetShare({1, 8});
     written = written_in_a_second();
     REQUIRE(written >= 494);
     REQUIRE(written <= 516);
     // The smallest share is still a limit, not the lack of one.
-    budget.SetShare(1, UINT32_MAX);
+    budget.SetShare({1, UINT32_MAX});
     written = written_in_a_second();
     REQUIRE(budget.Enabled());
     REQUIRE(written <= 2);
@@ -898,9 +916,7 @@ TEST_CASE("rate budget: shards share the limit by their partitions", "[io_qos]")
     opts.num_threads = 2;
     opts.disk_rate_limit_iops = 4000;  // 1000 per second for all writes
     eloqstore::EloqStore *store = InitStore(opts);
-    REQUIRE(!store->SetPartitionsPerShard({3}));
-    REQUIRE(!store->SetPartitionsPerShard({3, 1, 1}));
-    REQUIRE(store->SetPartitionsPerShard({3, 1}));
+    REQUIRE(store->SetPartitions({0, 1, 2, 4}));
 
     double rate[2];
     for (uint32_t shard = 0; shard < 2; ++shard)
@@ -925,7 +941,161 @@ TEST_CASE("rate budget: shards share the limit by their partitions", "[io_qos]")
     REQUIRE(rate[0] < 4 * rate[1]);
 
     store->Stop();
-    REQUIRE(!store->SetPartitionsPerShard({3, 1}));
+    REQUIRE(!store->SetPartitions({0, 1, 2, 4}));
+}
+
+TEST_CASE("rate budget: each disk has its own limit for writes", "[io_qos]")
+{
+    using eloqstore::RateBudget;
+    using eloqstore::RateClass;
+    constexpr uint64_t kPage = 4096;
+    constexpr size_t kDisks = 3;
+    // For all shards, per disk: 10000 operations per second, writes 800 pages.
+    const bool ops_limit = GENERATE(false, true);
+    INFO("with a limit on operations " << ops_limit);
+    RateBudget budget(kDisks);
+    budget.SetLimits({.ops_ = ops_limit ? 10'000u : 0u,
+                      .write_bytes_ = 800 * kPage,
+                      .burst_ms_ = 10});
+    // A quarter of all, but half of disk 0 and nearly nothing of disk 2.
+    budget.SetShare({1, 4});
+    budget.SetWriteShare(0, {1, 2});
+    budget.SetWriteShare(2, {1, 800});
+    REQUIRE(budget.Enabled());
+    uint64_t now = 1'000'000;
+    uint64_t written[kDisks];
+    uint64_t reads = 0;
+    // Writes to the disks of a mask, 64 pages at a time, and reads as much as
+    // it can.
+    auto run = [&](uint32_t mask, bool read)
+    {
+        std::fill(std::begin(written), std::end(written), 0);
+        reads = 0;
+        for (int ms = 0; ms < 10'000; ++ms)
+        {
+            now += 1000;
+            budget.RefillAndWake(now);
+            for (size_t disk = 0; disk < kDisks; ++disk)
+            {
+                while ((mask >> disk & 1) != 0 &&
+                       budget.CanAdmit(RateClass::Background, disk))
+                {
+                    budget.Acquire(64, 64 * kPage, RateClass::Background, disk);
+                    written[disk] += 64;
+                }
+            }
+            while (read && ops_limit && budget.CanAdmit(RateClass::Foreground))
+            {
+                budget.Acquire(1, kPage, RateClass::Foreground);
+                ++reads;
+            }
+        }
+        INFO("pages written " << written[0] << ' ' << written[1] << ' '
+                              << written[2] << ", read " << reads);
+        // 400, 200 and 1 per second, give or take a write and a bucket.
+        const uint64_t expected[kDisks] = {4000, 2000, 10};
+        for (size_t disk = 0; disk < kDisks; ++disk)
+        {
+            if ((mask >> disk & 1) != 0)
+            {
+                REQUIRE(written[disk] + 70 >= expected[disk]);
+                REQUIRE(written[disk] <= expected[disk] + 70);
+            }
+        }
+    };
+    // What one disk does not use is not given to another, in either direction.
+    run(0b111, false);
+    run(0b001, false);
+    run(0b010, false);
+    if (!ops_limit)
+    {
+        // Only writes are limited.
+        REQUIRE(budget.CanAdmit(RateClass::Foreground));
+        return;
+    }
+    // Reads have a quarter of the 27600 that all writes leave, and what the
+    // writes of this shard could use but do not. They never slow writes down.
+    run(0b111, true);
+    REQUIRE(reads >= 68'900);
+    REQUIRE(reads <= 69'200);
+    run(0b110, true);
+    REQUIRE(reads >= 72'800);
+    REQUIRE(reads <= 73'200);
+    run(0, true);
+    REQUIRE(reads >= 74'800);
+    REQUIRE(reads <= 75'300);
+}
+
+TEST_CASE("write limit: a slow disk does not hold up another one", "[io_qos]")
+{
+    // Partitions 0 and 2 are on the first disk, 1 is on the second.
+    eloqstore::KvOptions opts = default_opts;
+    opts.num_threads = 1;
+    opts.store_path = {"/tmp/eloqstore_disk0", "/tmp/eloqstore_disk1"};
+    opts.disk_rate_limit_iops = 0;
+    opts.disk_write_limit_mbps = 2;
+    opts.max_write_tasks_per_disk = GENERATE(0, 1);
+    INFO("write tasks per disk " << opts.max_write_tasks_per_disk);
+    eloqstore::EloqStore *store = InitStore(opts);
+    REQUIRE(store->DiskOf(0) == 0);
+    REQUIRE(store->DiskOf(1) == 1);
+    REQUIRE(store->DiskOf(2) == 0);
+
+    constexpr uint32_t kPartitions = 3;
+    std::array<eloqstore::BatchWriteRequest, kPartitions> reqs;
+    std::array<double, kPartitions> took{};
+    std::atomic<uint32_t> done{0};
+    const auto start = std::chrono::steady_clock::now();
+    for (uint32_t p = 0; p < kPartitions; ++p)
+    {
+        // About 2 MB, one second.
+        std::vector<eloqstore::WriteDataEntry> batch;
+        for (uint64_t key = 0; key < 2000; ++key)
+        {
+            batch.emplace_back(test_util::Key(key),
+                               std::string(1000, 'a' + p),
+                               1,
+                               eloqstore::WriteOp::Upsert);
+        }
+        reqs[p].SetArgs({"disks", p}, std::move(batch));
+        REQUIRE(store->ExecAsyn(
+            &reqs[p],
+            0,
+            [&took, &done, start, p](eloqstore::KvRequest *)
+            {
+                took[p] = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+                done.fetch_add(1, std::memory_order_release);
+            }));
+    }
+    while (done.load(std::memory_order_acquire) < kPartitions)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (const auto &req : reqs)
+    {
+        REQUIRE(req.Error() == eloqstore::KvError::NoError);
+    }
+    INFO("seconds " << took[0] << ' ' << took[1] << ' ' << took[2]);
+    // The first disk gets twice as much to write.
+    REQUIRE(took[1] > 0.7);
+    REQUIRE(took[2] > 1.6 * took[1]);
+    if (opts.max_write_tasks_per_disk == 1)
+    {
+        // The first write had the disk for itself.
+        REQUIRE(took[0] < 0.7 * took[2]);
+    }
+    else
+    {
+        // Both shared it all the time.
+        REQUIRE(took[0] > 0.7 * took[2]);
+    }
+    store->Stop();
+    for (const std::string &path : opts.store_path)
+    {
+        std::filesystem::remove_all(path);
+    }
 }
 
 TEST_CASE("rate budget: clients do not wait for garbage collection", "[io_qos]")
@@ -1206,7 +1376,7 @@ TEST_CASE("rate budget: reads get what the pace takes from writes", "[io_qos]")
     constexpr uint64_t kPage = 4096;
     RateBudget budget;
     // 2000 operations per second, 1000 of them for writes.
-    budget.SetRates(by_bytes ? 0 : 2000, by_bytes ? 2000 * kPage : 0, 10, 50);
+    budget.SetLimits(HalfForWrites(2000, by_bytes));
     uint64_t now = 1'000'000;
     // Both classes do as much as they can for 10 s; writes up to a limit.
     auto run = [&](uint64_t writes)

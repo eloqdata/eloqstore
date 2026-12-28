@@ -854,6 +854,121 @@ TEST_CASE(
     }
 }
 
+TEST_CASE("kv separation: a compaction round does not keep the disk for long",
+          "[kv_separation][gc]")
+{
+    using Stats = eloqstore::KvSeparationStats;
+    // Whether another partition on the same disk keeps writing.
+    for (const bool others_write : {false, true})
+    {
+        CAPTURE(others_write);
+        eloqstore::KvOptions opts = SeparatedOpts();
+        opts.num_threads = 1;
+        opts.key_log = true;
+        opts.key_log_limit = 0;
+        opts.max_compact_value_files = 10'000;
+        opts.max_write_tasks_per_disk = 1;
+        // No GC while the garbage is made.
+        opts.file_amplify_factor = 100;
+        CleanupLocalStore(opts);
+        const eloqstore::TableIdent tbl{"gcturn", 0};
+        MapVerifier verify(tbl, nullptr);
+        verify.SetAutoClean(false);
+        verify.SetAutoValidate(false);
+        verify.SetValueSize(3000);
+        {
+            eloqstore::EloqStore store(opts);
+            REQUIRE(store.Start(eloqstore::MainBranchName, 0) ==
+                    KvError::NoError);
+            verify.SetStore(&store);
+            // 160 files of 256 values, of which a quarter stays.
+            constexpr uint64_t kGarbage = 1'000'000;
+            for (uint64_t file = 0; file < 160; ++file)
+            {
+                verify.Upsert(file * 64, (file + 1) * 64);
+                verify.Upsert(kGarbage + file * 192,
+                              kGarbage + (file + 1) * 192);
+            }
+            verify.Delete(kGarbage, kGarbage + 160 * 192);
+            store.Stop();
+        }
+
+        // To get under the threshold, more than 120 files have to go, which
+        // means to write more than 30 MB: nearly two turns.
+        opts.file_amplify_factor = 2;
+        eloqstore::EloqStore store(opts);
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        verify.SetStore(&store);
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> other_writes{0};
+        std::thread others;
+        if (others_write)
+        {
+            others = std::thread(
+                [&]
+                {
+                    while (!stop.load(std::memory_order_relaxed))
+                    {
+                        std::vector<eloqstore::WriteDataEntry> batch;
+                        batch.emplace_back(test_util::Key(other_writes.load()),
+                                           "value",
+                                           1,
+                                           eloqstore::WriteOp::Upsert);
+                        eloqstore::BatchWriteRequest req;
+                        req.SetArgs({"gcturn", 1}, std::move(batch));
+                        store.ExecSync(&req);
+                        if (req.Error() != KvError::NoError)
+                        {
+                            break;
+                        }
+                        other_writes.fetch_add(1);
+                    }
+                });
+        }
+        // Its commit asks for the first round.
+        verify.Upsert(500'000, 500'001);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        uint64_t reclaimed = 0;
+        int stable = 0;
+        while (stable < 10 && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const uint64_t now =
+                store.GetKvSeparationStats()[Stats::kValueGcReclaimedBytes];
+            stable = now == reclaimed && now > 0 ? stable + 1 : 0;
+            reclaimed = now;
+        }
+        stop.store(true);
+        if (others.joinable())
+        {
+            others.join();
+        }
+        const eloqstore::KvSeparationStats stats = store.GetKvSeparationStats();
+        CAPTURE(stats[Stats::kValueGcRounds], stats[Stats::kValueGcVictims]);
+        CAPTURE(other_writes.load());
+        REQUIRE(stats[Stats::kValueGcVictims] > 120);
+        if (others_write)
+        {
+            // One turn is 16 MB, that is 64 files.
+            REQUIRE(other_writes.load() > 10);
+            REQUIRE(stats[Stats::kValueGcRounds] >= 2);
+            REQUIRE(stats[Stats::kValueGcRounds] <= 4);
+            REQUIRE(stats[Stats::kValueGcRoundsEndedEarly] >= 1);
+        }
+        else
+        {
+            // Nobody waits, so the round does it all.
+            REQUIRE(stats[Stats::kValueGcRounds] == 1);
+        }
+        verify.Validate();
+        store.Stop();
+        REQUIRE(store.Start(eloqstore::MainBranchName, 0) == KvError::NoError);
+        verify.Validate();
+        store.Stop();
+    }
+}
+
 TEST_CASE("kv separation: one compaction round at a time per shard",
           "[kv_separation][gc]")
 {

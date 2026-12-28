@@ -241,7 +241,9 @@ state:
 - **Topology**: `num_threads` (shards), `fd_limit`, `io_queue_size`,
   `buffer_pool_size` (index-page cache per shard; data pages share it only if
   `enable_data_page_cache`), `root_meta_cache_size` (global RootMeta LRU).
-- **Write shaping**: `max_write_concurrency`,
+- **Write shaping**: `max_write_concurrency`, `max_write_tasks_per_disk`
+  (tasks that write or clean up, per shard and disk, default 0 = no limit;
+  doc 04),
   `write_buffer_size`/`write_buffer_ratio` (append-mode aggregation),
   `manifest_limit` (snapshot-rotation threshold), `max_inflight_write`
   (write request-pool sizing).
@@ -250,7 +252,8 @@ state:
   /`disk_rate_limit_mbps` (per-disk device rate limit, on by default,
   divided across shards), `rate_bg_ratio` (the share of writes in the rate —
   the tail-predictability policy knob; `EloqStore::BeginCheckpoint()` lowers it
-  while a checkpoint needs less), `rate_limit_burst_ms`,
+  while a checkpoint needs less), `disk_write_limit_mbps` (the most that is
+  written to each disk, instead of `rate_bg_ratio`), `rate_limit_burst_ms`,
   `rate_limit_io_unit` (write ops quantum, minimum 4KB), and `max_inflight_io` (optional
   class-blind in-flight command window). The former count budgets
   `max_inflight_read`/`bg_read_ratio` are deprecated no-ops.

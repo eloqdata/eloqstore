@@ -765,11 +765,12 @@ KvError BackgroundWrite::DoCompactValueFiles(uint32_t max_files,
     // threshold. Until then it keeps going, whoever is waiting: a round that
     // yielded earlier would leave the partition over the threshold under a
     // steady write load, where a write is always waiting, and fall behind.
-    // With nobody waiting it collects every victim, up to max_files. The
-    // victims left over stay in the live table. If the partition is still
-    // over the threshold at max_files, the caller asks for its next round;
-    // otherwise they are collected when write commits take the partition over
-    // the threshold again.
+    // With nobody waiting it collects every victim, up to max_files. A round
+    // with that limit also ends when its turn on the disk is over
+    // (Shard::CompactTurnIsOver). The victims left over stay in the live
+    // table. If the partition is still over the threshold then, the caller
+    // asks for its next round; otherwise they are collected when write commits
+    // take the partition over the threshold again.
     std::vector<FileId> victims =
         stream->SelectVictims(opts->file_amplify_factor);
     if (victims.empty())
@@ -807,6 +808,7 @@ KvError BackgroundWrite::DoCompactValueFiles(uint32_t max_files,
     absl::flat_hash_set<FileId> scanned;
     absl::flat_hash_set<FilePageId> relocated_heads;
     size_t victims_done = 0;
+    bool turn_is_over = false;
 
     const uint32_t page_size = opts->data_page_size;
     const uint32_t pages_per_file = stream->PagesPerFile();
@@ -1024,7 +1026,8 @@ KvError BackgroundWrite::DoCompactValueFiles(uint32_t max_files,
         ++victims_done;
         excess -= stream->GcGain(victim, opts->file_amplify_factor);
         if (excess <= 0 && victims_done < victims.size() &&
-            (shard->HasWaitingWrite(tbl_ident_) || shard->HasWaitingCompact()))
+            (shard->HasWaitingWrite(tbl_ident_) ||
+             shard->HasWaitingCompact(tbl_ident_)))
         {
             // Back under the threshold, and a write of this partition is
             // waiting or another partition is waiting for one of the shard's
@@ -1033,8 +1036,14 @@ KvError BackgroundWrite::DoCompactValueFiles(uint32_t max_files,
             counters.Add(KvSeparationStats::kValueGcRoundsEndedEarly);
             break;
         }
+        if (max_files != 0 && victims_done < victims.size() &&
+            shard->CompactTurnIsOver(tbl_ident_))
+        {
+            turn_is_over = true;
+            break;
+        }
     }
-    if (limited && victims_done == victims.size())
+    if (turn_is_over || (limited && victims_done == victims.size()))
     {
         counters.Add(KvSeparationStats::kValueGcRoundsEndedEarly);
         more_files = excess > 0;

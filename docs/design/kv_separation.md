@@ -1168,7 +1168,9 @@ so far for the active tail.
   round. Then it ends with the victims done so far. Either way it writes each
   key page at most once per round. With the key log, which spares it these
   writes, a round of the store's own collects at most `max_compact_value_files`
-  files and then asks for the partition's next one. Decided 2026-12-27.
+  files and then asks for the partition's next one. Decided 2026-12-27. With
+  `max_write_tasks_per_disk` it also ends once it has had its turn on the disk
+  (`Shard::CompactTurnIsOver`). Decided 2026-12-28.
 
 One round:
 

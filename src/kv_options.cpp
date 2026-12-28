@@ -251,6 +251,11 @@ int KvOptions::LoadFromIni(const char *path)
     {
         rate_bg_ratio = reader.GetUnsigned(sec_run, "rate_bg_ratio", 25);
     }
+    if (reader.HasValue(sec_run, "disk_write_limit_mbps"))
+    {
+        disk_write_limit_mbps = reader.GetUnsigned64(
+            sec_run, "disk_write_limit_mbps", disk_write_limit_mbps);
+    }
     if (reader.HasValue(sec_run, "max_inflight_io"))
     {
         max_inflight_io = reader.GetUnsigned(sec_run, "max_inflight_io", 0);
@@ -323,6 +328,11 @@ int KvOptions::LoadFromIni(const char *path)
     {
         max_write_concurrency = reader.GetUnsigned(
             sec_run, "max_write_concurrency", max_write_concurrency);
+    }
+    if (reader.HasValue(sec_run, "max_write_tasks_per_disk"))
+    {
+        max_write_tasks_per_disk = reader.GetUnsigned(
+            sec_run, "max_write_tasks_per_disk", max_write_tasks_per_disk);
     }
     if (reader.HasValue(sec_run, "cloud_request_threads"))
     {
@@ -514,6 +524,7 @@ bool KvOptions::operator==(const KvOptions &other) const
            rate_limit_burst_ms == other.rate_limit_burst_ms &&
            rate_limit_io_unit == other.rate_limit_io_unit &&
            rate_bg_ratio == other.rate_bg_ratio &&
+           disk_write_limit_mbps == other.disk_write_limit_mbps &&
            max_inflight_io == other.max_inflight_io &&
            max_write_batch_pages == other.max_write_batch_pages &&
            coroutine_stack_size == other.coroutine_stack_size &&
@@ -526,6 +537,7 @@ bool KvOptions::operator==(const KvOptions &other) const
            reserve_space_ratio == other.reserve_space_ratio &&
            max_cloud_concurrency == other.max_cloud_concurrency &&
            max_write_concurrency == other.max_write_concurrency &&
+           max_write_tasks_per_disk == other.max_write_tasks_per_disk &&
            max_compact_concurrency == other.max_compact_concurrency &&
            max_compact_value_files == other.max_compact_value_files &&
            cloud_request_threads == other.cloud_request_threads &&

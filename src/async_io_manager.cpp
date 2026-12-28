@@ -249,116 +249,180 @@ bool AsyncIoManager::IsIdle()
     return true;
 }
 
-// Split a per-shard total rate into (foreground, background) shares. A
-// rate of 0 means "dimension disabled" and is preserved as such. For any
-// enabled dimension both shares are kept nonzero so integer truncation at
-// low totals cannot silently disable a class — a zero background rate
-// would leave background writes unbudgeted, a zero foreground rate would
-// drop read protection. The sum equals the total exactly for total >= 2;
-// a total of 1 cannot fund two integer shares, so both are set to 1 (a
-// one-unit overshoot at a degenerate rate) and logged.
-static void SplitRate(uint64_t total,
-                      uint32_t bg_ratio_pct,
-                      const char *dim,
-                      uint64_t &fg,
-                      uint64_t &bg)
+namespace
 {
-    if (total == 0)
-    {
-        fg = 0;
-        bg = 0;
-        return;
-    }
-    if (total < 2)
-    {
-        LOG(WARNING) << "per-shard " << dim << " rate " << total
-                     << " too low to partition into foreground/background; "
-                        "using 1/1 to keep both classes nonzero";
-        fg = 1;
-        bg = 1;
-        return;
-    }
-    bg = std::clamp<uint64_t>(total * bg_ratio_pct / 100, 1, total - 1);
-    fg = total - bg;
+/** @brief A share in one word, for an atomic; 0 is not a valid one. */
+uint64_t Pack(RateBudget::Share share)
+{
+    assert(share.part_ > 0 && share.part_ <= share.total_);
+    return (uint64_t{share.part_} << 32) | share.total_;
 }
 
-void RateBudget::SetRates(uint64_t ops_per_sec,
-                          uint64_t bytes_per_sec,
-                          uint32_t burst_ms,
-                          uint32_t bg_ratio_pct)
+/**
+ * @brief A part of a limit.
+ * @param limit The limit; 0 for none.
+ * @param part The part, at most 1.
+ * @return At least 1 for a limit that is set, since 0 would mean no limit.
+ */
+uint64_t PartOf(double limit, double part)
 {
-    limit_ops_ = ops_per_sec;
-    limit_bytes_ = bytes_per_sec;
-    bg_ratio_pct_ = std::clamp<uint32_t>(bg_ratio_pct, 1, 99);
-    burst_us_ = uint64_t{std::max<uint32_t>(burst_ms, 1)} * 1000;
-    ApplyShare(share_.load(std::memory_order_relaxed));
+    return limit == 0
+               ? 0
+               : std::max<uint64_t>(static_cast<uint64_t>(limit * part), 1);
 }
+}  // namespace
 
-void RateBudget::SetShare(uint32_t part, uint32_t total)
+void RateBudget::SetLimits(const Limits &limits)
 {
-    assert(part > 0 && part <= total);
-    share_.store((uint64_t{part} << 32) | total, std::memory_order_relaxed);
-}
-
-void RateBudget::ApplyShare(uint64_t share)
-{
-    applied_share_ = share;
-    const uint64_t part = share >> 32;
-    const uint64_t total = share & UINT32_MAX;
-    // A limit that is set must not become 0, which would mean no limit.
-    auto of_shard = [part, total](uint64_t limit) -> uint64_t
-    { return limit == 0 ? 0 : std::max<uint64_t>(limit * part / total, 1); };
-    // Partition the shard's rate between the classes (see class comment):
-    // background gets bg_ratio_pct_ percent, foreground the rest, both kept
-    // nonzero for any enabled dimension (see SplitRate).
-    SplitRate(of_shard(limit_ops_),
-              bg_ratio_pct_,
-              "ops",
-              fg_ops_share_,
-              bg_ops_share_);
-    SplitRate(of_shard(limit_bytes_),
-              bg_ratio_pct_,
-              "bytes",
-              fg_bytes_share_,
-              bg_bytes_share_);
+    limits_ = limits;
+    limits_.write_pct_ = std::clamp<uint32_t>(limits.write_pct_, 1, 99);
+    burst_us_ = uint64_t{std::max<uint32_t>(limits.burst_ms_, 1)} * 1000;
+    ApplyShares();
     ApplyPace();
+}
+
+void RateBudget::SetShare(Share share)
+{
+    share_.store(Pack(share), std::memory_order_relaxed);
+}
+
+void RateBudget::SetWriteShare(size_t disk, Share share)
+{
+    disks_[disk].share_.store(Pack(share), std::memory_order_relaxed);
+}
+
+void RateBudget::ApplyShares()
+{
+    applied_share_ = share_.load(std::memory_order_relaxed);
+    auto part_of = [](uint64_t share)
+    { return static_cast<double>(share >> 32) / (share & UINT32_MAX); };
+    const double of_all = part_of(applied_share_);
+
+    // The part of each limit that belongs to writes. A write limit in bytes
+    // takes the same amount of operations from the limit on those.
+    double ops_part = limits_.write_pct_ / 100.0;
+    double bytes_part = ops_part;
+    double write_bytes = limits_.bytes_ * bytes_part;
+    if (limits_.write_bytes_ != 0)
+    {
+        const double bytes = limits_.write_bytes_;
+        ops_part = limits_.ops_ == 0
+                       ? 0
+                       : std::min(bytes / limits_.write_unit_ / limits_.ops_,
+                                  kMaxWritePart);
+        bytes_part = limits_.bytes_ == 0
+                         ? 0
+                         : std::min(bytes / limits_.bytes_, kMaxWritePart);
+        write_bytes = limits_.bytes_ == 0 ? bytes : limits_.bytes_ * bytes_part;
+    }
+    const double write_ops = limits_.ops_ * ops_part;
+
+    // A shard may have more of one disk's writes than of the rest. Its reads
+    // still get its share of what the writes of all shards leave, so that all
+    // shares together are the whole limit.
+    const double num_disks = disks_.size();
+    fg_ops_share_ = PartOf(limits_.ops_ * num_disks, of_all * (1 - ops_part));
+    fg_bytes_share_ =
+        PartOf(limits_.bytes_ * num_disks, of_all * (1 - bytes_part));
+    for (DiskWrites &disk : disks_)
+    {
+        disk.applied_share_ = disk.share_.load(std::memory_order_relaxed);
+        const double part =
+            disk.applied_share_ == 0 ? of_all : part_of(disk.applied_share_);
+        disk.full_ops_ = PartOf(write_ops, part);
+        disk.full_bytes_ = PartOf(write_bytes, part);
+    }
 }
 
 void RateBudget::ApplyPace()
 {
-    const double pace = write_pace_.Pace();
-    applied_pace_.store(pace, std::memory_order_relaxed);
-    // A rate of 0 would mean no limit.
-    auto paced = [pace](uint64_t share) -> uint64_t
-    { return share == 0 ? 0 : std::max<uint64_t>(share * pace, 1); };
-    bg_ops_rate_ = paced(bg_ops_share_);
-    fg_ops_rate_ = fg_ops_share_ + bg_ops_share_ - bg_ops_rate_;
-    bg_bytes_rate_ = paced(bg_bytes_share_);
-    fg_bytes_rate_ = fg_bytes_share_ + bg_bytes_share_ - bg_bytes_rate_;
+    fg_ops_rate_ = fg_ops_share_;
+    fg_bytes_rate_ = fg_bytes_share_;
+    double full = 0;
+    double paced = 0;
+    for (DiskWrites &disk : disks_)
+    {
+        const double pace = disk.pace_.Pace();
+        disk.ops_rate_ = PartOf(disk.full_ops_, pace);
+        disk.bytes_rate_ = PartOf(disk.full_bytes_, pace);
+        // A limit that only writes have leaves the foreground without one.
+        if (limits_.ops_ != 0)
+        {
+            fg_ops_rate_ += disk.full_ops_ - disk.ops_rate_;
+        }
+        if (limits_.bytes_ != 0)
+        {
+            fg_bytes_rate_ += disk.full_bytes_ - disk.bytes_rate_;
+        }
+        const double weight =
+            disk.full_bytes_ != 0 ? disk.full_bytes_ : disk.full_ops_;
+        full += weight;
+        paced += weight * pace;
+    }
+    applied_pace_.store(full == 0 ? 1 : paced / full,
+                        std::memory_order_relaxed);
+}
+
+void RateBudget::UpdateRates(uint64_t now_us)
+{
+    bool changed = false;
+    if (share_.load(std::memory_order_relaxed) != applied_share_ ||
+        std::any_of(disks_.begin(),
+                    disks_.end(),
+                    [](const DiskWrites &disk) {
+                        return disk.share_.load(std::memory_order_relaxed) !=
+                               disk.applied_share_;
+                    }))
+    {
+        ApplyShares();
+        changed = true;
+    }
+    for (DiskWrites &disk : disks_)
+    {
+        if (disk.pace_.Due(now_us))
+        {
+            disk.pace_.Update(now_us,
+                              disk.written_ops_,
+                              disk.written_bytes_,
+                              disk.full_ops_,
+                              disk.full_bytes_);
+            changed = true;
+        }
+    }
+    if (changed)
+    {
+        ApplyPace();
+    }
 }
 
 bool RateBudget::Positive(RateClass io_class) const
 {
-    if (io_class == RateClass::Background)
-    {
-        return (bg_ops_rate_ == 0 || bg_ops_bal_ > 0) &&
-               (bg_bytes_rate_ == 0 || bg_bytes_bal_ > 0);
-    }
     if (io_class == RateClass::BackgroundRead)
     {
         return (fg_ops_rate_ == 0 || bg_read_ops_bal_ > 0) &&
                (fg_bytes_rate_ == 0 || bg_read_bytes_bal_ > 0);
     }
+    assert(io_class == RateClass::Foreground);
     return (fg_ops_rate_ == 0 || fg_ops_bal_ > 0) &&
            (fg_bytes_rate_ == 0 || fg_bytes_bal_ > 0);
 }
 
-WaitingZone &RateBudget::Zone(RateClass io_class)
+const RateBudget::DiskWrites *RateBudget::Lender() const
+{
+    auto it = std::find_if(disks_.begin(),
+                           disks_.end(),
+                           [](const DiskWrites &disk) {
+                               return disk.waiting_.Empty() && disk.Positive();
+                           });
+    return it == disks_.end() ? nullptr : &*it;
+}
+
+WaitingZone &RateBudget::Zone(RateClass io_class, size_t disk)
 {
     switch (io_class)
     {
     case RateClass::Background:
-        return bg_waiting_;
+        return disks_[disk].waiting_;
     case RateClass::BackgroundRead:
         return bg_read_waiting_;
     case RateClass::Foreground:
@@ -367,13 +431,9 @@ WaitingZone &RateBudget::Zone(RateClass io_class)
     return waiting_;
 }
 
-bool RateBudget::CanAdmit(RateClass io_class) const
+bool RateBudget::CanAdmit(RateClass io_class, size_t disk) const
 {
-    if (Positive(io_class))
-    {
-        return true;
-    }
-    if (io_class != RateClass::Foreground)
+    if (io_class == RateClass::Background)
     {
         // Background never borrows. Symmetric borrowing was tried and
         // reverted (2026-07-22): a closed-loop foreground's waiting zone
@@ -384,14 +444,18 @@ bool RateBudget::CanAdmit(RateClass io_class) const
         // QPS 183K -> 116K, p99.9 720 µs -> 5.6 ms. Foreground's share is
         // a guarantee AGAINST background; it must hold no matter how idle
         // foreground momentarily looks.
-        return false;
+        return disks_[disk].Positive();
     }
-    // Foreground may borrow background's surplus while background has no
-    // queued demand. Requiring a positive lender balance means surplus is
-    // lent, never debt — background restarts at worst one IO-cost below
-    // zero when its demand returns. Lending in this direction can only
+    if (Positive(io_class))
+    {
+        return true;
+    }
+    // Foreground may borrow the surplus of a disk's writes while no write to
+    // that disk is queued. Requiring a positive lender balance means surplus
+    // is lent, never debt — those writes restart at worst one IO-cost below
+    // zero when their demand returns. Lending in this direction can only
     // reduce device contention for the class the tail contract protects.
-    return bg_waiting_.Empty() && Positive(RateClass::Background);
+    return io_class == RateClass::Foreground && Lender() != nullptr;
 }
 
 void IouringMgr::AcquireIoWindow(uint32_t cost)
@@ -436,7 +500,10 @@ void IouringMgr::ReleaseIoWindow(uint32_t cost)
     io_window_waiting_.WakeN(cost);
 }
 
-void RateBudget::Charge(uint32_t ops, uint64_t bytes, RateClass io_class)
+void RateBudget::Charge(uint32_t ops,
+                        uint64_t bytes,
+                        RateClass io_class,
+                        size_t disk)
 {
     // Debt semantics: subtract the full cost, letting the balance go
     // negative. Callers guarantee CanAdmit(io_class) held at the moment
@@ -467,33 +534,24 @@ void RateBudget::Charge(uint32_t ops, uint64_t bytes, RateClass io_class)
         // never lets it borrow), so a background charge always debits the
         // background buckets — the foreground debit is unreachable by
         // construction, not by luck.
-        assert(Positive(io_class));
-        if (bg_ops_rate_ != 0)
-        {
-            bg_ops_bal_ -= ops_cost;
-        }
-        if (bg_bytes_rate_ != 0)
-        {
-            bg_bytes_bal_ -= bytes_cost;
-        }
+        DiskWrites &writes = disks_[disk];
+        assert(writes.Positive());
+        writes.Debit(ops_cost, bytes_cost);
+        writes.written_ops_ += ops;
+        writes.written_bytes_ += bytes;
         bg_admitted_ops_.fetch_add(ops, std::memory_order_relaxed);
         bg_admitted_bytes_.fetch_add(bytes, std::memory_order_relaxed);
         return;
     }
     // Foreground: exhausted own balances mean this admission was granted
-    // from background's idle surplus (CanAdmit's borrow arm) — the debit
-    // lands on the lender so its refill repays the loan.
+    // from the idle surplus of a disk's writes (CanAdmit's borrow arm) — the
+    // debit lands on the lender so its refill repays the loan.
     const bool borrowed = !Positive(RateClass::Foreground);
     if (borrowed)
     {
-        if (bg_ops_rate_ != 0)
-        {
-            bg_ops_bal_ -= ops_cost;
-        }
-        if (bg_bytes_rate_ != 0)
-        {
-            bg_bytes_bal_ -= bytes_cost;
-        }
+        const DiskWrites *lender = Lender();
+        assert(lender != nullptr);
+        disks_[lender - disks_.data()].Debit(ops_cost, bytes_cost);
     }
     else
     {
@@ -514,17 +572,20 @@ void RateBudget::Charge(uint32_t ops, uint64_t bytes, RateClass io_class)
     }
 }
 
-void RateBudget::Acquire(uint32_t ops, uint64_t bytes, RateClass io_class)
+void RateBudget::Acquire(uint32_t ops,
+                         uint64_t bytes,
+                         RateClass io_class,
+                         size_t disk)
 {
     if (!Enabled())
     {
         return;
     }
-    WaitingZone &zone = Zone(io_class);
-    if (zone.Empty() && CanAdmit(io_class))
+    WaitingZone &zone = Zone(io_class, disk);
+    if (zone.Empty() && CanAdmit(io_class, disk))
     {
         // Fast path: no queue and an admissible balance — charge inline.
-        Charge(ops, bytes, io_class);
+        Charge(ops, bytes, io_class, disk);
         return;
     }
     // Queue behind existing waiters of the class (FIFO within class) with
@@ -582,24 +643,11 @@ void RateBudget::RefillReads(int64_t &fg_bal,
 
 void RateBudget::RefillAndWake(uint64_t now_us)
 {
-    const uint64_t share = share_.load(std::memory_order_relaxed);
-    if (share != applied_share_)
-    {
-        ApplyShare(share);
-    }
     if (now_us <= last_refill_us_)
     {
         return;
     }
-    if (write_pace_.Due(now_us))
-    {
-        write_pace_.Update(now_us,
-                           bg_admitted_ops_.load(std::memory_order_relaxed),
-                           bg_admitted_bytes_.load(std::memory_order_relaxed),
-                           bg_ops_share_,
-                           bg_bytes_share_);
-        ApplyPace();
-    }
+    UpdateRates(now_us);
     // The elapsed time is clamped to the burst window, which has three
     // effects. (1) An idle gap banks at most one bucket of credit: a shard
     // idle for a second does not come back with a second's worth of
@@ -621,17 +669,23 @@ void RateBudget::RefillAndWake(uint64_t now_us)
     };
     RefillReads(fg_ops_bal_, bg_read_ops_bal_, fg_ops_rate_, elapsed);
     RefillReads(fg_bytes_bal_, bg_read_bytes_bal_, fg_bytes_rate_, elapsed);
-    refill(bg_ops_bal_, bg_ops_rate_);
-    refill(bg_bytes_bal_, bg_bytes_rate_);
+    for (DiskWrites &disk : disks_)
+    {
+        refill(disk.ops_bal_, disk.ops_rate_);
+        refill(disk.bytes_bal_, disk.bytes_rate_);
+    }
     // The classes have disjoint buckets, so grant each independently; the
     // admission test includes the borrow path, so a foreground waiter
     // whose lender just became idle-and-positive is granted too.
     GrantWaiters(RateClass::Foreground);
-    GrantWaiters(RateClass::Background);
+    for (size_t disk = 0; disk < disks_.size(); ++disk)
+    {
+        GrantWaiters(RateClass::Background, disk);
+    }
     GrantWaiters(RateClass::BackgroundRead);
 }
 
-void RateBudget::GrantWaiters(RateClass io_class)
+void RateBudget::GrantWaiters(RateClass io_class, size_t disk)
 {
     // Peek-and-grant: charge the FIFO head's recorded cost on its behalf,
     // mark it granted, then wake it — exact wake counts with
@@ -639,17 +693,20 @@ void RateBudget::GrantWaiters(RateClass io_class)
     // rule is preserved verbatim: each charge may drive the balance
     // negative, and the loop stops exactly where serialized admission
     // would.
-    WaitingZone &zone = Zone(io_class);
-    while (!zone.Empty() && CanAdmit(io_class))
+    WaitingZone &zone = Zone(io_class, disk);
+    while (!zone.Empty() && CanAdmit(io_class, disk))
     {
         KvTask *head = zone.Head();
-        Charge(head->rate_wait_ops_, head->rate_wait_bytes_, io_class);
+        Charge(head->rate_wait_ops_, head->rate_wait_bytes_, io_class, disk);
         zone.WakeOne();
     }
 }
 
 IouringMgr::IouringMgr(const KvOptions *opts, uint32_t fd_limit)
-    : AsyncIoManager(opts), fd_limit_(fd_limit)
+    : AsyncIoManager(opts),
+      fd_limit_(fd_limit),
+      rate_budget_(opts->store_path.size()),
+      written_bytes_(opts->store_path.size())
 {
     memset(&ring_, 0, sizeof(ring_));
     io_stats_enabled_ = IoStatsEnabled();
@@ -668,28 +725,15 @@ IouringMgr::IouringMgr(const KvOptions *opts, uint32_t fd_limit)
     io_window_cap_ = options_->max_inflight_io;
 
     // Device rate budget (docs/design/io_qos.md M4): the per-disk
-    // provisioned limits, spread evenly across the shards until
-    // SetDiskShare() is called. Assumes shards spread IO uniformly across
-    // store paths (true on average via the store-path LUT).
-    if (options_->disk_rate_limit_iops != 0 ||
-        options_->disk_rate_limit_mbps != 0)
-    {
-        const uint64_t num_disks =
-            std::max<uint64_t>(1, options_->store_path.size());
-        const uint64_t shards = std::max<uint16_t>(1, options_->num_threads);
-        const uint64_t all_ops = options_->disk_rate_limit_iops * num_disks;
-        const uint64_t all_bytes =
-            options_->disk_rate_limit_mbps * num_disks * (uint64_t{1} << 20);
-        rate_budget_.SetShare(1, static_cast<uint32_t>(shards));
-        rate_budget_.SetRates(all_ops,
-                              all_bytes,
-                              options_->rate_limit_burst_ms,
-                              options_->rate_bg_ratio);
-        LOG(INFO) << "IO rate budget: " << all_ops / shards << " ops/s, "
-                  << (all_bytes / shards >> 20) << " MB/s per shard ("
-                  << options_->disk_rate_limit_iops << " iops x " << num_disks
-                  << " disks / " << shards << " shards)";
-    }
+    // provisioned limits. SetDiskShares() gives the shard its shares of them.
+    const RateBudget::Limits limits{
+        .ops_ = options_->disk_rate_limit_iops,
+        .bytes_ = options_->disk_rate_limit_mbps * MB,
+        .write_pct_ = options_->rate_bg_ratio,
+        .write_bytes_ = options_->disk_write_limit_mbps * MB,
+        .write_unit_ = options_->rate_limit_io_unit,
+        .burst_ms_ = options_->rate_limit_burst_ms};
+    rate_budget_.SetLimits(limits);
 }
 
 IouringMgr::~IouringMgr()
@@ -1563,6 +1607,15 @@ KvError IouringMgr::WriteValuePage(const TableIdent &tbl_id,
     return WritePageTo(tbl_id, ValueFileKey(file_id), offset, std::move(page));
 }
 
+void IouringMgr::AdmitWrite(const TableIdent &tbl_id,
+                            uint32_t ops,
+                            uint64_t bytes)
+{
+    const size_t disk = DiskOf(tbl_id);
+    written_bytes_[disk] += bytes;
+    rate_budget_.Acquire(ops, bytes, WriteClass(ThdTask()), disk);
+}
+
 void IouringMgr::AdmitRangeRead(RangeReadReq &req, size_t bytes)
 {
     // The rate budget first, then the window, as for a page read.
@@ -1875,9 +1928,9 @@ KvError IouringMgr::WritePageTo(const TableIdent &tbl_id,
     // first; write tasks classify as background. The ops cost uses the same
     // WriteRateOps helper as the merged-write path so a page and a merged
     // write are charged on one consistent scale.
-    rate_budget_.Acquire(WriteRateOps(options_->data_page_size),
-                         options_->data_page_size,
-                         WriteClass(ThdTask()));
+    AdmitWrite(tbl_id,
+               WriteRateOps(options_->data_page_size),
+               options_->data_page_size);
     AcquireIoWindow(1);
     io_uring_sqe *sqe = GetSQE(UserDataType::WriteReq, req);
     if (registered)
@@ -2198,7 +2251,7 @@ KvError IouringMgr::SubmitMergedWrite(const TableIdent &tbl_id,
     // WritePage uses), charged against the configured write quantum; the
     // bytes bucket is charged the full length. Debt admission means this
     // single large acquisition never deadlocks against the bucket size.
-    rate_budget_.Acquire(WriteRateOps(bytes), bytes, WriteClass(ThdTask()));
+    AdmitWrite(tbl_id, WriteRateOps(bytes), bytes);
     AcquireIoWindow(DeviceCmdCost(bytes));
     io_uring_sqe *sqe = GetSQE(UserDataType::MergedWriteReq, req);
     auto [fd, registered] = req->fd_ref_.FdPair();
@@ -3426,8 +3479,7 @@ KvError IouringMgr::FdatasyncFiles(const TableIdent &tbl_id,
     reqs.reserve(fds.size());
     // Rate budget (M4): one device op per fsync, no bytes. Other metadata
     // ops (open, statx, rename, ...) stay exempt, matching M1.
-    rate_budget_.Acquire(
-        static_cast<uint32_t>(fds.size()), 0, WriteClass(ThdTask()));
+    AdmitWrite(tbl_id, static_cast<uint32_t>(fds.size()), 0);
     // Instrumented for IO QoS evaluation (io_qos.md): fsync stalls are a
     // distinct interference channel from page-IO queueing.
     const uint64_t fsync_start_us = shard->ReadTimeMicroseconds();

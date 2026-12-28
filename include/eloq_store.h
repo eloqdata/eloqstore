@@ -1381,9 +1381,11 @@ public:
     IoQosStats GetIoQosStats(size_t shard_id) const;
 
     /**
-     * @brief Divides the disk rate limit (KvOptions::disk_rate_limit_iops and
-     * disk_rate_limit_mbps) among the shards in proportion to their
-     * partitions. Before the first call every shard gets the same share.
+     * @brief Divides the disk limits (KvOptions::disk_rate_limit_iops,
+     * disk_rate_limit_mbps and disk_write_limit_mbps) among the shards in
+     * proportion to their partitions, what may be written to each disk in
+     * proportion to those on that disk. Before the first call it is as if
+     * there were partitions with every id.
      *
      * If partitions are about equally large and busy, a shard with more of
      * them has more to write and to compact. With the same share as the others
@@ -1392,13 +1394,20 @@ public:
      * Can be called again at any time after the store has started, from any
      * thread; a shard uses its new share from its next round on.
      *
-     * @param partitions The number of partitions of each shard
-     * (TableIdent::ShardIndex()). A shard without any counts as if it had one,
-     * so that it can still do IO.
-     * @return Whether the shares were set; false if @p partitions does not have
-     * one entry per shard, or if the store is not running.
+     * @param partition_ids The partitions (TableIdent::partition_id_); an id
+     * can occur more than once, for several tables. Empty if they are unknown,
+     * as before the first call. A shard gets a small share of what it has no
+     * partition for, so that it can still do IO.
+     * @return Whether the shares were set; false if the store is not running.
      */
-    bool SetPartitionsPerShard(const std::vector<uint32_t> &partitions);
+    bool SetPartitions(const std::vector<uint32_t> &partition_ids);
+
+    /**
+     * @brief The disk that a partition is on.
+     * @param partition_id The partition (TableIdent::partition_id_).
+     * @return Its index in KvOptions::store_path; 0 without any.
+     */
+    size_t DiskOf(uint32_t partition_id) const;
 
     /**
      * @brief Announces that the user of this store starts to write what
@@ -1464,11 +1473,18 @@ public:
 
 private:
     /**
-     * @brief Calls a function with the write pace of every shard that has one.
-     * Does nothing if the store is not running.
+     * @brief Calls a function with the write pace of every shard for each
+     * disk. Does nothing if the store is not running.
      * @param call The function.
      */
     void ForEachPace(const std::function<void(WritePace &)> &call);
+
+    /**
+     * @brief Does what SetPartitions() says, whether the store runs or not.
+     * The shards must exist.
+     * @param partition_ids As there.
+     */
+    void DivideDiskLimits(const std::vector<uint32_t> &partition_ids);
 
     /**
      * @brief Runs an AttachShardRequest on one worker shard and waits for it.

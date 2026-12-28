@@ -55,19 +55,23 @@ Responsibilities:
   meters issuance, so tokens are spent by sending and only time (refill)
   restores them. The budget is **partitioned by class**: foreground buckets
   refill at `(100 − rate_bg_ratio)%`, background (all write-path IO) at
-  `rate_bg_ratio%`. Reads of background tasks (`RateClass::BackgroundRead`) have
+  `rate_bg_ratio%`, or at `disk_write_limit_mbps` per disk with the foreground
+  getting the rest. The writes' buckets, waiting zone and pace exist per disk
+  (`RateBudget::DiskWrites`, `AdmitWrite`), refilled with the shard's share of
+  that disk's limit. Reads of background tasks (`RateClass::BackgroundRead`) have
   buckets of their own, filled with what does not fit into the full foreground
   buckets and with at least a tenth of the foreground's refill while they need
   it (`RefillReads`); a large garbage collection read leaves its debt there, so
-  no client read waits for it. Foreground may borrow background's idle surplus
-  (the other classes never borrow); admission is
+  no client read waits for it. Foreground may borrow the surplus of a disk
+  that no write waits for (the other classes never borrow); admission is
   peek-and-grant — the refill charges the FIFO head's recorded cost before
   waking it. The background rate can be lower than its share: if the application
   announces its checkpoints (`EloqStore::BeginCheckpoint()`), a `WritePace` per
-  shard spreads the writes of each over the time until the next one, corrected
+  shard and disk spreads the writes of each over the time until the next one, corrected
   once per second from `RefillAndWake`, and the foreground gets the rest.
   Per-disk limits (`disk_rate_limit_iops`/`disk_rate_limit_mbps`, on
-  by default) are divided across shards (`× store paths / num_threads`). A
+  by default) are divided across shards by their partitions
+  (`EloqStore::SetPartitions()`, until then evenly over all partition ids). A
   separate optional class-blind in-flight command window (`max_inflight_io`, off
   by default) is the only occupancy-style cap and *does* release per CQE in
   `PollComplete`; it charges 1 per page IO, `ceil(len / 256KB)` per merged write

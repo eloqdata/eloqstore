@@ -50,8 +50,8 @@ public:
      * @brief Ask for a compaction round of a partition. Called by a write
      * task of that partition, for the data store shard the task runs for.
      *
-     * The round is queued behind the partition's pending writes, unless the
-     * shard already runs KvOptions::max_compact_concurrency rounds: then the
+     * The round is queued behind the partition's pending writes, unless
+     * KvOptions::max_compact_concurrency rounds already run: then the
      * partition is put on a waiting list, keeps accepting writes, and its
      * round is queued when another round ends.
      * @param tbl_id The partition; it must have no round pending.
@@ -67,15 +67,32 @@ public:
      */
     void WaitForNextCompact(const TableIdent &tbl_id);
     /**
-     * @brief Whether a partition of this shard is waiting for a compaction
-     * round because the shard is at KvOptions::max_compact_concurrency. A
-     * running round polls this to make room once it may stop.
+     * @brief Whether another partition waits for the round of this one to end,
+     * because KvOptions::max_compact_concurrency rounds run. A running round
+     * polls this to make room once it may stop.
+     * @param tbl_id The partition of the running round.
      * @return true when the waiting list is not empty.
      */
-    bool HasWaitingCompact() const
+    bool HasWaitingCompact(const TableIdent &tbl_id) const
     {
-        return !compact_waiting_.empty();
+        return !LineOf(tbl_id).compact_waiting_.empty();
     }
+    /**
+     * @brief Whether a compaction round should end because it has had its turn
+     * on the disk, whatever garbage is left. A running round polls this.
+     *
+     * Only with KvOptions::max_write_tasks_per_disk, when other tasks wait for
+     * the disk. The turn is over once the round has written as much as the
+     * others wrote since the last round, and at least kMinCompactTurnBytes. So
+     * no checkpoint waits long for its disk, and compaction, which rewrites
+     * about as much as is written at the default file_amplify_factor, gets the
+     * half of the disk that it needs to keep up.
+     * @param tbl_id The partition of the running round.
+     * @return Whether to end the round and ask for another one.
+     */
+    bool CompactTurnIsOver(const TableIdent &tbl_id) const;
+    /** See CompactTurnIsOver(): about one batch of a checkpoint. */
+    static constexpr uint64_t kMinCompactTurnBytes = 16 << 20;
     /**
      * @brief Whether a write request of a partition is waiting for the write
      * task now running on it. A long write task (a compaction round) polls
@@ -268,8 +285,19 @@ private:
     {
         return !delayed_requests_.empty();
     }
+    /**
+     * @brief Puts a partition into the line for its disk if it has a request
+     * to run and none is running, and starts what can start.
+     * @param tbl_id The partition.
+     */
     void TryStartPendingWrite(const TableIdent &tbl_id);
+    /**
+     * @brief TryStartPendingWrite() for all partitions, and starts what waits
+     * in all lines and can start now.
+     */
     void TryDispatchPendingWrites();
+    /** @brief Starts what waits in the lines of all disks and can start. */
+    void StartWaitingWrites();
 
     /**
      * @brief Decides whether a request may run: its data store shard must be
@@ -460,9 +488,9 @@ private:
 
     /**
      * The write requests of one partition waiting for their turn. Writes to a
-     * partition run one at a time: TryStartPendingWrite starts the front
-     * request only while no write task of the partition is in flight, and
-     * OnTaskFinished starts the next one when that task ends.
+     * partition run one at a time: TryStartPendingWrite puts the partition into
+     * the line for its disk (DiskLine) only while no write task of it is in
+     * flight, and OnTaskFinished does so again when that task ends.
      */
     class PendingWriteQueue
     {
@@ -480,7 +508,7 @@ private:
         CleanExpiredRequest expire_req_;
         /**
          * True while a write task of this partition is in flight: set by
-         * TryStartPendingWrite when it hands the front request to ProcessReq
+         * StartFrontWrite when it hands the front request to ProcessReq
          * (reset at once if the task manager could not start a task) and
          * cleared by OnTaskFinished. The running request is no longer in the
          * queue, so an empty queue does not mean the partition is idle; this
@@ -488,12 +516,17 @@ private:
          * EvictDsShard).
          */
         bool running_{false};
+        /** Whether the partition waits in the line for its disk. */
+        bool in_line_{false};
+        /** Whether the running task counts in DiskLine::running_. */
+        bool counts_{false};
 
     private:
         WriteRequest *head_{nullptr};
         WriteRequest *tail_{nullptr};
     };
-    std::unordered_map<TableIdent, PendingWriteQueue> pending_queues_;
+    using PendingWrites = std::unordered_map<TableIdent, PendingWriteQueue>;
+    PendingWrites pending_queues_;
 
     /** A partition waiting for one of the shard's compaction rounds. */
     struct WaitingCompact
@@ -503,17 +536,69 @@ private:
         DsShardId ds_shard_id_{kUnsetDsShard};
     };
     /**
-     * Partitions whose internally triggered round counts against
-     * KvOptions::max_compact_concurrency: queued behind their partition's
-     * writes, or running. An entry goes stale when its round ends (finished,
-     * or refused because its data store shard is gone); ActiveCompactRounds
-     * drops the stale ones. Unused when the limit is 0.
+     * The background tasks of the partitions on one disk. Without
+     * KvOptions::max_write_tasks_per_disk there is one for all disks.
      */
-    std::vector<TableIdent> compact_active_;
-    /** Partitions waiting for a round, oldest first. */
-    std::deque<WaitingCompact> compact_waiting_;
-    /** The partitions in compact_waiting_, to keep each in it once. */
-    std::unordered_set<TableIdent> compact_waiting_set_;
+    struct DiskLine
+    {
+        /**
+         * Partitions with a request to run, whose turn it is not yet, oldest
+         * first. An entry is stale if the partition's queue is gone or does not
+         * say that it is in line.
+         */
+        std::deque<TableIdent> waiting_;
+        uint32_t running_{0};  ///< Tasks that run.
+        /**
+         * Partitions whose internally triggered round counts against
+         * KvOptions::max_compact_concurrency: queued behind their partition's
+         * writes, or running. An entry goes stale when its round ends
+         * (finished, or refused because its data store shard is gone);
+         * ActiveCompactRounds drops the stale ones. Unused when the limit is 0.
+         */
+        std::vector<TableIdent> compact_active_;
+        /** Partitions waiting for a round, oldest first. */
+        std::deque<WaitingCompact> compact_waiting_;
+        /** The partitions in compact_waiting_, to keep each in it once. */
+        std::unordered_set<TableIdent> compact_waiting_set_;
+        /**
+         * What the shard had written to the disk when the last compaction round
+         * started and ended (AsyncIoManager::WrittenBytes()).
+         */
+        uint64_t round_start_bytes_{0};
+        uint64_t round_end_bytes_{0};
+        /** What was written between the last two rounds. */
+        uint64_t between_rounds_bytes_{0};
+    };
+    /** One per disk with KvOptions::max_write_tasks_per_disk, or just one. */
+    std::vector<DiskLine> disk_lines_;
+    /** @brief The line that a partition waits in. */
+    const DiskLine &LineOf(const TableIdent &tbl_id) const;
+    /** @copydoc LineOf() */
+    DiskLine &LineOf(const TableIdent &tbl_id)
+    {
+        return const_cast<DiskLine &>(std::as_const(*this).LineOf(tbl_id));
+    }
+    /**
+     * @brief Refuses the requests at the front of a partition's queue that may
+     * not run any more (AdmitRequest()).
+     * @param it The partition's queue. It is dropped if no request is left.
+     * @return Whether one is left, which may run.
+     */
+    bool RefusePendingWrites(PendingWrites::iterator it);
+    /**
+     * @brief Starts the task for the front request of a partition's queue.
+     * @param pending_q The queue, not empty, without a running task.
+     * @param line Where the task counts; nullptr if it does not.
+     * @return Whether it was started; if not, the request is still in front.
+     */
+    bool StartFrontWrite(PendingWriteQueue &pending_q, DiskLine *line);
+    /**
+     * @brief Starts the tasks of the partitions in line while the disk may have
+     * another one.
+     * @param line The line.
+     */
+    void StartWaitingWrites(DiskLine &line);
+
     /** True while StartWaitingCompacts runs, to keep it from nesting. */
     bool starting_waiting_compacts_{false};
 
@@ -526,10 +611,11 @@ private:
     static bool CompactPending(PendingWriteQueue &pending_q);
     /**
      * @brief Number of internally triggered compaction rounds that are
-     * queued or running on this shard, after dropping the ones that ended.
+     * queued or running, after dropping the ones that ended.
+     * @param line The line of their disk.
      * @return The number of rounds counted against the limit.
      */
-    size_t ActiveCompactRounds();
+    size_t ActiveCompactRounds(DiskLine &line);
     /**
      * @brief Queue the embedded compaction request of a partition behind its
      * pending writes and count it against the limit.
@@ -538,10 +624,15 @@ private:
      */
     void QueueCompact(const TableIdent &tbl_id, DsShardId ds_shard_id);
     /**
-     * @brief Start rounds for waiting partitions while the shard is under
-     * its limit. Called whenever a round may have ended.
+     * @brief Start rounds for waiting partitions while there are fewer than
+     * the limit. Called whenever a round may have ended.
      */
     void StartWaitingCompacts();
+    /**
+     * @brief StartWaitingCompacts() for one disk.
+     * @param line Its line.
+     */
+    void StartWaitingCompacts(DiskLine &line);
 
     struct PendingReopenState
     {

@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -910,6 +911,8 @@ KvError EloqStore::StartInstance(std::string_view branch)
             return fail_start(err);
         }
     }
+
+    DivideDiskLimits({});
 
     if (cloud_service_)
     {
@@ -2971,30 +2974,100 @@ IoQosStats EloqStore::GetIoQosStats(size_t shard_id) const
     return io_mgr == nullptr ? IoQosStats{} : io_mgr->GetIoQosStats();
 }
 
-bool EloqStore::SetPartitionsPerShard(const std::vector<uint32_t> &partitions)
+bool EloqStore::SetPartitions(const std::vector<uint32_t> &partition_ids)
 {
-    if (partitions.size() != shards_.size() || IsStopped())
+    if (IsStopped())
     {
-        LOG(ERROR) << "Cannot divide the disk rate limit: got the partitions "
-                      "of "
-                   << partitions.size() << " shards, running shards: "
-                   << (IsStopped() ? 0 : shards_.size());
+        LOG(ERROR) << "Cannot divide the disk limits: the store is stopped";
         return false;
     }
-    uint32_t total = 0;
-    for (uint32_t count : partitions)
+    DivideDiskLimits(partition_ids);
+    return true;
+}
+
+size_t EloqStore::DiskOf(uint32_t partition_id) const
+{
+    return options_.store_path_lut.empty()
+               ? 0
+               : TableIdent({}, partition_id)
+                     .StorePathIndex(options_.store_path.size(),
+                                     options_.store_path_lut);
+}
+
+void EloqStore::DivideDiskLimits(const std::vector<uint32_t> &partition_ids)
+{
+    const uint16_t num_shards = static_cast<uint16_t>(shards_.size());
+    const size_t num_disks = std::max<size_t>(options_.store_path.size(), 1);
+    // Partitions of each shard, in all and per disk.
+    std::vector<uint32_t> of_shard(num_shards, 0);
+    std::vector<std::vector<uint32_t>> on_disk(
+        num_disks, std::vector<uint32_t>(num_shards, 0));
+    auto count = [&](uint32_t id)
     {
-        total += std::max<uint32_t>(count, 1);
+        const uint16_t shard_idx = TableIdent({}, id).ShardIndex(num_shards);
+        ++of_shard[shard_idx];
+        ++on_disk[DiskOf(id)][shard_idx];
+    };
+    if (partition_ids.empty())
+    {
+        // Shard and disk of the ids repeat after so many. Count several rounds,
+        // so that what a shard gets without a partition is little.
+        constexpr uint64_t kMinIds = 1 << 12;
+        constexpr uint64_t kMaxIds = 1 << 24;
+        const uint64_t round = std::lcm<uint64_t>(
+            num_shards, std::max<size_t>(options_.store_path_lut.size(), 1));
+        const uint64_t ids =
+            std::min((kMinIds + round - 1) / round * round, kMaxIds);
+        for (uint64_t id = 0; id < ids; ++id)
+        {
+            count(static_cast<uint32_t>(id));
+        }
     }
-    for (size_t i = 0; i < shards_.size(); ++i)
+    else
+    {
+        for (uint32_t id : partition_ids)
+        {
+            count(id);
+        }
+    }
+
+    // No partition counts as this part of one. It should not have to wait for
+    // ever if there is something to write after all, but what it does not
+    // write is lost to the others.
+    constexpr uint32_t kPerPartition = 16;
+    auto shares_of = [](const std::vector<uint32_t> &partitions)
+    {
+        std::vector<RateBudget::Share> shares;
+        shares.reserve(partitions.size());
+        uint32_t total = 0;
+        for (uint32_t cnt : partitions)
+        {
+            shares.push_back({.part_ = std::max(cnt * kPerPartition, 1u)});
+            total += shares.back().part_;
+        }
+        for (RateBudget::Share &share : shares)
+        {
+            share.total_ = total;
+        }
+        return shares;
+    };
+    const std::vector<RateBudget::Share> all = shares_of(of_shard);
+    std::vector<std::vector<RateBudget::Share>> writes(num_shards);
+    for (const std::vector<uint32_t> &partitions : on_disk)
+    {
+        const std::vector<RateBudget::Share> shares = shares_of(partitions);
+        for (uint16_t i = 0; i < num_shards; ++i)
+        {
+            writes[i].push_back(shares[i]);
+        }
+    }
+    for (uint16_t i = 0; i < num_shards; ++i)
     {
         if (shards_[i] != nullptr && shards_[i]->IoManager() != nullptr)
         {
-            shards_[i]->IoManager()->SetDiskShare(
-                std::max<uint32_t>(partitions[i], 1), total);
+            shards_[i]->IoManager()->SetDiskShares(all[i], writes[i]);
         }
     }
-    return true;
 }
 
 void EloqStore::ForEachPace(const std::function<void(WritePace &)> &call)
@@ -3005,12 +3078,9 @@ void EloqStore::ForEachPace(const std::function<void(WritePace &)> &call)
     }
     for (const auto &shard : shards_)
     {
-        AsyncIoManager *io_mgr =
-            shard == nullptr ? nullptr : shard->IoManager();
-        WritePace *pace = io_mgr == nullptr ? nullptr : io_mgr->Pace();
-        if (pace != nullptr)
+        if (shard != nullptr && shard->IoManager() != nullptr)
         {
-            call(*pace);
+            shard->IoManager()->ForEachPace(call);
         }
     }
 }

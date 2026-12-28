@@ -104,7 +104,7 @@ struct KvOptions
      * second (docs/design/io_qos.md M4). 0 disables the ops bucket. Each
      * shard's budget is disk_rate_limit_iops * store_path.size() /
      * num_threads, or in proportion to the shards' partitions once
-     * EloqStore::SetPartitionsPerShard() has been called (multiple store
+     * EloqStore::SetPartitions() has been called (multiple store
      * paths are assumed to be identical devices). Set to ~90-95% of the
      * disk's enforced ceiling (cloud disks are provisioned rate limits;
      * measure with deep-queue fio or read the provider's documented
@@ -160,6 +160,20 @@ struct KvOptions
      * share is a limit for writes alone. Clamped to [1, 99].
      */
     uint32_t rate_bg_ratio = 25;
+    /**
+     * @brief The most that is written to one disk (store_path), in MB
+     * (2^20 bytes) per second; 0 for rate_bg_ratio percent of the other disk
+     * limits.
+     *
+     * Some disks hold up all I/O for tens of milliseconds, reads too, once more
+     * is written to them in a short time than they can take. Below that
+     * amount they never do. What is over the limit waits in the store, where
+     * reads do not wait for it (docs/design/io_qos.md).
+     *
+     * Each shard writes to a disk in proportion to the partitions it has there
+     * (EloqStore::SetPartitions()).
+     */
+    uint64_t disk_write_limit_mbps = 0;
     /**
      * @brief Single class-blind cap on in-flight device commands per shard
      * (M4 companion). 0 = off. Smooths the rate bucket's burst release
@@ -258,6 +272,20 @@ struct KvOptions
      */
     uint32_t max_write_concurrency = 0;
     /**
+     * @brief The most background tasks that one shard runs for one disk
+     * (store_path) at a time: batch writes, compaction, garbage collection and
+     * everything else that changes a partition, except reopening it. The
+     * others wait in one line per disk, first come first served. 0 for no
+     * limit: only tasks of the same partition wait for each other.
+     *
+     * With a limit on what is written to a disk, tasks that run at the same
+     * time share it and all end late. One after another, each has it for
+     * itself: a batch write ends early and frees its memory. 1 suits a disk
+     * with a write limit. Without one, a single task may not keep the disk
+     * busy.
+     */
+    uint32_t max_write_tasks_per_disk = 0;
+    /**
      * @brief Maximum number of compaction rounds one shard runs at a time,
      * counting the rounds the store starts by itself (a partition's files
      * exceeded an amplification factor, or its value files are due for
@@ -272,6 +300,9 @@ struct KvOptions
      * partition's writes for longer.
      *
      * Rounds requested with a CompactRequest are not counted.
+     *
+     * With max_write_tasks_per_disk, this is the number for each disk of the
+     * shard.
      */
     uint32_t max_compact_concurrency = 1;
     /**
@@ -288,6 +319,9 @@ struct KvOptions
      * That has to be more than the partition's writes add in between, or the
      * garbage grows. Without key_log every round writes all key pages it
      * changes, so many small rounds would write them many times.
+     *
+     * With max_write_tasks_per_disk a round ends earlier if other tasks wait
+     * for the disk (Shard::CompactTurnIsOver()).
      */
     uint32_t max_compact_value_files = 16;
     /**

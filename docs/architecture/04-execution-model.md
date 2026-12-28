@@ -102,14 +102,15 @@ Scheduling primitives:
   locks; they park/wake coroutines). Used for FD open/close exclusion, pool
   exhaustion waits, upload completion, etc.
 - Rate-budget waits (`RateBudget::Acquire`, `async_io_manager.h`) — tasks park
-  on a per-class `WaitingZone` when admitting their page IO would drive the
+  on a per-class `WaitingZone` (writes: one per disk) when admitting their page IO would drive the
   shard's device rate budget (`disk_rate_limit_iops`/`disk_rate_limit_mbps`,
   M4) non-positive. Wakes are **refill-driven**, not completion-driven: the
   once-per-loop `RefillAndWake` (peek-and-grant — it charges the FIFO head's
   recorded cost before waking it) is the only wake source, so waiter progress
   depends only on the shard loop running, never on another task completing.
   Background tasks (`KvTask::IsBackground()`: BatchWrite, BackgroundWrite,
-  EvictFile, Prewarm) write on the background class share (`rate_bg_ratio`) and
+  EvictFile, Prewarm) write on the background class share (`rate_bg_ratio` or
+  `disk_write_limit_mbps`) and
   read on what foreground leaves of its share (at least a tenth of it), each on a
   separate FIFO zone; foreground may borrow background's idle surplus but
   background never borrows foreground's, so foreground's share is a hard
@@ -136,18 +137,37 @@ pools.
   and `StartTask` runs the coroutine body (first slice runs inline until it
   blocks on I/O).
 - **Write requests** (`!ReadOnly()`) are appended to the partition's
-  `PendingWriteQueue` and started by `TryStartPendingWrite` only if that
-  partition has no running write. **At most one write task runs per partition
+  `PendingWriteQueue`. If the partition has no running write,
+  `TryStartPendingWrite` puts it into the line for its disk (`DiskLine`), and
+  `StartWaitingWrites` starts the front request of the partitions in line, first
+  come first served. **At most one write task runs per partition
   at any time** — this is the engine's write-serialization point, sitting
-  above the coroutine layer. If the task pool is exhausted, the request stays
-  queued and `TryDispatchPendingWrites` retries when any write finishes.
+  above the coroutine layer. If the task pool is exhausted, the partition stays
+  in line and `TryDispatchPendingWrites` retries when any write finishes.
+
+**One line per disk.** With `max_write_tasks_per_disk` a shard runs at most so
+many write tasks for each disk at a time: batch writes, compaction, garbage
+collection and clean-ups of all partitions there, whoever asked for them. The
+other partitions wait in the disk's line, and one that still has requests when
+its task ends goes to the end of it. Without the option there is a single line
+in which nobody waits. A reopen does not use the line: it writes nothing, and
+reads may wait for it. What the line is for is in `docs/design/io_qos.md`.
+
+A compaction round could keep the disk for many seconds, so it ends early if
+others wait for the disk and it has written as much as they wrote since the last
+round, but at least 16 MB (`CompactTurnIsOver`; polled after each value file, and
+only by rounds that `max_compact_value_files` applies to). If the partition is
+still over its threshold, it asks for its next round as after a full one. So
+while both have work, compaction gets about half of the disk, which is what it
+needs at `file_amplify_factor` 2, where it moves at most as much as is written.
 
 Each `PendingWriteQueue` also embeds singleton internal requests
 (`compact_req_`, `local_gc_req_`, `expire_req_`): background maintenance for a
 partition is queued exactly like a user write and therefore serializes with
 user writes (see `AddPendingCompact` / `AddPendingTTL` / `AddPendingLocalGc`).
 
-**Compaction rounds are limited per shard.** At most
+**Compaction rounds are limited per shard**, or per disk of the shard with
+`max_write_tasks_per_disk` (all that follows is then per `DiskLine`). At most
 `max_compact_concurrency` (default 1, 0 = no limit) internally triggered
 rounds are queued or running on a shard at a time. `AddPendingCompact` does
 not queue the request of a partition that asks beyond that: it puts the
@@ -166,7 +186,7 @@ The rounds in use are not counted up and down. `ActiveCompactRounds` looks at
 the embedded requests of the partitions it queued (`compact_active_`) and
 drops those that are done again or whose queue is gone, because a round can
 end in two places: its task finishes (`OnTaskFinished`), or the request is
-refused in `TryStartPendingWrite` when its data store shard is detached or
+refused in `RefusePendingWrites` when its data store shard is detached or
 has expired. A waiting entry keeps the data store shard its round was asked
 for and is stamped with it when queued; detaching a shard drops its waiting
 entries. Rounds asked for with a `CompactRequest` are not counted.

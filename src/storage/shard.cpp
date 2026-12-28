@@ -75,7 +75,10 @@ Shard::Shard(EloqStore *store, size_t shard_id, uint32_t fd_limit)
       task_mgr_(&store->options_),
       stack_allocator_(store->options_.coroutine_stack_size),
       io_mgr_(AsyncIoManager::Instance(store, fd_limit)),
-      index_mgr_(io_mgr_.get())
+      index_mgr_(io_mgr_.get()),
+      disk_lines_(store->options_.max_write_tasks_per_disk == 0
+                      ? 1
+                      : std::max<size_t>(store->options_.store_path.size(), 1))
 {
     const auto &opts = store_->options_;
     if (!opts.global_registered_memories.empty())
@@ -509,15 +512,16 @@ void Shard::AddPendingCompact(const TableIdent &tbl_id)
     // and is failed when the shard is detached.
     const DsShardId ds_shard_id = ThdDsShard();
     const uint32_t limit = store_->Options().max_compact_concurrency;
-    if (limit != 0 && ActiveCompactRounds() >= limit)
+    DiskLine &line = LineOf(tbl_id);
+    if (limit != 0 && ActiveCompactRounds(line) >= limit)
     {
-        // The shard runs as many rounds as it may. The partition keeps
-        // taking writes; StartWaitingCompacts queues its round when another
-        // one ends. A partition that asks again while it waits stays where
-        // it is in the line.
-        if (compact_waiting_set_.insert(tbl_id).second)
+        // As many rounds run as may. The partition keeps taking writes;
+        // StartWaitingCompacts queues its round when another one ends. A
+        // partition that asks again while it waits stays where it is in the
+        // line.
+        if (line.compact_waiting_set_.insert(tbl_id).second)
         {
-            compact_waiting_.push_back({tbl_id, ds_shard_id});
+            line.compact_waiting_.push_back({tbl_id, ds_shard_id});
         }
         return;
     }
@@ -528,10 +532,34 @@ void Shard::WaitForNextCompact(const TableIdent &tbl_id)
 {
     // OnTaskFinished calls StartWaitingCompacts when the running round, the
     // caller, has ended.
-    if (compact_waiting_set_.insert(tbl_id).second)
+    DiskLine &line = LineOf(tbl_id);
+    if (line.compact_waiting_set_.insert(tbl_id).second)
     {
-        compact_waiting_.push_back({tbl_id, ThdDsShard()});
+        line.compact_waiting_.push_back({tbl_id, ThdDsShard()});
     }
+}
+
+const Shard::DiskLine &Shard::LineOf(const TableIdent &tbl_id) const
+{
+    return disk_lines_.size() == 1 ? disk_lines_.front()
+                                   : disk_lines_[io_mgr_->DiskOf(tbl_id)];
+}
+
+bool Shard::CompactTurnIsOver(const TableIdent &tbl_id) const
+{
+    if (store_->Options().max_write_tasks_per_disk == 0)
+    {
+        return false;
+    }
+    const DiskLine &line = LineOf(tbl_id);
+    if (line.waiting_.empty() && !HasWaitingWrite(tbl_id))
+    {
+        return false;
+    }
+    const uint64_t written = io_mgr_->WrittenBytes(io_mgr_->DiskOf(tbl_id)) -
+                             line.round_start_bytes_;
+    return written >=
+           std::max(line.between_rounds_bytes_, kMinCompactTurnBytes);
 }
 
 void Shard::QueueCompact(const TableIdent &tbl_id, DsShardId ds_shard_id)
@@ -555,7 +583,7 @@ void Shard::QueueCompact(const TableIdent &tbl_id, DsShardId ds_shard_id)
     {
         // Both callers have just dropped the stale entries, so the partition
         // is not in the list.
-        compact_active_.push_back(tbl_id);
+        LineOf(tbl_id).compact_active_.push_back(tbl_id);
     }
 }
 
@@ -569,29 +597,39 @@ bool Shard::CompactPending(PendingWriteQueue &pending_q)
 #endif
 }
 
-size_t Shard::ActiveCompactRounds()
+size_t Shard::ActiveCompactRounds(DiskLine &line)
 {
     // A round is over when its request is done again or its queue, which
     // holds the request, is gone. Looking at the requests, instead of
     // counting rounds up and down, leaves no path on which a slot can leak:
     // a round can end in OnTaskFinished or be refused in
-    // TryStartPendingWrite.
-    std::erase_if(compact_active_,
+    // RefusePendingWrites.
+    std::erase_if(line.compact_active_,
                   [this](const TableIdent &tbl_id)
                   {
                       auto it = pending_queues_.find(tbl_id);
                       return it == pending_queues_.end() ||
                              !CompactPending(it->second);
                   });
-    return compact_active_.size();
+    return line.compact_active_.size();
 }
 
 void Shard::StartWaitingCompacts()
 {
-    if (compact_waiting_.empty() || starting_waiting_compacts_)
+    if (starting_waiting_compacts_)
     {
         return;
     }
+    starting_waiting_compacts_ = true;
+    for (DiskLine &line : disk_lines_)
+    {
+        StartWaitingCompacts(line);
+    }
+    starting_waiting_compacts_ = false;
+}
+
+void Shard::StartWaitingCompacts(DiskLine &line)
+{
     const auto status = store_->status_.load(std::memory_order_relaxed);
     if (status == EloqStore::Status::Stopping ||
         status == EloqStore::Status::Stopped)
@@ -599,18 +637,17 @@ void Shard::StartWaitingCompacts()
         // The store is shutting down and waits for the tasks that run, so no
         // further round is started. A partition that is still over its
         // threshold asks again at its next write.
-        compact_waiting_.clear();
-        compact_waiting_set_.clear();
+        line.compact_waiting_.clear();
+        line.compact_waiting_set_.clear();
         return;
     }
-    starting_waiting_compacts_ = true;
     const uint32_t limit = store_->Options().max_compact_concurrency;
-    while (!compact_waiting_.empty() &&
-           (limit == 0 || ActiveCompactRounds() < limit))
+    while (!line.compact_waiting_.empty() &&
+           (limit == 0 || ActiveCompactRounds(line) < limit))
     {
-        const WaitingCompact waiting = compact_waiting_.front();
-        compact_waiting_.pop_front();
-        compact_waiting_set_.erase(waiting.tbl_id_);
+        const WaitingCompact waiting = line.compact_waiting_.front();
+        line.compact_waiting_.pop_front();
+        line.compact_waiting_set_.erase(waiting.tbl_id_);
         // The partition may have no write in flight, hence no queue.
         auto [it, inserted] = pending_queues_.try_emplace(waiting.tbl_id_);
         (void) inserted;
@@ -624,7 +661,6 @@ void Shard::StartWaitingCompacts()
         // gone is refused here, and the next partition gets the slot.
         TryStartPendingWrite(waiting.tbl_id_);
     }
-    starting_waiting_compacts_ = false;
 }
 
 bool Shard::HasWaitingWrite(const TableIdent &tbl_id) const
@@ -833,30 +869,103 @@ void Shard::TryStartPendingWrite(const TableIdent &tbl_id)
         return;
     }
     PendingWriteQueue &pending_q = it->second;
-    while (!pending_q.running_ && !pending_q.Empty())
+    // An empty queue stays: one of its embedded requests may be on its way back
+    // to it (RetryOomRequest).
+    if (pending_q.running_ || pending_q.in_line_ || pending_q.Empty() ||
+        !RefusePendingWrites(it))
     {
+        return;
+    }
+    // A reopen writes nothing, and reads may wait for it.
+    if (pending_q.Front()->Type() == RequestType::Reopen &&
+        StartFrontWrite(pending_q, nullptr))
+    {
+        return;
+    }
+    pending_q.in_line_ = true;
+    DiskLine &line = LineOf(tbl_id);
+    line.waiting_.push_back(tbl_id);
+    StartWaitingWrites(line);
+}
+
+bool Shard::RefusePendingWrites(PendingWrites::iterator it)
+{
+    PendingWriteQueue &pending_q = it->second;
+    while (!pending_q.Empty())
+    {
+        // Taken out first: a refused request is completed, and its owner may
+        // free it. The embedded internal requests just become done again.
         WriteRequest *req = pending_q.PopFront();
-        assert(req != nullptr);
-        // A request queued for a partition whose data store shard has been
-        // detached or has expired since is failed here, and the next one is
-        // tried. The embedded internal requests just become done again.
-        if (!AdmitRequest(req))
+        if (AdmitRequest(req))
+        {
+            pending_q.PushFront(req);
+            return true;
+        }
+    }
+    // No task will finish on this queue and drop it in OnTaskFinished.
+    pending_queues_.erase(it);
+    return false;
+}
+
+bool Shard::StartFrontWrite(PendingWriteQueue &pending_q, DiskLine *line)
+{
+    WriteRequest *req = pending_q.PopFront();
+    assert(req != nullptr && !pending_q.running_);
+    pending_q.running_ = true;
+    if (!ProcessReq(req))
+    {
+        pending_q.running_ = false;
+        pending_q.PushFront(req);
+        return false;
+    }
+    pending_q.counts_ = line != nullptr;
+    if (line != nullptr)
+    {
+        ++line->running_;
+        if (req->Type() == RequestType::Compact)
+        {
+            line->round_start_bytes_ =
+                io_mgr_->WrittenBytes(io_mgr_->DiskOf(req->TableId()));
+            line->between_rounds_bytes_ =
+                line->round_start_bytes_ - line->round_end_bytes_;
+        }
+    }
+    return true;
+}
+
+void Shard::StartWaitingWrites(DiskLine &line)
+{
+    const uint32_t limit = store_->Options().max_write_tasks_per_disk;
+    while (!line.waiting_.empty() && (limit == 0 || line.running_ < limit))
+    {
+        const TableIdent tbl_id = std::move(line.waiting_.front());
+        line.waiting_.pop_front();
+        auto it = pending_queues_.find(tbl_id);
+        if (it == pending_queues_.end() || !it->second.in_line_)
         {
             continue;
         }
-        pending_q.running_ = true;
-        if (!ProcessReq(req))
+        it->second.in_line_ = false;
+        // Its data store shard may be gone since it got into the line.
+        if (!RefusePendingWrites(it))
         {
-            pending_q.running_ = false;
-            pending_q.PushFront(req);
+            continue;
         }
-        return;
+        if (!StartFrontWrite(it->second, &line))
+        {
+            // The shard is at max_write_concurrency.
+            it->second.in_line_ = true;
+            line.waiting_.push_front(tbl_id);
+            return;
+        }
     }
-    if (!pending_q.running_ && pending_q.Empty())
+}
+
+void Shard::StartWaitingWrites()
+{
+    for (DiskLine &line : disk_lines_)
     {
-        // Every queued request was refused, so no task will finish on this
-        // queue and erase it in OnTaskFinished; drop it here.
-        pending_queues_.erase(it);
+        StartWaitingWrites(line);
     }
 }
 
@@ -935,9 +1044,13 @@ void Shard::FailPendingRequestsOf(DsShardId ds_shard_id)
     }
     for (const TableIdent &tbl_id : tables)
     {
-        // TryStartPendingWrite refuses every queued request (AdmitRequest)
-        // and erases the emptied queue.
-        TryStartPendingWrite(tbl_id);
+        // Refuses every queued request and drops the emptied queue. A place
+        // that it has in the line for its disk goes stale.
+        auto it = pending_queues_.find(tbl_id);
+        if (it != pending_queues_.end() && RefusePendingWrites(it))
+        {
+            TryStartPendingWrite(tbl_id);
+        }
     }
 
     // Reopen states whose driver is not running: fail the waiters and drop the
@@ -985,16 +1098,19 @@ void Shard::FailPendingRequestsOf(DsShardId ds_shard_id)
 
     // Partitions of that shard waiting for a compaction round: their rounds
     // would be refused. The rounds refused above freed their slots.
-    std::erase_if(compact_waiting_,
-                  [&](const WaitingCompact &waiting)
-                  {
-                      if (waiting.ds_shard_id_ != ds_shard_id)
+    for (DiskLine &line : disk_lines_)
+    {
+        std::erase_if(line.compact_waiting_,
+                      [&](const WaitingCompact &waiting)
                       {
-                          return false;
-                      }
-                      compact_waiting_set_.erase(waiting.tbl_id_);
-                      return true;
-                  });
+                          if (waiting.ds_shard_id_ != ds_shard_id)
+                          {
+                              return false;
+                          }
+                          line.compact_waiting_set_.erase(waiting.tbl_id_);
+                          return true;
+                      });
+    }
     StartWaitingCompacts();
 }
 
@@ -1111,6 +1227,7 @@ void Shard::TryDispatchPendingWrites()
     {
         TryStartPendingWrite(tbl_id);
     }
+    StartWaitingWrites();
 }
 
 bool Shard::ProcessReq(KvRequest *req)
@@ -1758,6 +1875,18 @@ void Shard::OnTaskFinished(KvTask *task)
             }
         }
         pending_q.running_ = false;
+        if (pending_q.counts_)
+        {
+            pending_q.counts_ = false;
+            DiskLine &line = LineOf(wtask->TableId());
+            assert(line.running_ > 0);
+            --line.running_;
+            if (req->Type() == RequestType::Compact)
+            {
+                line.round_end_bytes_ =
+                    io_mgr_->WrittenBytes(io_mgr_->DiskOf(wtask->TableId()));
+            }
+        }
         if (pending_q.Empty())
         {
             // The internal compact / file-gc / local-gc / clean-expired
@@ -1787,15 +1916,19 @@ void Shard::OnTaskFinished(KvTask *task)
 
     task_mgr_.FreeTask(task);
 
+    // The request of a partition that failed comes back to its queue, which is
+    // left alone until then. Other partitions may have waited for the disk.
     if (__builtin_expect(oom_retry, 0))
     {
         RetryOomRequest(req);
+        StartWaitingWrites();
         return;
     }
 
     if (__builtin_expect(auto_reopen, 0))
     {
         EnqueueReopenWaiter(req, /*at_once=*/true);
+        StartWaitingWrites();
         return;
     }
 

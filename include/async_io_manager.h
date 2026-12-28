@@ -4,11 +4,13 @@
 #include <liburing.h>
 #include <sys/types.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -85,10 +87,11 @@ enum class RateClass : uint8_t
  * it just drives the balance into debt that subsequent refills pay off
  * before the next admission.
  *
- * The budget is PARTITIONED by class, not shared: foreground buckets
- * refill at (100 - rate_bg_ratio) percent of the rate and are charged
- * only by foreground IO; background buckets refill at rate_bg_ratio
- * percent and are charged by all write-path IO. A shared balance was tried
+ * The budget is PARTITIONED by class, not shared: background buckets are
+ * charged by all write-path IO and refill at the part of the rate that
+ * writes may use (rate_bg_ratio percent, or disk_write_limit_mbps);
+ * foreground buckets refill at the rest and are charged only by
+ * foreground IO. A shared balance was tried
  * first and rejected: one large background debit (a merged write charged at
  * the device's accounting granularity) drove the common balance negative and
  * stalled every foreground read behind the write's debt for ~0.5 ms per MB
@@ -103,6 +106,12 @@ enum class RateClass : uint8_t
  * share is a guarantee against background, and symmetric borrowing
  * measurably collapsed that guarantee (see CanAdmit).
  *
+ * Writes have their buckets, their waiters and their pace per disk. A disk
+ * that gets more writes than it can take holds up its reads, however little
+ * the others write, so a limit on the sum does not protect it. Each shard has
+ * a fixed share of every disk's limit, in proportion to the partitions it has
+ * there, so the shards keep a disk's limit without knowing of each other.
+ *
  * Reads of background tasks have buckets of their own, without a rate of
  * their own: they get what foreground leaves of its share, that is, the
  * refill that finds the foreground bucket full. One garbage collection read
@@ -112,7 +121,7 @@ enum class RateClass : uint8_t
  * at least kBgReadMinPct percent of the foreground's refill, so that a
  * foreground that uses its whole share cannot stop garbage collection.
  *
- * Within their share writes keep the pace that the checkpoints set
+ * Within their share of a disk writes keep the pace that the checkpoints set
  * (WritePace). What they do not use of the share goes to the foreground, so
  * the classes together always get the whole rate.
  *
@@ -135,46 +144,99 @@ enum class RateClass : uint8_t
 class RateBudget
 {
 public:
+    /** The limits that all shards share. */
+    struct Limits
+    {
+        uint64_t ops_{0};    ///< Operations per second of a disk; 0 for none.
+        uint64_t bytes_{0};  ///< Bytes per second of a disk; 0 for none.
+        /** Percentage of both that writes get, without write_bytes_. */
+        uint32_t write_pct_{25};
+        /** Bytes per second that may be written to a disk; 0 for write_pct_. */
+        uint64_t write_bytes_{0};
+        /** Bytes written per operation that the writes are charged. */
+        uint32_t write_unit_{4096};
+        /** Capacity of the buckets, in milliseconds of refill. */
+        uint32_t burst_ms_{2};
+    };
+
+    /** A shard's part of something that all shards share. */
+    struct Share
+    {
+        uint32_t part_{0};   ///< This shard's part.
+        uint32_t total_{0};  ///< The parts of all shards together.
+    };
+
     /**
-     * @brief Sets the limit that all shards share, of which this shard gets
-     * its share (SetShare()), at first all of it.
-     * @param ops_per_sec Operations per second; 0 for no such limit.
-     * @param bytes_per_sec Bytes per second; 0 for no such limit.
-     * @param burst_ms Capacity of the buckets, in milliseconds of refill.
-     * @param bg_ratio_pct Percentage of the shard's rates that background
-     * writes get.
+     * @param disks The number of disks.
      */
-    void SetRates(uint64_t ops_per_sec,
-                  uint64_t bytes_per_sec,
-                  uint32_t burst_ms,
-                  uint32_t bg_ratio_pct);
+    explicit RateBudget(size_t disks = 1) : disks_(std::max<size_t>(disks, 1))
+    {
+    }
+
     /**
-     * @brief Sets this shard's share of the limit to @p part / @p total. Can
+     * @brief Sets the limits, of which this shard gets its shares, at first
+     * all of them.
+     * @param limits The limits.
+     */
+    void SetLimits(const Limits &limits);
+    /**
+     * @brief Sets this shard's share of the limits. Can be called from any
+     * thread; the next refill applies it.
+     * @param share The share; its part is at least 1. It is also the shard's
+     * share of what may be written to each disk, unless SetWriteShare() was
+     * called for the disk.
+     */
+    void SetShare(Share share);
+    /**
+     * @brief Sets this shard's share of what may be written to one disk. Can
      * be called from any thread; the next refill applies it.
-     * @param part This shard's part, at least 1.
-     * @param total The parts of all shards together, at least @p part.
+     * @param disk The disk.
+     * @param share The share; its part is at least 1.
      */
-    void SetShare(uint32_t part, uint32_t total);
+    void SetWriteShare(size_t disk, Share share);
+    /** @brief Whether there is any limit. */
     bool Enabled() const
     {
-        return fg_ops_rate_ != 0 || fg_bytes_rate_ != 0 || bg_ops_rate_ != 0 ||
-               bg_bytes_rate_ != 0;
+        return limits_.ops_ != 0 || limits_.bytes_ != 0 ||
+               limits_.write_bytes_ != 0;
     }
-    void Acquire(uint32_t ops, uint64_t bytes, RateClass io_class);
+    /**
+     * @brief Waits until the running task may send an IO, and charges it.
+     * @param ops Its cost in operations.
+     * @param bytes Its cost in bytes.
+     * @param io_class Who pays for it.
+     * @param disk The disk; only matters for writes.
+     */
+    void Acquire(uint32_t ops,
+                 uint64_t bytes,
+                 RateClass io_class,
+                 size_t disk = 0);
+    /**
+     * @brief Credits all buckets with the time since the last call and lets
+     * those go on that can.
+     * @param now_us The time.
+     */
     void RefillAndWake(uint64_t now_us);
 
     /**
-     * @brief The pace of the shard's writes, to announce checkpoints to.
+     * @brief The pace of the shard's writes to a disk, to announce checkpoints
+     * to.
+     * @param disk The disk.
      * @return The object; lives as long as this one.
      */
-    WritePace &Pace()
+    WritePace &Pace(size_t disk = 0)
     {
-        return write_pace_;
+        return disks_[disk].pace_;
+    }
+    /** @brief The number of disks. */
+    size_t Disks() const
+    {
+        return disks_.size();
     }
 
     /**
-     * @brief The part of their share of the rate that writes may use now. Can
-     * be called from any thread.
+     * @brief The part of their share of the rate that writes may use now, over
+     * all disks. Can be called from any thread.
      * @return More than 0, at most 1.
      */
     double AppliedPace() const
@@ -186,23 +248,28 @@ public:
      * @brief Admission test with asymmetric borrow-when-idle.
      *
      * A class is admissible on its own positive balances; foreground
-     * additionally on background's — while background has NO waiters (the
-     * instant its demand appears, lending stops) and a positive balance
-     * (surplus is lent, debt is never transferred). The borrow debit
-     * lands on background's buckets, so its refill repays the loan and it
+     * additionally on those of the writes to a disk that NO write waits for
+     * (the instant its demand appears, lending stops) and that has a positive
+     * balance (surplus is lent, debt is never transferred). The borrow debit
+     * lands on that disk's buckets, so its refill repays the loan and it
      * restarts at worst one IO-cost below zero. The other classes never
      * borrow.
      *
      * @param io_class The class requesting admission.
+     * @param disk The disk; only matters for writes.
      * @return True if an acquisition of this class may proceed now.
      */
-    bool CanAdmit(RateClass io_class) const;
+    bool CanAdmit(RateClass io_class, size_t disk = 0) const;
 
     /**
      * Percentage of the foreground's refill that background reads get while
      * they need it, whatever foreground uses.
      */
     static constexpr uint32_t kBgReadMinPct = 10;
+
+    /** The largest part of a limit that writes can get, for the foreground to
+     * always have some. */
+    static constexpr double kMaxWritePart = 0.99;
 
     IoQosStats::Rate Stats() const
     {
@@ -218,7 +285,7 @@ public:
                 bg_blocked_us_.load(std::memory_order_relaxed),
                 bg_admitted_ops_.load(std::memory_order_relaxed),
                 bg_admitted_bytes_.load(std::memory_order_relaxed),
-                bg_borrowed_ops_.load(std::memory_order_relaxed)};
+                0};
     }
     /** @brief The counters of the reads of background tasks. */
     IoQosStats::Rate BgReadStats() const
@@ -233,22 +300,70 @@ public:
 private:
     static constexpr int64_t kScale = 1'000'000;
 
-    /**
-     * @brief Sets the rates of the classes to this shard's share of the limit.
-     * The balances stay: the next refill caps them at the new capacity.
-     * @param share The share, as in share_.
-     */
-    void ApplyShare(uint64_t share);
-    /**
-     * @brief Sets the rates of the classes from their shares and the pace of
-     * the writes.
-     */
-    void ApplyPace();
+    /** The shard's writes to one disk. */
+    struct DiskWrites
+    {
+        /** See SetWriteShare(), as a packed Share; 0 if not called yet. */
+        std::atomic<uint64_t> share_{0};
+        uint64_t applied_share_{0};  ///< The share that the rates are for.
+        // Per second, 0 for no limit: what the shard may write at the full
+        // pace, and at the pace that is applied now.
+        uint64_t full_ops_{0};
+        uint64_t full_bytes_{0};
+        uint64_t ops_rate_{0};
+        uint64_t bytes_rate_{0};
+        // Scaled balances (1 token = kScale units); may go negative (debt).
+        int64_t ops_bal_{0};
+        int64_t bytes_bal_{0};
+        uint64_t written_ops_{0};    ///< Admitted so far.
+        uint64_t written_bytes_{0};  ///< The same in bytes.
+        WritePace pace_;
+        WaitingZone waiting_;
+
+        /** @brief Whether the balances are positive. */
+        bool Positive() const
+        {
+            return (ops_rate_ == 0 || ops_bal_ > 0) &&
+                   (bytes_rate_ == 0 || bytes_bal_ > 0);
+        }
+        /**
+         * @brief Takes the cost of an IO from the balances of the limited
+         * dimensions. The others are never refilled, so they would run down
+         * for ever.
+         */
+        void Debit(int64_t ops_cost, int64_t bytes_cost)
+        {
+            ops_bal_ -= ops_rate_ != 0 ? ops_cost : 0;
+            bytes_bal_ -= bytes_rate_ != 0 ? bytes_cost : 0;
+        }
+    };
 
     /**
-     * @brief Whether the class's own balances are all positive.
+     * @brief Sets what the shard gets of the limits from its shares. The
+     * balances stay: the next refill caps them at the new capacity.
+     */
+    void ApplyShares();
+    /**
+     * @brief Sets the rates of the classes from their shares and the pace of
+     * the writes to each disk.
+     */
+    void ApplyPace();
+    /**
+     * @brief Takes new shares, if there are any, and lets each disk's pace
+     * take its next step if it is due.
+     * @param now_us The time.
+     */
+    void UpdateRates(uint64_t now_us);
+
+    /**
+     * @brief Whether the balances of a class of reads are all positive.
      */
     bool Positive(RateClass io_class) const;
+    /**
+     * @brief The disk whose writes lend to the foreground now (CanAdmit()).
+     * @return Its writes; nullptr if none can.
+     */
+    const DiskWrites *Lender() const;
     /**
      * @brief Splits a refill of the foreground's share between the
      * foreground bucket and the background read bucket of one dimension.
@@ -265,15 +380,15 @@ private:
                      uint64_t rate,
                      uint64_t elapsed_us);
     /**
-     * @brief The waiting tasks of a class.
+     * @brief The waiting tasks of a class, for writes those of one disk.
      */
-    WaitingZone &Zone(RateClass io_class);
+    WaitingZone &Zone(RateClass io_class, size_t disk);
     /**
      * @brief Charge @p ops / @p bytes to the granting balances (own, or
      * the lender's when borrowing) and update the class's counters. Debt
      * semantics: balances may go negative.
      */
-    void Charge(uint32_t ops, uint64_t bytes, RateClass io_class);
+    void Charge(uint32_t ops, uint64_t bytes, RateClass io_class, size_t disk);
     /**
      * @brief Peek-and-grant admission for the class's FIFO: while the
      * class is admissible, charge the head waiter's recorded cost
@@ -282,34 +397,26 @@ private:
      * does nothing — this is the only waker of the rate zones, so a wake
      * means the charge already happened.
      */
-    void GrantWaiters(RateClass io_class);
+    void GrantWaiters(RateClass io_class, size_t disk = 0);
 
-    uint64_t limit_ops_{0};     ///< Operations per second of all shards.
-    uint64_t limit_bytes_{0};   ///< Bytes per second of all shards.
-    uint32_t bg_ratio_pct_{1};  ///< See SetRates().
-    /** See SetShare(): the part in the upper 32 bits, the total in the lower.
-     */
+    Limits limits_;
+    /** See SetShare(), as a packed Share. */
     std::atomic<uint64_t> share_{(uint64_t{1} << 32) | 1};
     uint64_t applied_share_{0};  ///< The share that the rates are for.
     /** Per second, what the foreground has if writes use their whole share. */
     uint64_t fg_ops_share_{0};
-    uint64_t fg_bytes_share_{0};  ///< The same in bytes.
-    uint64_t bg_ops_share_{0};    ///< Operations per second for writes.
-    uint64_t bg_bytes_share_{0};  ///< Bytes per second for writes.
-    WritePace write_pace_;
-    std::atomic<double> applied_pace_{1};  ///< The pace that the rates are for.
-    // Per-class token rates per second; 0 disables that bucket.
+    uint64_t fg_bytes_share_{0};           ///< The same in bytes.
+    std::atomic<double> applied_pace_{1};  ///< See AppliedPace().
+    /** The writes to each disk; never grows. */
+    std::vector<DiskWrites> disks_;
+    // The foreground's rates per second; 0 disables that bucket.
     uint64_t fg_ops_rate_{0};
     uint64_t fg_bytes_rate_{0};
-    uint64_t bg_ops_rate_{0};
-    uint64_t bg_bytes_rate_{0};
     uint64_t burst_us_{0};        // bucket capacity, microseconds of refill
     uint64_t last_refill_us_{0};  // 0 = first refill pending
     // Scaled balances (1 token = kScale units); may go negative (debt).
     int64_t fg_ops_bal_{0};
     int64_t fg_bytes_bal_{0};
-    int64_t bg_ops_bal_{0};
-    int64_t bg_bytes_bal_{0};
     // Refilled from the foreground's rates, see RefillReads.
     int64_t bg_read_ops_bal_{0};
     int64_t bg_read_bytes_bal_{0};
@@ -329,11 +436,9 @@ private:
     std::atomic<uint64_t> bg_read_blocked_us_{0};
     std::atomic<uint64_t> bg_read_admitted_ops_{0};
     std::atomic<uint64_t> bg_read_admitted_bytes_{0};
-    // Ops admitted from the other class's surplus (borrow-when-idle).
+    // Ops admitted from the writes' surplus (borrow-when-idle).
     std::atomic<uint64_t> borrowed_ops_{0};
-    std::atomic<uint64_t> bg_borrowed_ops_{0};
     WaitingZone waiting_;          // foreground waiters
-    WaitingZone bg_waiting_;       // background waiters
     WaitingZone bg_read_waiting_;  // background read waiters
 };
 
@@ -606,26 +711,53 @@ public:
     }
 
     /**
-     * @brief Sets this shard's share of the disk rate limit to @p part /
-     * @p total (RateBudget::SetShare()). Can be called from any thread. Does
-     * nothing in managers without budgets.
-     * @param part This shard's part, at least 1.
-     * @param total The parts of all shards together.
+     * @brief Sets this shard's shares of the disk rate limits. Can be called
+     * from any thread. Does nothing in managers without budgets.
+     * @param all Its share of all limits together (RateBudget::SetShare()).
+     * @param writes Its share of what may be written to each disk
+     * (RateBudget::SetWriteShare()); one for each store path.
      */
-    virtual void SetDiskShare(uint32_t part, uint32_t total)
+    virtual void SetDiskShares(RateBudget::Share all,
+                               const std::vector<RateBudget::Share> &writes)
     {
-        (void) part;
-        (void) total;
+        (void) all;
+        (void) writes;
     }
 
     /**
-     * @brief The pace of this shard's writes, to announce checkpoints to.
-     * @return The object, which can be used from any thread; null in managers
-     * without budgets.
+     * @brief Hands out the paces of this shard's writes to each disk, to
+     * announce checkpoints to. There are none in managers without budgets.
+     * @param call Called for each; can use it from any thread.
      */
-    virtual WritePace *Pace()
+    virtual void ForEachPace(const std::function<void(WritePace &)> &call)
     {
-        return nullptr;
+        (void) call;
+    }
+
+    /**
+     * @brief The disk that holds a partition.
+     * @param tbl_id The partition.
+     * @return Its index in KvOptions::store_path; 0 without any.
+     */
+    size_t DiskOf(const TableIdent &tbl_id) const
+    {
+        return options_ == nullptr || options_->store_path_lut.empty()
+                   ? 0
+                   : tbl_id.StorePathIndex(options_->store_path.size(),
+                                           options_->store_path_lut);
+    }
+
+    /**
+     * @brief How much this shard has written to a disk. Only for the shard's
+     * thread.
+     * @param disk The disk (DiskOf()).
+     * @return Bytes of data files, value files and segment files; 0 in managers
+     * without files.
+     */
+    virtual uint64_t WrittenBytes(size_t disk) const
+    {
+        (void) disk;
+        return 0;
     }
 
     /**
@@ -1701,6 +1833,8 @@ public:
     uint32_t prepared_sqe_{0};
 
     RateBudget rate_budget_;
+    /** See WrittenBytes(); one for each store path. */
+    std::vector<uint64_t> written_bytes_;
     // Single class-blind in-flight device-command window (max_inflight_io;
     // see AcquireIoWindow). 0 cap = disabled. The shard thread is the only
     // writer; atomics (relaxed) allow cross-thread stats sampling.
@@ -1845,15 +1979,36 @@ public:
         return tail_scratch_acquire_count_;
     }
 
-    void SetDiskShare(uint32_t part, uint32_t total) override
+    void SetDiskShares(RateBudget::Share all,
+                       const std::vector<RateBudget::Share> &writes) override
     {
-        rate_budget_.SetShare(part, total);
+        rate_budget_.SetShare(all);
+        for (size_t disk = 0; disk < writes.size(); ++disk)
+        {
+            rate_budget_.SetWriteShare(disk, writes[disk]);
+        }
     }
 
-    WritePace *Pace() override
+    void ForEachPace(const std::function<void(WritePace &)> &call) override
     {
-        return &rate_budget_.Pace();
+        for (size_t disk = 0; disk < rate_budget_.Disks(); ++disk)
+        {
+            call(rate_budget_.Pace(disk));
+        }
     }
+
+    uint64_t WrittenBytes(size_t disk) const override
+    {
+        return written_bytes_[disk];
+    }
+
+    /**
+     * @brief Waits until the running task may write to a partition's disk.
+     * @param tbl_id The partition.
+     * @param ops The cost in operations.
+     * @param bytes How much is written; 0 for a sync.
+     */
+    void AdmitWrite(const TableIdent &tbl_id, uint32_t ops, uint64_t bytes);
 
     IoQosStats GetIoQosStats() const override
     {

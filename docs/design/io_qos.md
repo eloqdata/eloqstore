@@ -299,7 +299,7 @@ shard_bytes = disk_rate_limit_mbps × num_store_paths × share
 ```
 
 The share is `1 / num_threads` until the application calls
-`EloqStore::SetPartitionsPerShard()`, and from then on the shard's part of all
+`EloqStore::SetPartitions()`, and from then on the shard's part of all
 partitions. A partition belongs to shard `partition_id % num_threads`, so with
 128 partitions 14 shards have 10 or 9 of them: two shards have 11% more to write
 and to compact. Measured 2026-12-27 with even shares, 250,000 GETs/s and as many
@@ -311,10 +311,39 @@ shard applies its new share in its next round (`RateBudget::SetShare()`). The
 shares do not follow the load: a partition that is much busier than the others
 still gets its shard no more than the others.
 
-This assumes shards spread IO uniformly across disks (true on average with
-the store-path LUT). Instantaneous skew wastes some ceiling — accepted for
-v1; per-(shard, path) buckets are a later refinement if skew shows up in the
-gauges.
+For reads this assumes that shards spread IO uniformly across disks (true on
+average with the store-path LUT).
+
+**Writes are limited per disk.** Writes have buckets of their own for every
+(shard, disk). A limit on their sum does not protect a disk: measured 2026-12-28
+on an Azure VM with four local NVMe disks (fio, 128 KB writes and 15,000 reads
+per second and disk), reads had a p99.9 of 0.4 ms as long as each disk got at
+most 70 MB/s at every moment, whatever the others got, and 98 ms with 75 MB/s on
+each. EloqStore writing 257 MB/s in all, 64 on average per disk, had bursts of
+1.3 times that on one disk or another within every tenth of a second.
+
+- `disk_write_limit_mbps` is the most that is written to each disk. Without it
+  the writes get `rate_bg_ratio` percent of the disk's other limits. The
+  operations that go with it are taken from the foreground's rate.
+- A shard's share of a disk is its part of the partitions on that disk. With
+  partition `p` on shard `p % num_threads` and disk `p % 4`, 14 shards have
+  partitions on two of the four disks each, so a share of the sum would leave
+  half of it unused or concentrate it. The shares of a disk add up to its limit,
+  so the shards keep it without knowing of each other.
+- A shard without a partition on a disk still gets a sixteenth of what one
+  partition gets, so that a write that comes after all does not wait for ever.
+- Nothing raises the limit, not a checkpoint that someone waits for either
+  (`HurryCheckpoint()`). What does not fit waits in the shard.
+
+**One line per disk.** With `max_write_tasks_per_disk` = 1 a shard also runs only
+one task per disk at a time that writes or cleans up; batch writes and
+compactions wait in the same line (`Shard::DiskLine`, architecture doc 04). The
+rate would be the same without it, but tasks that share a rate all end late,
+while one after another each ends as early as it can, and what an application
+frees at the end of a batch comes back steadily. A task that has nothing to
+write for a moment leaves its share unused, which is small next to the seconds
+that a batch takes at such a rate. Without a limit one task may not keep a disk
+busy, hence the default 0 (no line).
 
 **Pace of checkpoint writes (`WritePace`).** The write share is a ceiling, so a
 checkpoint that needs less writes at the ceiling until it is done, and then
@@ -327,14 +356,14 @@ but a ceiling near the average of one workload is too low for the next.
 
 An application that writes in checkpoints can therefore announce them
 (`EloqStore::BeginCheckpoint()`, `EndCheckpoint()`): how many keys are unsaved
-and how long their writes may take. Each shard then writes at a pace between a
-tenth and all of its write share:
+and how long their writes may take. Each shard then writes to each disk at a pace
+between a tenth and all of its share there:
 
-- *Estimate.* Unsaved keys times what the shard wrote per unsaved key in the
-  checkpoint before, divided by the time. All background writes count, so key
+- *Estimate.* Unsaved keys times what the shard wrote to the disk per unsaved
+  key in the checkpoint before, divided by the time. All background writes count, so key
   pages, the key log and compaction are included without a model of any of
   them. The keys are counted over all shards; what each shard writes per key of
-  that count also tells how the keys are spread over the shards.
+  that count also tells how the keys are spread over the shards and disks.
 - *Correction*, once per second: if less was written than planned, for instance
   because the application was still collecting the keys, the pace rises to what
   the rest needs. Once the planned amount is written or the time is over, it
@@ -384,7 +413,8 @@ M2 class policy:
   headroom; **asymmetric borrow-when-idle** (implemented 2026-07-22)
   repairs that: foreground only may admit on background's balance, while
   background has no waiters and a positive balance, with the debit landing
-  on background. Read-only throughput recovers to the full configured rate
+  on background (since writes are limited per disk: on one disk that no write
+  waits for). Read-only throughput recovers to the full configured rate
   (243K vs 183K partition-only on the test disk, p99.9 413 µs) while storm
   isolation is unchanged (183.5K, ~720 µs, writes pinned to the background
   share). Background must never borrow: the symmetric variant was tried
@@ -475,6 +505,10 @@ uint32_t rate_limit_io_unit   = 4096; // write ops quantum: ceil(len/unit)
                                      // values). Coarsen only if the device
                                      // accounts in larger units.
 uint32_t rate_bg_ratio        = 25;  // share of writes in the rate, percent
+uint64_t disk_write_limit_mbps = 0;  // most that is written per store_path;
+                                     // 0 = rate_bg_ratio of the limits above
+uint32_t max_write_tasks_per_disk = 0; // tasks that write or clean up, per
+                                     // shard and disk; 0 = no limit
 ```
 
 **Background reads (2026-12-26).** Value-file GC reads its victims whole, to find
@@ -652,7 +686,7 @@ All budgets are per shard, but the device is shared by all shards
 (typically 4–8 per NVMe device):
 
 - Size per-shard budgets as device budget / num_threads, or by the shards'
-  partitions (`EloqStore::SetPartitionsPerShard()`). A division that does not
+  partitions (`EloqStore::SetPartitions()`). A division that does not
   follow the load is safe (aggregate background pressure is bounded regardless
   of which shards are busy) but conservative: a lone compacting shard gets no
   more than its part of the background budget. Acceptable initially.

@@ -375,7 +375,9 @@ reason it is small (see Terms).
 store starts itself collects at most `max_compact_value_files` files (default
 16). If the partition is still over the threshold then, the round puts it at
 the end of the shard's line for the next one (`Shard::WaitForNextCompact()`),
-so its waiting writes run first and the partitions take turns. Without the
+so its waiting writes run first and the partitions take turns. With
+`max_write_tasks_per_disk` it ends even earlier if others wait for the disk
+(doc 04). Without the
 limit, a partition far over the threshold keeps its round until it is back
 under it. Measured on 2026-12-27, 250,000 SETs/s of 1 KB on 14 shards: rounds
 of 90 s and more. A checkpoint of EloqKV has to write to every partition of a
