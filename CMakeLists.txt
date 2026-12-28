@@ -125,6 +125,7 @@ set(ELOQ_STORE_SOURCES
         src/eloq_store.cpp
         src/eloqstore_module.cpp
         src/file_gc.cpp
+        src/write_pace.cpp
         src/global_registered_memory.cpp
         src/kill_point.cpp
         src/kv_separation_stats.cpp

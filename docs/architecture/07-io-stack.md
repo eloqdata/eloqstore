@@ -62,7 +62,11 @@ Responsibilities:
   no client read waits for it. Foreground may borrow background's idle surplus
   (the other classes never borrow); admission is
   peek-and-grant — the refill charges the FIFO head's recorded cost before
-  waking it. Per-disk limits (`disk_rate_limit_iops`/`disk_rate_limit_mbps`, on
+  waking it. The background rate can be lower than its share: if the application
+  announces its checkpoints (`EloqStore::BeginCheckpoint()`), a `WritePace` per
+  shard spreads the writes of each over the time until the next one, corrected
+  once per second from `RefillAndWake`, and the foreground gets the rest.
+  Per-disk limits (`disk_rate_limit_iops`/`disk_rate_limit_mbps`, on
   by default) are divided across shards (`× store paths / num_threads`). A
   separate optional class-blind in-flight command window (`max_inflight_io`, off
   by default) is the only occupancy-style cap and *does* release per CQE in

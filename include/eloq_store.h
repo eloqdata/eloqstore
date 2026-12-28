@@ -1060,6 +1060,7 @@ class EloqStoreModule;
 class PrewarmService;
 class CloudStorageService;
 class StandbyService;
+class WritePace;
 
 class EloqStore
 {
@@ -1399,6 +1400,33 @@ public:
      */
     bool SetPartitionsPerShard(const std::vector<uint32_t> &partitions);
 
+    /**
+     * @brief Announces that the user of this store starts to write what
+     * changed since its last checkpoint, so that the store can spread these
+     * writes over the time that is left for them (WritePace). Without such
+     * announcements it writes as fast as the disk rate limit allows.
+     *
+     * Can be called from any thread while the store runs.
+     * @param id Number of the checkpoint, larger than that of any before.
+     * @param unsaved_keys Number of keys to write, over all partitions.
+     * @param time_us How long it may take; 0 for as fast as possible.
+     */
+    void BeginCheckpoint(uint64_t id, uint64_t unsaved_keys, uint64_t time_us);
+
+    /**
+     * @brief Announces that everything of the checkpoints up to @p id is
+     * written. A checkpoint without this counts as late when the next begins.
+     * Can be called from any thread.
+     * @param id Number of a checkpoint.
+     */
+    void EndCheckpoint(uint64_t id);
+
+    /**
+     * @brief Lifts the pace that BeginCheckpoint() set, until its next call.
+     * For when someone waits for writes. Can be called from any thread.
+     */
+    void HurryCheckpoint();
+
     bool ExecAsyn(KvRequest *req);
     void ExecSync(KvRequest *req);
 
@@ -1435,6 +1463,13 @@ public:
     }
 
 private:
+    /**
+     * @brief Calls a function with the write pace of every shard that has one.
+     * Does nothing if the store is not running.
+     * @param call The function.
+     */
+    void ForEachPace(const std::function<void(WritePace &)> &call);
+
     /**
      * @brief Runs an AttachShardRequest on one worker shard and waits for it.
      * @param ds_shard_id The data store shard; it picks the worker shard.

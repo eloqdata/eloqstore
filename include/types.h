@@ -52,6 +52,8 @@ struct IoQosStats
     Rate rate_;
     Rate bg_rate_;
     Rate bg_read_rate_;
+    /** The part of their share of the rate that writes may use (WritePace). */
+    double write_pace_{1};
     // Single class-blind in-flight device-command window (max_inflight_io).
     uint32_t io_window_inflight_{0};
     uint32_t io_window_hwm_{0};

@@ -36,6 +36,7 @@
 #include "tasks/prewarm_task.h"
 #include "tasks/task.h"
 #include "types.h"
+#include "write_pace.h"
 
 namespace eloqstore
 {
@@ -111,6 +112,10 @@ enum class RateClass : uint8_t
  * at least kBgReadMinPct percent of the foreground's refill, so that a
  * foreground that uses its whole share cannot stop garbage collection.
  *
+ * Within their share writes keep the pace that the checkpoints set
+ * (WritePace). What they do not use of the share goes to the foreground, so
+ * the classes together always get the whole rate.
+ *
  * There is deliberately no Release(): a rate budget meters issuance per
  * second, not occupancy. A token is consumed by sending the IO, and how
  * fast the device completes it is irrelevant — refunding on completion
@@ -157,6 +162,25 @@ public:
     }
     void Acquire(uint32_t ops, uint64_t bytes, RateClass io_class);
     void RefillAndWake(uint64_t now_us);
+
+    /**
+     * @brief The pace of the shard's writes, to announce checkpoints to.
+     * @return The object; lives as long as this one.
+     */
+    WritePace &Pace()
+    {
+        return write_pace_;
+    }
+
+    /**
+     * @brief The part of their share of the rate that writes may use now. Can
+     * be called from any thread.
+     * @return More than 0, at most 1.
+     */
+    double AppliedPace() const
+    {
+        return applied_pace_.load(std::memory_order_relaxed);
+    }
 
     /**
      * @brief Admission test with asymmetric borrow-when-idle.
@@ -215,6 +239,11 @@ private:
      * @param share The share, as in share_.
      */
     void ApplyShare(uint64_t share);
+    /**
+     * @brief Sets the rates of the classes from their shares and the pace of
+     * the writes.
+     */
+    void ApplyPace();
 
     /**
      * @brief Whether the class's own balances are all positive.
@@ -262,6 +291,13 @@ private:
      */
     std::atomic<uint64_t> share_{(uint64_t{1} << 32) | 1};
     uint64_t applied_share_{0};  ///< The share that the rates are for.
+    /** Per second, what the foreground has if writes use their whole share. */
+    uint64_t fg_ops_share_{0};
+    uint64_t fg_bytes_share_{0};  ///< The same in bytes.
+    uint64_t bg_ops_share_{0};    ///< Operations per second for writes.
+    uint64_t bg_bytes_share_{0};  ///< Bytes per second for writes.
+    WritePace write_pace_;
+    std::atomic<double> applied_pace_{1};  ///< The pace that the rates are for.
     // Per-class token rates per second; 0 disables that bucket.
     uint64_t fg_ops_rate_{0};
     uint64_t fg_bytes_rate_{0};
@@ -580,6 +616,16 @@ public:
     {
         (void) part;
         (void) total;
+    }
+
+    /**
+     * @brief The pace of this shard's writes, to announce checkpoints to.
+     * @return The object, which can be used from any thread; null in managers
+     * without budgets.
+     */
+    virtual WritePace *Pace()
+    {
+        return nullptr;
     }
 
     /**
@@ -1804,6 +1850,11 @@ public:
         rate_budget_.SetShare(part, total);
     }
 
+    WritePace *Pace() override
+    {
+        return &rate_budget_.Pace();
+    }
+
     IoQosStats GetIoQosStats() const override
     {
         IoQosStats stats;
@@ -1813,6 +1864,7 @@ public:
         stats.rate_ = rate_budget_.Stats();
         stats.bg_rate_ = rate_budget_.BgStats();
         stats.bg_read_rate_ = rate_budget_.BgReadStats();
+        stats.write_pace_ = rate_budget_.AppliedPace();
         stats.io_window_inflight_ =
             io_window_inflight_.load(std::memory_order_relaxed);
         stats.io_window_hwm_ = io_window_hwm_.load(std::memory_order_relaxed);

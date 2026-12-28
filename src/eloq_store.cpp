@@ -2997,6 +2997,42 @@ bool EloqStore::SetPartitionsPerShard(const std::vector<uint32_t> &partitions)
     return true;
 }
 
+void EloqStore::ForEachPace(const std::function<void(WritePace &)> &call)
+{
+    if (IsStopped())
+    {
+        return;
+    }
+    for (const auto &shard : shards_)
+    {
+        AsyncIoManager *io_mgr =
+            shard == nullptr ? nullptr : shard->IoManager();
+        WritePace *pace = io_mgr == nullptr ? nullptr : io_mgr->Pace();
+        if (pace != nullptr)
+        {
+            call(*pace);
+        }
+    }
+}
+
+void EloqStore::BeginCheckpoint(uint64_t id,
+                                uint64_t unsaved_keys,
+                                uint64_t time_us)
+{
+    ForEachPace([&](WritePace &pace)
+                { pace.Begin(id, unsaved_keys, time_us); });
+}
+
+void EloqStore::EndCheckpoint(uint64_t id)
+{
+    ForEachPace([&](WritePace &pace) { pace.End(id); });
+}
+
+void EloqStore::HurryCheckpoint()
+{
+    ForEachPace([](WritePace &pace) { pace.Hurry(); });
+}
+
 bool EloqStore::IsStopped() const
 {
     return status_.load(std::memory_order_acquire) == Status::Stopped;

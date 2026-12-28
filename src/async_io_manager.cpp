@@ -311,13 +311,30 @@ void RateBudget::ApplyShare(uint64_t share)
     // Partition the shard's rate between the classes (see class comment):
     // background gets bg_ratio_pct_ percent, foreground the rest, both kept
     // nonzero for any enabled dimension (see SplitRate).
-    SplitRate(
-        of_shard(limit_ops_), bg_ratio_pct_, "ops", fg_ops_rate_, bg_ops_rate_);
+    SplitRate(of_shard(limit_ops_),
+              bg_ratio_pct_,
+              "ops",
+              fg_ops_share_,
+              bg_ops_share_);
     SplitRate(of_shard(limit_bytes_),
               bg_ratio_pct_,
               "bytes",
-              fg_bytes_rate_,
-              bg_bytes_rate_);
+              fg_bytes_share_,
+              bg_bytes_share_);
+    ApplyPace();
+}
+
+void RateBudget::ApplyPace()
+{
+    const double pace = write_pace_.Pace();
+    applied_pace_.store(pace, std::memory_order_relaxed);
+    // A rate of 0 would mean no limit.
+    auto paced = [pace](uint64_t share) -> uint64_t
+    { return share == 0 ? 0 : std::max<uint64_t>(share * pace, 1); };
+    bg_ops_rate_ = paced(bg_ops_share_);
+    fg_ops_rate_ = fg_ops_share_ + bg_ops_share_ - bg_ops_rate_;
+    bg_bytes_rate_ = paced(bg_bytes_share_);
+    fg_bytes_rate_ = fg_bytes_share_ + bg_bytes_share_ - bg_bytes_rate_;
 }
 
 bool RateBudget::Positive(RateClass io_class) const
@@ -573,6 +590,15 @@ void RateBudget::RefillAndWake(uint64_t now_us)
     if (now_us <= last_refill_us_)
     {
         return;
+    }
+    if (write_pace_.Due(now_us))
+    {
+        write_pace_.Update(now_us,
+                           bg_admitted_ops_.load(std::memory_order_relaxed),
+                           bg_admitted_bytes_.load(std::memory_order_relaxed),
+                           bg_ops_share_,
+                           bg_bytes_share_);
+        ApplyPace();
     }
     // The elapsed time is clamped to the burst window, which has three
     // effects. (1) An idle gap banks at most one bucket of credit: a shard

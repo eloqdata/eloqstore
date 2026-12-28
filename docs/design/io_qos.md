@@ -316,6 +316,39 @@ the store-path LUT). Instantaneous skew wastes some ceiling — accepted for
 v1; per-(shard, path) buckets are a later refinement if skew shows up in the
 gauges.
 
+**Pace of checkpoint writes (`WritePace`).** The write share is a ceiling, so a
+checkpoint that needs less writes at the ceiling until it is done, and then
+nothing is written until the next one. Measured 2026-12-28 with 120M values of
+1 KB, uniform keys, 92,000 SETs/s, a checkpoint every 10 s and a ceiling of
+300 MB/s over four disks: 295 MB/s for four seconds, next to nothing for five,
+118 MB/s on average. On that VM type the bursts cost reads far more than the
+average rate does (GET p99.9 7.5 ms, against 2.1 with a ceiling of 172 MB/s),
+but a ceiling near the average of one workload is too low for the next.
+
+An application that writes in checkpoints can therefore announce them
+(`EloqStore::BeginCheckpoint()`, `EndCheckpoint()`): how many keys are unsaved
+and how long their writes may take. Each shard then writes at a pace between a
+tenth and all of its write share:
+
+- *Estimate.* Unsaved keys times what the shard wrote per unsaved key in the
+  checkpoint before, divided by the time. All background writes count, so key
+  pages, the key log and compaction are included without a model of any of
+  them. The keys are counted over all shards; what each shard writes per key of
+  that count also tells how the keys are spread over the shards.
+- *Correction*, once per second: if less was written than planned, for instance
+  because the application was still collecting the keys, the pace rises to what
+  the rest needs. Once the planned amount is written or the time is over, it
+  rises by half every second as long as the shard uses all it may and the
+  checkpoint has not ended. During a checkpoint it never falls.
+- *Backlog.* If the shard always has something to write, the next checkpoint
+  starts with a tenth more than the last pace, so compaction does not starve.
+- *Full rate* if no estimate exists, if the time given is 0, after
+  `HurryCheckpoint()` (someone waits), and when no checkpoint follows within
+  twice the time given. Without announcements nothing changes.
+
+What writes leave of their share goes to the foreground, so the classes together
+still have the whole rate (`RateBudget::ApplyPace()`).
+
 **Mechanism.** Two token buckets per shard — `ops` and `bytes` — sharing the
 M2 class policy:
 
