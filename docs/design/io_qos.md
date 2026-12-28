@@ -335,6 +335,14 @@ each. EloqStore writing 257 MB/s in all, 64 on average per disk, had bursts of
 - Nothing raises the limit, not a checkpoint that someone waits for either
   (`HurryCheckpoint()`). What does not fit waits in the shard.
 
+Measured on such a VM (EloqKV, 120M values of 1 KB, uniform keys, compaction
+busy, limits in MB/s of 10^6 bytes, 66 and 150 as the option counts them): with
+69 per disk and one SET per GET, GETs had a p99.9 of 2.0 ms at 470,000 requests
+per second, with 157 it was 11.8 ms at 360,000. But the 69 only save 138,000 of
+the 235,000 SETs per second, the rest piles up in memory; with 157 it is 170,000
+of 180,000. A limit low enough for the reads thus only works for an application
+that writes less than that in the long run, compaction included.
+
 **One line per disk.** With `max_write_tasks_per_disk` = 1 a shard also runs only
 one task per disk at a time that writes or cleans up; batch writes and
 compactions wait in the same line (`Shard::DiskLine`, architecture doc 04). The
