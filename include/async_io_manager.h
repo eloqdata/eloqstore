@@ -70,7 +70,8 @@ enum class RateClass : uint8_t
 };
 
 /**
- * @brief Per-shard device rate budget (docs/design/io_qos.md M4).
+ * @brief Per-shard device rate budget (docs/design/io_qos.md M4): a shard's
+ * part of the rate limit that all shards share.
  *
  * Two token buckets — device operations and bytes — refilled lazily from
  * the shard clock once per event-loop iteration (RefillAndWake, called
@@ -129,10 +130,26 @@ enum class RateClass : uint8_t
 class RateBudget
 {
 public:
+    /**
+     * @brief Sets the limit that all shards share, of which this shard gets
+     * its share (SetShare()), at first all of it.
+     * @param ops_per_sec Operations per second; 0 for no such limit.
+     * @param bytes_per_sec Bytes per second; 0 for no such limit.
+     * @param burst_ms Capacity of the buckets, in milliseconds of refill.
+     * @param bg_ratio_pct Percentage of the shard's rates that background
+     * writes get.
+     */
     void SetRates(uint64_t ops_per_sec,
                   uint64_t bytes_per_sec,
                   uint32_t burst_ms,
                   uint32_t bg_ratio_pct);
+    /**
+     * @brief Sets this shard's share of the limit to @p part / @p total. Can
+     * be called from any thread; the next refill applies it.
+     * @param part This shard's part, at least 1.
+     * @param total The parts of all shards together, at least @p part.
+     */
+    void SetShare(uint32_t part, uint32_t total);
     bool Enabled() const
     {
         return fg_ops_rate_ != 0 || fg_bytes_rate_ != 0 || bg_ops_rate_ != 0 ||
@@ -193,6 +210,13 @@ private:
     static constexpr int64_t kScale = 1'000'000;
 
     /**
+     * @brief Sets the rates of the classes to this shard's share of the limit.
+     * The balances stay: the next refill caps them at the new capacity.
+     * @param share The share, as in share_.
+     */
+    void ApplyShare(uint64_t share);
+
+    /**
      * @brief Whether the class's own balances are all positive.
      */
     bool Positive(RateClass io_class) const;
@@ -231,6 +255,13 @@ private:
      */
     void GrantWaiters(RateClass io_class);
 
+    uint64_t limit_ops_{0};     ///< Operations per second of all shards.
+    uint64_t limit_bytes_{0};   ///< Bytes per second of all shards.
+    uint32_t bg_ratio_pct_{1};  ///< See SetRates().
+    /** See SetShare(): the part in the upper 32 bits, the total in the lower.
+     */
+    std::atomic<uint64_t> share_{(uint64_t{1} << 32) | 1};
+    uint64_t applied_share_{0};  ///< The share that the rates are for.
     // Per-class token rates per second; 0 disables that bucket.
     uint64_t fg_ops_rate_{0};
     uint64_t fg_bytes_rate_{0};
@@ -536,6 +567,19 @@ public:
     virtual IoQosStats GetIoQosStats() const
     {
         return {};
+    }
+
+    /**
+     * @brief Sets this shard's share of the disk rate limit to @p part /
+     * @p total (RateBudget::SetShare()). Can be called from any thread. Does
+     * nothing in managers without budgets.
+     * @param part This shard's part, at least 1.
+     * @param total The parts of all shards together.
+     */
+    virtual void SetDiskShare(uint32_t part, uint32_t total)
+    {
+        (void) part;
+        (void) total;
     }
 
     /**
@@ -1753,6 +1797,11 @@ public:
     size_t TailScratchAcquireCount() const override
     {
         return tail_scratch_acquire_count_;
+    }
+
+    void SetDiskShare(uint32_t part, uint32_t total) override
+    {
+        rate_budget_.SetShare(part, total);
     }
 
     IoQosStats GetIoQosStats() const override

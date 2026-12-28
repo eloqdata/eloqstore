@@ -287,13 +287,37 @@ void RateBudget::SetRates(uint64_t ops_per_sec,
                           uint32_t burst_ms,
                           uint32_t bg_ratio_pct)
 {
-    // Partition the total rate between the classes (see class comment):
-    // background gets ratio percent, foreground the rest, both kept nonzero
-    // for any enabled dimension (see SplitRate).
-    const uint32_t ratio = std::clamp<uint32_t>(bg_ratio_pct, 1, 99);
-    SplitRate(ops_per_sec, ratio, "ops", fg_ops_rate_, bg_ops_rate_);
-    SplitRate(bytes_per_sec, ratio, "bytes", fg_bytes_rate_, bg_bytes_rate_);
+    limit_ops_ = ops_per_sec;
+    limit_bytes_ = bytes_per_sec;
+    bg_ratio_pct_ = std::clamp<uint32_t>(bg_ratio_pct, 1, 99);
     burst_us_ = uint64_t{std::max<uint32_t>(burst_ms, 1)} * 1000;
+    ApplyShare(share_.load(std::memory_order_relaxed));
+}
+
+void RateBudget::SetShare(uint32_t part, uint32_t total)
+{
+    assert(part > 0 && part <= total);
+    share_.store((uint64_t{part} << 32) | total, std::memory_order_relaxed);
+}
+
+void RateBudget::ApplyShare(uint64_t share)
+{
+    applied_share_ = share;
+    const uint64_t part = share >> 32;
+    const uint64_t total = share & UINT32_MAX;
+    // A limit that is set must not become 0, which would mean no limit.
+    auto of_shard = [part, total](uint64_t limit) -> uint64_t
+    { return limit == 0 ? 0 : std::max<uint64_t>(limit * part / total, 1); };
+    // Partition the shard's rate between the classes (see class comment):
+    // background gets bg_ratio_pct_ percent, foreground the rest, both kept
+    // nonzero for any enabled dimension (see SplitRate).
+    SplitRate(
+        of_shard(limit_ops_), bg_ratio_pct_, "ops", fg_ops_rate_, bg_ops_rate_);
+    SplitRate(of_shard(limit_bytes_),
+              bg_ratio_pct_,
+              "bytes",
+              fg_bytes_rate_,
+              bg_bytes_rate_);
 }
 
 bool RateBudget::Positive(RateClass io_class) const
@@ -541,6 +565,11 @@ void RateBudget::RefillReads(int64_t &fg_bal,
 
 void RateBudget::RefillAndWake(uint64_t now_us)
 {
+    const uint64_t share = share_.load(std::memory_order_relaxed);
+    if (share != applied_share_)
+    {
+        ApplyShare(share);
+    }
     if (now_us <= last_refill_us_)
     {
         return;
@@ -613,25 +642,25 @@ IouringMgr::IouringMgr(const KvOptions *opts, uint32_t fd_limit)
     io_window_cap_ = options_->max_inflight_io;
 
     // Device rate budget (docs/design/io_qos.md M4): the per-disk
-    // provisioned limits, spread across shards by simple division. Assumes
-    // shards spread IO uniformly across store paths (true on average via
-    // the store-path LUT).
+    // provisioned limits, spread evenly across the shards until
+    // SetDiskShare() is called. Assumes shards spread IO uniformly across
+    // store paths (true on average via the store-path LUT).
     if (options_->disk_rate_limit_iops != 0 ||
         options_->disk_rate_limit_mbps != 0)
     {
         const uint64_t num_disks =
             std::max<uint64_t>(1, options_->store_path.size());
         const uint64_t shards = std::max<uint16_t>(1, options_->num_threads);
-        const uint64_t shard_ops =
-            options_->disk_rate_limit_iops * num_disks / shards;
-        const uint64_t shard_bytes = options_->disk_rate_limit_mbps *
-                                     num_disks * (uint64_t{1} << 20) / shards;
-        rate_budget_.SetRates(shard_ops,
-                              shard_bytes,
+        const uint64_t all_ops = options_->disk_rate_limit_iops * num_disks;
+        const uint64_t all_bytes =
+            options_->disk_rate_limit_mbps * num_disks * (uint64_t{1} << 20);
+        rate_budget_.SetShare(1, static_cast<uint32_t>(shards));
+        rate_budget_.SetRates(all_ops,
+                              all_bytes,
                               options_->rate_limit_burst_ms,
                               options_->rate_bg_ratio);
-        LOG(INFO) << "IO rate budget: " << shard_ops << " ops/s, "
-                  << (shard_bytes >> 20) << " MB/s per shard ("
+        LOG(INFO) << "IO rate budget: " << all_ops / shards << " ops/s, "
+                  << (all_bytes / shards >> 20) << " MB/s per shard ("
                   << options_->disk_rate_limit_iops << " iops x " << num_disks
                   << " disks / " << shards << " shards)";
     }

@@ -1379,6 +1379,26 @@ public:
      */
     IoQosStats GetIoQosStats(size_t shard_id) const;
 
+    /**
+     * @brief Divides the disk rate limit (KvOptions::disk_rate_limit_iops and
+     * disk_rate_limit_mbps) among the shards in proportion to their
+     * partitions. Before the first call every shard gets the same share.
+     *
+     * If partitions are about equally large and busy, a shard with more of
+     * them has more to write and to compact. With the same share as the others
+     * it falls behind.
+     *
+     * Can be called again at any time after the store has started, from any
+     * thread; a shard uses its new share from its next round on.
+     *
+     * @param partitions The number of partitions of each shard
+     * (TableIdent::ShardIndex()). A shard without any counts as if it had one,
+     * so that it can still do IO.
+     * @return Whether the shares were set; false if @p partitions does not have
+     * one entry per shard, or if the store is not running.
+     */
+    bool SetPartitionsPerShard(const std::vector<uint32_t> &partitions);
+
     bool ExecAsyn(KvRequest *req);
     void ExecSync(KvRequest *req);
 

@@ -289,14 +289,27 @@ test disk, 24 in-flight store-wide eliminated throttle holds (p99.9
 throttle tail and 16 forfeited 40% of throughput. A rate budget hits the
 target directly and stays correct as latency shifts with the workload mix.
 
-**Budget derivation — simple division.** The deployment knows the per-disk
+**Budget derivation — division among the shards.** The deployment knows the per-disk
 provisioned limits, the number of disks (`store_path` count), and the number
 of shards (`num_threads`). Each shard's rate budget is:
 
 ```
-shard_iops  = disk_rate_limit_iops × num_store_paths / num_threads
-shard_bytes = disk_rate_limit_mbps × num_store_paths / num_threads
+shard_iops  = disk_rate_limit_iops × num_store_paths × share
+shard_bytes = disk_rate_limit_mbps × num_store_paths × share
 ```
+
+The share is `1 / num_threads` until the application calls
+`EloqStore::SetPartitionsPerShard()`, and from then on the shard's part of all
+partitions. A partition belongs to shard `partition_id % num_threads`, so with
+128 partitions 14 shards have 10 or 9 of them: two shards have 11% more to write
+and to compact. Measured 2026-12-27 with even shares, 250,000 GETs/s and as many
+SETs/s: the GETs of these two shards took 43 MB/s of the 55 MB/s that a shard may
+read, those of the others 35, so their compactions got 12 MB/s instead of 18, for
+11% more garbage. The application can change the shares
+at any time, for example when it takes over partitions from another node; each
+shard applies its new share in its next round (`RateBudget::SetShare()`). The
+shares do not follow the load: a partition that is much busier than the others
+still gets its shard no more than the others.
 
 This assumes shards spread IO uniformly across disks (true on average with
 the store-path LUT). Instantaneous skew wastes some ceiling — accepted for
@@ -605,10 +618,11 @@ The two read-side options deliberately live at different levels:
 All budgets are per shard, but the device is shared by all shards
 (typically 4–8 per NVMe device):
 
-- Size per-shard budgets as device budget / num_threads. Static division is
-  safe (aggregate background pressure is bounded regardless of which shards
-  are busy) but conservative: a lone compacting shard gets 1/S of the
-  background budget. Acceptable initially.
+- Size per-shard budgets as device budget / num_threads, or by the shards'
+  partitions (`EloqStore::SetPartitionsPerShard()`). A division that does not
+  follow the load is safe (aggregate background pressure is bounded regardless
+  of which shards are busy) but conservative: a lone compacting shard gets no
+  more than its part of the background budget. Acceptable initially.
 - Follow-up: a shared global token bucket (atomic counter) for the
   background budget. Cross-shard wake-up is handled by each shard's
   `WorkLoop` re-checking the bucket once per round and waking its local

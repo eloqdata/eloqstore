@@ -2971,6 +2971,32 @@ IoQosStats EloqStore::GetIoQosStats(size_t shard_id) const
     return io_mgr == nullptr ? IoQosStats{} : io_mgr->GetIoQosStats();
 }
 
+bool EloqStore::SetPartitionsPerShard(const std::vector<uint32_t> &partitions)
+{
+    if (partitions.size() != shards_.size() || IsStopped())
+    {
+        LOG(ERROR) << "Cannot divide the disk rate limit: got the partitions "
+                      "of "
+                   << partitions.size() << " shards, running shards: "
+                   << (IsStopped() ? 0 : shards_.size());
+        return false;
+    }
+    uint32_t total = 0;
+    for (uint32_t count : partitions)
+    {
+        total += std::max<uint32_t>(count, 1);
+    }
+    for (size_t i = 0; i < shards_.size(); ++i)
+    {
+        if (shards_[i] != nullptr && shards_[i]->IoManager() != nullptr)
+        {
+            shards_[i]->IoManager()->SetDiskShare(
+                std::max<uint32_t>(partitions[i], 1), total);
+        }
+    }
+    return true;
+}
+
 bool EloqStore::IsStopped() const
 {
     return status_.load(std::memory_order_acquire) == Status::Stopped;

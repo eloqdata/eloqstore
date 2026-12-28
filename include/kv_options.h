@@ -103,22 +103,24 @@ struct KvOptions
      * @brief Per-disk (per store_path) device rate limit in operations per
      * second (docs/design/io_qos.md M4). 0 disables the ops bucket. Each
      * shard's budget is disk_rate_limit_iops * store_path.size() /
-     * num_threads (multiple store paths are assumed to be identical
-     * devices). Set to ~90-95% of the disk's enforced ceiling (cloud disks
-     * are provisioned rate limits; measure with deep-queue fio or read the
-     * provider's documented figure) so that IO waits in the shard's
-     * admission queue — FIFO, foreground-first — instead of in the
-     * hypervisor's limiter, which holds overflow IOs in quantized multi-ms
-     * delays. The default is a reasonable starting point for current
-     * cloud-local NVMe (the measured Azure v2 direct disk ceiling);
-     * devices faster than ~290K IOPS are under-used until it is raised or
-     * disabled, and slower disks should be measured and set accordingly.
+     * num_threads, or in proportion to the shards' partitions once
+     * EloqStore::SetPartitionsPerShard() has been called (multiple store
+     * paths are assumed to be identical devices). Set to ~90-95% of the
+     * disk's enforced ceiling (cloud disks are provisioned rate limits;
+     * measure with deep-queue fio or read the provider's documented
+     * figure) so that IO waits in the shard's admission queue — FIFO,
+     * foreground-first — instead of in the hypervisor's limiter, which holds
+     * overflow IOs in quantized multi-ms delays. The default is a reasonable
+     * starting point for current cloud-local NVMe (the measured Azure v2 direct
+     * disk ceiling); devices faster than ~290K IOPS are under-used until it is
+     * raised or disabled, and slower disks should be measured and set
+     * accordingly.
      */
     uint64_t disk_rate_limit_iops = 275'000;
     /**
      * @brief Per-disk (per store_path) device rate limit in MB/s
      * (docs/design/io_qos.md M4). 0 disables the bytes bucket. Divided
-     * across shards like disk_rate_limit_iops.
+     * among the shards like disk_rate_limit_iops.
      */
     uint64_t disk_rate_limit_mbps = 0;
     /**

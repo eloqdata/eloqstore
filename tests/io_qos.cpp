@@ -842,8 +842,93 @@ TEST_CASE("rate budget: a background read's debt is not the clients'",
     REQUIRE(budget.BgReadStats().blocked_count_ == 0);
 }
 
-TEST_CASE("rate budget: clients do not wait for garbage collection",
-          "[io_qos]")
+TEST_CASE("rate budget: a shard's rates follow its share", "[io_qos]")
+{
+    using eloqstore::RateBudget;
+    using eloqstore::RateClass;
+    const bool by_bytes = GENERATE(false, true);
+    INFO("by bytes " << by_bytes);
+    constexpr uint64_t kPage = 4096;
+    RateBudget budget;
+    // All shards together: 8000 operations per second, half of them for writes.
+    budget.SetShare(1, 4);
+    budget.SetRates(by_bytes ? 0 : 8000, by_bytes ? 8000 * kPage : 0, 10, 50);
+    REQUIRE(budget.Enabled());
+    uint64_t now = 1'000'000;
+    // Writes one operation at a time for a second.
+    auto written_in_a_second = [&]()
+    {
+        const uint64_t before = budget.BgStats().admitted_ops_;
+        for (int ms = 0; ms < 1000; ++ms)
+        {
+            now += 1000;
+            budget.RefillAndWake(now);
+            while (budget.CanAdmit(RateClass::Background))
+            {
+                budget.Acquire(1, kPage, RateClass::Background);
+            }
+        }
+        return budget.BgStats().admitted_ops_ - before;
+    };
+    // A quarter of 4000, give or take a bucket (10 ms) and one operation.
+    uint64_t written = written_in_a_second();
+    REQUIRE(written >= 989);
+    REQUIRE(written <= 1011);
+    // A larger share applies from the next round on, and so does a smaller one.
+    budget.SetShare(3, 8);
+    written = written_in_a_second();
+    REQUIRE(written >= 1484);
+    REQUIRE(written <= 1516);
+    budget.SetShare(1, 8);
+    written = written_in_a_second();
+    REQUIRE(written >= 494);
+    REQUIRE(written <= 516);
+    // The smallest share is still a limit, not the lack of one.
+    budget.SetShare(1, UINT32_MAX);
+    written = written_in_a_second();
+    REQUIRE(budget.Enabled());
+    REQUIRE(written <= 2);
+}
+
+TEST_CASE("rate budget: shards share the limit by their partitions", "[io_qos]")
+{
+    // Shard 0 has three times the partitions of shard 1, so it writes three
+    // times as fast.
+    eloqstore::KvOptions opts = default_opts;
+    opts.num_threads = 2;
+    opts.disk_rate_limit_iops = 4000;  // 1000 per second for all writes
+    eloqstore::EloqStore *store = InitStore(opts);
+    REQUIRE(!store->SetPartitionsPerShard({3}));
+    REQUIRE(!store->SetPartitionsPerShard({3, 1, 1}));
+    REQUIRE(store->SetPartitionsPerShard({3, 1}));
+
+    double rate[2];
+    for (uint32_t shard = 0; shard < 2; ++shard)
+    {
+        MapVerifier verify({"shares", shard}, store, false);
+        verify.SetValueSize(1000);
+        // The first batch uses up what the full bucket holds.
+        verify.Upsert(0, 100);
+        const uint64_t before =
+            store->GetIoQosStats(shard).bg_rate_.admitted_ops_;
+        const auto start = std::chrono::steady_clock::now();
+        verify.Upsert(100, 600);
+        verify.Upsert(600, 1100);
+        const std::chrono::duration<double> elapsed =
+            std::chrono::steady_clock::now() - start;
+        rate[shard] =
+            (store->GetIoQosStats(shard).bg_rate_.admitted_ops_ - before) /
+            elapsed.count();
+    }
+    INFO("operations per second: " << rate[0] << " and " << rate[1]);
+    REQUIRE(rate[0] > 2 * rate[1]);
+    REQUIRE(rate[0] < 4 * rate[1]);
+
+    store->Stop();
+    REQUIRE(!store->SetPartitionsPerShard({3, 1}));
+}
+
+TEST_CASE("rate budget: clients do not wait for garbage collection", "[io_qos]")
 {
     // The collection reads whole value files at a rate that makes it wait all
     // the time. A client that reads less than its share must not wait at all.
