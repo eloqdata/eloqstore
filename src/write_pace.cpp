@@ -1,15 +1,29 @@
 #include "write_pace.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace eloqstore
 {
-void WritePace::Begin(uint64_t id, uint64_t unsaved_keys, uint64_t time_us)
+void WritePace::Begin(uint64_t id,
+                      uint64_t unsaved_keys,
+                      uint64_t saved_keys,
+                      uint64_t time_us)
 {
     std::lock_guard<std::mutex> lk(mux_);
-    next_ = {id, unsaved_keys, time_us};
+    next_ = {id, unsaved_keys, next_.saved_keys_ + saved_keys, time_us};
     hurry_ = false;
     announced_.fetch_add(1, std::memory_order_release);
+}
+
+void WritePace::SetTime(uint64_t id, uint64_t time_us)
+{
+    std::lock_guard<std::mutex> lk(mux_);
+    if (id == next_.id_ && time_us < next_.time_us_)
+    {
+        next_.time_us_ = time_us;
+        announced_.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void WritePace::End(uint64_t id)
@@ -68,22 +82,22 @@ void WritePace::TakeAnnounced(uint64_t now_us)
     {
         std::lock_guard<std::mutex> lk(mux_);
         next = next_;
+        next_.saved_keys_ = 0;
         hurry = hurry_;
         seen_ = announced_.load(std::memory_order_relaxed);
     }
     if (next.id_ != current_.id_)
     {
+        Learn(next.saved_keys_);
         const bool ended =
             ended_.load(std::memory_order_relaxed) >= current_.id_;
-        if (current_.unsaved_keys_ != 0)
-        {
-            const double us_per_key = done_us_ / current_.unsaved_keys_;
-            // An unfinished checkpoint only shows the least that a key takes.
-            us_per_key_ =
-                ended ? us_per_key : std::max(us_per_key_, us_per_key);
-        }
         current_ = next;
-        Start(now_us);
+        Start(now_us, busy_ && ended);
+    }
+    else
+    {
+        current_.time_us_ = next.time_us_;
+        Correct(now_us);
     }
     if (hurry)
     {
@@ -92,7 +106,20 @@ void WritePace::TakeAnnounced(uint64_t now_us)
     }
 }
 
-void WritePace::Start(uint64_t now_us)
+void WritePace::Learn(uint64_t saved_keys)
+{
+    if (saved_keys == 0 || saved_keys < learned_keys_ * kLearnPart)
+    {
+        // What was written was compaction for the most part. But the estimate
+        // gets old too.
+        learned_keys_ /= 2;
+        return;
+    }
+    learned_keys_ = saved_keys;
+    us_per_key_ = done_us_ / saved_keys;
+}
+
+void WritePace::Start(uint64_t now_us, bool backlog)
 {
     start_us_ = now_us;
     done_us_ = 0;
@@ -102,7 +129,9 @@ void WritePace::Start(uint64_t now_us)
         return;
     }
     expected_us_ = us_per_key_ * current_.unsaved_keys_;
-    const double least = busy_ ? pace_ * kBusyFactor : kMinPace;
+    const double times = std::clamp(current_.time_us_ / 10e6, 1.0, 3.0);
+    const double least =
+        backlog ? pace_ * std::pow(kBusyFactor, times) : kMinPace;
     pace_ = std::clamp(
         std::max(expected_us_ / current_.time_us_, least), kMinPace, 1.0);
 }
@@ -132,7 +161,9 @@ void WritePace::Correct(uint64_t now_us)
     }
     else if (busy_)
     {
-        pace_ = std::min(pace_ * kLateFactor, 1.0);
+        const double tenths = 10.0 * kStepUs / current_.time_us_;
+        pace_ =
+            std::min(pace_ * std::pow(kLateFactor, std::min(tenths, 1.0)), 1.0);
     }
 }
 }  // namespace eloqstore

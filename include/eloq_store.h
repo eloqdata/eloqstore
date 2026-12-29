@@ -1418,13 +1418,27 @@ public:
      * Can be called from any thread while the store runs.
      * @param id Number of the checkpoint, larger than that of any before.
      * @param unsaved_keys Number of keys to write, over all partitions.
+     * @param saved_keys Number of keys, over all partitions, that were written
+     * since the last call. With what the store wrote meanwhile it knows what a
+     * key takes.
      * @param time_us How long it may take; 0 for as fast as possible.
      */
-    void BeginCheckpoint(uint64_t id, uint64_t unsaved_keys, uint64_t time_us);
+    void BeginCheckpoint(uint64_t id,
+                         uint64_t unsaved_keys,
+                         uint64_t saved_keys,
+                         uint64_t time_us);
+
+    /**
+     * @brief Gives the last checkpoint less time. Can be called from any
+     * thread.
+     * @param id Its number.
+     * @param time_us How long it may take, counted from its start.
+     */
+    void SetCheckpointTime(uint64_t id, uint64_t time_us);
 
     /**
      * @brief Announces that everything of the checkpoints up to @p id is
-     * written. A checkpoint without this counts as late when the next begins.
+     * written. Without this a checkpoint counts as late once its time is over.
      * Can be called from any thread.
      * @param id Number of a checkpoint.
      */

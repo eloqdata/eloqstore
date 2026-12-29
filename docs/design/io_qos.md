@@ -363,22 +363,28 @@ average rate does (GET p99.9 7.5 ms, against 2.1 with a ceiling of 172 MB/s),
 but a ceiling near the average of one workload is too low for the next.
 
 An application that writes in checkpoints can therefore announce them
-(`EloqStore::BeginCheckpoint()`, `EndCheckpoint()`): how many keys are unsaved
-and how long their writes may take. Each shard then writes to each disk at a pace
-between a tenth and all of its share there:
+(`EloqStore::BeginCheckpoint()`, `EndCheckpoint()`): how many keys are unsaved,
+how many were saved since the last one began and how long the writes may take.
+Each shard then writes to each disk at a pace between a tenth and all of its
+share there:
 
-- *Estimate.* Unsaved keys times what the shard wrote to the disk per unsaved
-  key in the checkpoint before, divided by the time. All background writes count, so key
-  pages, the key log and compaction are included without a model of any of
-  them. The keys are counted over all shards; what each shard writes per key of
+- *Estimate.* Unsaved keys times what the shard wrote to the disk per saved
+  key in the checkpoint before, divided by the time. A checkpoint that saved far
+  fewer keys than the one that the estimate comes from does not count: it was
+  compaction that wrote. All background writes count, so key pages, the key log
+  and compaction are included without a model of any of them. The keys are counted over all shards; what each shard writes per key of
   that count also tells how the keys are spread over the shards and disks.
 - *Correction*, once per second: if less was written than planned, for instance
   because the application was still collecting the keys, the pace rises to what
   the rest needs. Once the planned amount is written or the time is over, it
-  rises by half every second as long as the shard uses all it may and the
-  checkpoint has not ended. During a checkpoint it never falls.
-- *Backlog.* If the shard always has something to write, the next checkpoint
-  starts with a tenth more than the last pace, so compaction does not starve.
+  rises by half in every tenth of the checkpoint's time (at least a second) as
+  long as the shard uses all it may and the checkpoint has not ended. During a
+  checkpoint it never falls.
+- *Less time.* `SetCheckpointTime()` shortens the time of the running
+  checkpoint, when the application finds that it needs the next one earlier.
+- *Backlog.* If the shard always has something to write although the checkpoint
+  has ended, the next one starts with a tenth more than the last pace for every
+  10 s of its time, at most a third more, so compaction does not starve.
 - *Full rate* if no estimate exists, if the time given is 0, after
   `HurryCheckpoint()` (someone waits), and when no checkpoint follows within
   twice the time given. Without announcements nothing changes.

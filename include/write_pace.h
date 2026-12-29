@@ -16,7 +16,7 @@ namespace eloqstore
  *
  * So each shard writes at a pace: a part of its write rate, from the work that
  * the checkpoint is expected to cause and the time it may take. The work is
- * the number of unsaved keys times what the shard wrote per unsaved key in the
+ * the number of unsaved keys times what the shard wrote per key saved in the
  * checkpoint before. All its writes count, those of compaction too.
  *
  * Every doubt is resolved towards the full rate, since unsaved keys pile up in
@@ -36,10 +36,23 @@ public:
      * @param id Number of the checkpoint, larger than that of any before.
      * @param unsaved_keys Keys, of all shards together, that are not in the
      * store yet.
+     * @param saved_keys Keys, of all shards together, that were saved since the
+     * last call.
      * @param time_us How long the checkpoint may take; 0 for as fast as
      * possible.
      */
-    void Begin(uint64_t id, uint64_t unsaved_keys, uint64_t time_us);
+    void Begin(uint64_t id,
+               uint64_t unsaved_keys,
+               uint64_t saved_keys,
+               uint64_t time_us);
+
+    /**
+     * @brief Gives a checkpoint less time. Can be called from any thread.
+     * @param id Number of the checkpoint; without effect if it is not the last
+     * one.
+     * @param time_us How long it may take, counted from its start.
+     */
+    void SetTime(uint64_t id, uint64_t time_us);
 
     /**
      * @brief Announces that all checkpoints up to @p id have ended. Can be
@@ -58,7 +71,7 @@ public:
      * @brief Whether Update() has something to do.
      * @param now_us The time.
      * @return True at the start of a checkpoint, once per kStepUs after the
-     * first one, and after Hurry().
+     * first one, and after SetTime() and Hurry().
      */
     bool Due(uint64_t now_us) const
     {
@@ -96,13 +109,22 @@ public:
      * saved.
      */
     static constexpr double kMinPace = 0.1;
-    /** Factor per step for a checkpoint that writes more than expected. */
+    /**
+     * Factor per tenth of the checkpoint's time, but at least per step, for a
+     * checkpoint that writes more than expected.
+     */
     static constexpr double kLateFactor = 1.5;
     /**
-     * Factor per checkpoint while the shard always has something to write:
-     * its compaction has fallen behind.
+     * Factor per checkpoint while the shard always has something to write
+     * although the checkpoint has ended: its compaction has fallen behind.
+     * Applies once per 10 s of the checkpoint, at most three times.
      */
     static constexpr double kBusyFactor = 1.1;
+    /**
+     * What a key took is learned from a checkpoint that saved at least this
+     * part of the keys that the last estimate comes from.
+     */
+    static constexpr double kLearnPart = 0.1;
     /** The shard uses its pace fully if it uses at least this part of it. */
     static constexpr double kBusyPart = 0.9;
 
@@ -114,11 +136,17 @@ private:
     void TakeAnnounced(uint64_t now_us);
 
     /**
-     * @brief Learns from the checkpoint before and sets the pace for the one
-     * that starts.
-     * @param now_us The time.
+     * @brief Learns from the checkpoint before what a key takes.
+     * @param saved_keys The keys that were saved in its time.
      */
-    void Start(uint64_t now_us);
+    void Learn(uint64_t saved_keys);
+
+    /**
+     * @brief Sets the pace for the checkpoint that starts.
+     * @param now_us The time.
+     * @param backlog Whether compaction has fallen behind.
+     */
+    void Start(uint64_t now_us, bool backlog);
 
     /**
      * @brief Raises the pace if the running checkpoint would take too long.
@@ -131,13 +159,14 @@ private:
     {
         uint64_t id_{0};
         uint64_t unsaved_keys_{0};
+        uint64_t saved_keys_{0};  ///< Since Update() took the one before.
         uint64_t time_us_{0};
     };
 
     std::mutex mux_;  ///< Guards next_ and hurry_.
     Checkpoint next_;
     bool hurry_{false};
-    /** Counts the calls of Begin() and Hurry(). */
+    /** Counts the calls of Begin(), SetTime() and Hurry(). */
     std::atomic<uint64_t> announced_{0};
     /** The largest number End() was called with. */
     std::atomic<uint64_t> ended_{0};
@@ -157,10 +186,14 @@ private:
     /** Work since current_ started, in microseconds at the full rate. */
     double done_us_{0};
     /**
-     * Work per unsaved key in the last checkpoint, in microseconds at the full
-     * rate; 0 if unknown.
+     * Work per saved key, in microseconds at the full rate; 0 if unknown.
      */
     double us_per_key_{0};
+    /**
+     * The saved keys that us_per_key_ comes from, halved for every checkpoint
+     * since then that saved too few to learn from.
+     */
+    double learned_keys_{0};
     /** Whether the shard used its pace fully in the last step. */
     bool busy_{false};
     double pace_{1};

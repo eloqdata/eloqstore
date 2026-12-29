@@ -3091,10 +3091,16 @@ void EloqStore::ForEachPace(const std::function<void(WritePace &)> &call)
 
 void EloqStore::BeginCheckpoint(uint64_t id,
                                 uint64_t unsaved_keys,
+                                uint64_t saved_keys,
                                 uint64_t time_us)
 {
     ForEachPace([&](WritePace &pace)
-                { pace.Begin(id, unsaved_keys, time_us); });
+                { pace.Begin(id, unsaved_keys, saved_keys, time_us); });
+}
+
+void EloqStore::SetCheckpointTime(uint64_t id, uint64_t time_us)
+{
+    ForEachPace([&](WritePace &pace) { pace.SetTime(id, time_us); });
 }
 
 void EloqStore::EndCheckpoint(uint64_t id)

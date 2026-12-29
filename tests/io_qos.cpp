@@ -1215,10 +1215,25 @@ struct PacedShard
      */
     double Checkpoint(uint64_t keys, double ops, uint64_t time_us = kTimeUs)
     {
-        pace_.Begin(++id_, keys, time_us);
-        todo_ += ops;
-        highest_ = 0;
+        Begin(keys, ops, time_us);
         return Run(10);
+    }
+
+    /**
+     * @brief Starts a checkpoint.
+     * @param keys Unsaved keys, with those that the last one has not saved.
+     * @param ops Operations that it takes to save the others.
+     * @param time_us How long it may take.
+     */
+    void Begin(uint64_t keys, double ops, uint64_t time_us)
+    {
+        const uint64_t saved =
+            planned_ == 0 ? 0 : keys_ * (1 - todo_ / planned_);
+        pace_.Begin(++id_, keys, saved, time_us);
+        keys_ = keys;
+        todo_ += ops;
+        planned_ = todo_;
+        highest_ = 0;
     }
 
     /**
@@ -1260,6 +1275,8 @@ struct PacedShard
     eloqstore::WritePace pace_;
     uint64_t id_{0};
     uint64_t now_us_{5'000'000};
+    uint64_t keys_{0};      ///< Unsaved keys when the last one began.
+    double planned_{0};     ///< Operations that it took to save them.
     double todo_{0};        ///< Operations left of the checkpoints.
     double compaction_{0};  ///< Operations that compaction wants to write.
     double highest_{0};  ///< The highest pace since the last checkpoint began.
@@ -1324,8 +1341,7 @@ TEST_CASE("write pace: a checkpoint takes the time it has", "[io_qos]")
     SECTION("someone waits for the checkpoint")
     {
         REQUIRE(shard.Checkpoint(1000, 3000, 0) < 3.1);
-        shard.pace_.Begin(++shard.id_, 1000, PacedShard::kTimeUs);
-        shard.todo_ = 3000;
+        shard.Begin(1000, 3000, PacedShard::kTimeUs);
         REQUIRE(shard.Run(2) == 0);
         shard.pace_.Hurry();
         const double left = shard.todo_ / PacedShard::kRate;
@@ -1334,11 +1350,69 @@ TEST_CASE("write pace: a checkpoint takes the time it has", "[io_qos]")
         // Only that one was in a hurry.
         REQUIRE(shard.Checkpoint(1000, 3000) > 8.5);
     }
+    SECTION("a checkpoint gets less time")
+    {
+        shard.Begin(1000, 3000, PacedShard::kTimeUs);
+        REQUIRE(shard.Run(3) == 0);
+        const double left = shard.todo_;
+        REQUIRE(left > 1900);
+        // More time, or time for another one, changes nothing.
+        shard.pace_.SetTime(shard.id_, 20'000'000);
+        shard.pace_.SetTime(shard.id_ - 1, 4'000'000);
+        REQUIRE(shard.Run(1) == 0);
+        REQUIRE(shard.highest_ < 0.35);
+        // The rest within 3 s instead of 5.
+        shard.pace_.SetTime(shard.id_, 7'000'000);
+        const double took = shard.Run(6);
+        REQUIRE(took > 2.8);
+        REQUIRE(took < 3.1);
+        REQUIRE(shard.highest_ > 0.5);
+        REQUIRE(shard.highest_ < 0.6);
+        // Only that one.
+        REQUIRE(shard.Checkpoint(1000, 3000) > 8.5);
+        REQUIRE(shard.highest_ < 0.35);
+    }
     SECTION("no checkpoint follows")
     {
         shard.Run(10);
         REQUIRE(shard.pace_.Pace() == 1);
     }
+}
+
+TEST_CASE("write pace: long checkpoints are written evenly", "[io_qos]")
+{
+    // One checkpoint per minute; what a key takes varies by a tenth, so half
+    // of them are not done when their time is over.
+    PacedShard shard;
+    auto run = [&](double ops_per_key)
+    {
+        shard.Begin(6000 + shard.todo_ / 3, 6000 * ops_per_key, 59'000'000);
+        shard.Run(60);
+    };
+    run(3);
+    run(3);
+    for (int i = 0; i < 10; ++i)
+    {
+        run(i % 2 == 0 ? 2.8 : 3.1);
+        INFO("checkpoint " << i << ", left " << shard.todo_);
+        REQUIRE(shard.highest_ > 0.25);
+        REQUIRE(shard.highest_ < 0.4);
+        REQUIRE(shard.todo_ < 0.1 * 18'000);
+    }
+}
+
+TEST_CASE("write pace: a checkpoint of a few keys says nothing", "[io_qos]")
+{
+    // Compaction goes on while hardly any key changes.
+    PacedShard shard;
+    shard.Checkpoint(1000, 3000);
+    shard.Checkpoint(1000, 3000);
+    shard.compaction_ = 5000;
+    shard.Checkpoint(3, 9);
+    shard.Checkpoint(3, 9);
+    shard.compaction_ = 0;
+    REQUIRE(shard.Checkpoint(1000, 3000) > 8.5);
+    REQUIRE(shard.highest_ < 0.4);
 }
 
 TEST_CASE("write pace: compaction does not starve", "[io_qos]")
@@ -1398,11 +1472,11 @@ TEST_CASE("rate budget: reads get what the pace takes from writes", "[io_qos]")
         }
         return std::pair(writes, budget.Stats().admitted_ops_ - reads_before);
     };
-    budget.Pace().Begin(1, 100, 9'000'000);
+    budget.Pace().Begin(1, 100, 0, 9'000'000);
     REQUIRE(run(3600).first == 0);
     REQUIRE(budget.AppliedPace() == 1);
     budget.Pace().End(1);
-    budget.Pace().Begin(2, 100, 9'000'000);
+    budget.Pace().Begin(2, 100, 100, 9'000'000);
     // 400 writes per second leave 1600 reads per second.
     const auto [left, reads] = run(1'000'000);
     INFO("reads " << reads << ", writes " << 1'000'000 - left);
@@ -1421,7 +1495,7 @@ TEST_CASE("write pace: the store spreads a checkpoint's writes", "[io_qos]")
     verify.SetValueSize(1000);
     auto save = [&](uint64_t id, uint64_t time_us)
     {
-        store->BeginCheckpoint(id, 2000, time_us);
+        store->BeginCheckpoint(id, 2000, id == 1 ? 0 : 2000, time_us);
         const auto start = std::chrono::steady_clock::now();
         verify.Upsert(0, 1000);
         verify.Upsert(1000, 2000);
@@ -1447,5 +1521,6 @@ TEST_CASE("write pace: the store spreads a checkpoint's writes", "[io_qos]")
     verify.Validate();
     store->Stop();
     // No effect, and no crash.
-    store->BeginCheckpoint(5, 2000, 0);
+    store->BeginCheckpoint(5, 2000, 2000, 0);
+    store->SetCheckpointTime(5, 0);
 }
