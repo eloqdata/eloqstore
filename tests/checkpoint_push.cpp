@@ -706,6 +706,50 @@ TEST_CASE_METHOD(PushFixture,
 }
 
 TEST_CASE_METHOD(PushFixture,
+                 "directories that disappear do not stop a push",
+                 "[checkpoint_push]")
+{
+    // The cleanup after a drop deletes the partitions' directories while a push
+    // of everything looks for partitions.
+    const TableIdent kept{"kept", 0};
+    eloqstore::EloqStore primary(primary_);
+    REQUIRE(primary.Start("main", 3) == KvError::NoError);
+    Write(primary, kept, 0, 100, kOld);
+
+    std::atomic<bool> stop{false};
+    std::thread cleanup(
+        [&]
+        {
+            while (!stop)
+            {
+                for (uint32_t i = 0; i < 50; ++i)
+                {
+                    fs::create_directories(DirOf(primary_, {"gone", i}));
+                }
+                for (uint32_t i = 0; i < 50; ++i)
+                {
+                    fs::remove(DirOf(primary_, {"gone", i}));
+                }
+            }
+        });
+    size_t failed = 0;
+    for (uint32_t i = 0; i < 300; ++i)
+    {
+        eloqstore::GlobalArchiveRequest request;
+        request.SetAction(eloqstore::GlobalArchiveRequest::Action::Create);
+        request.SetTag("push_" + std::to_string(i));
+        request.SetCollectFiles(true);
+        request.SetDsShard(kShard);
+        primary.ExecSync(&request);
+        failed += request.Error() != KvError::NoError;
+    }
+    stop = true;
+    cleanup.join();
+    REQUIRE(failed == 0);
+    primary.Stop();
+}
+
+TEST_CASE_METHOD(PushFixture,
                  "a running backup opens many new partitions at once",
                  "[checkpoint_push]")
 {

@@ -1821,7 +1821,9 @@ void EloqStore::HandleGlobalArchiveRequest(GlobalArchiveRequest *req)
                 }
                 const fs::directory_entry &ent = *dir_it;
                 const fs::path ent_path = ent.path();
-                bool is_dir = fs::is_directory(ent_path, ec);
+                // A dropped partition's directory can be deleted meanwhile, so
+                // do not look it up again.
+                bool is_dir = ent.is_directory(ec);
                 if (ec)
                 {
                     req->SetDone(ToKvError(-ec.value()));
@@ -2403,7 +2405,9 @@ void EloqStore::HandleGlobalCreateBranchRequest(GlobalCreateBranchRequest *req)
                 }
                 const fs::directory_entry &ent = *dir_it;
                 const fs::path ent_path = ent.path();
-                bool is_dir = fs::is_directory(ent_path, ec);
+                // A dropped partition's directory can be deleted meanwhile, so
+                // do not look it up again.
+                bool is_dir = ent.is_directory(ec);
                 if (ec)
                 {
                     req->SetDone(ToKvError(-ec.value()));
