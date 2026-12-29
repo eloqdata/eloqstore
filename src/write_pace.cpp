@@ -88,11 +88,24 @@ void WritePace::TakeAnnounced(uint64_t now_us)
     }
     if (next.id_ != current_.id_)
     {
-        Learn(next.saved_keys_);
         const bool ended =
             ended_.load(std::memory_order_relaxed) >= current_.id_;
+        const uint64_t left =
+            ended ? 0
+                  : current_.unsaved_keys_ -
+                        std::min(current_.unsaved_keys_, next.saved_keys_);
+        const bool late = left > current_.unsaved_keys_ * kLatePart;
+        Learn(next.saved_keys_, late);
+        double keys = next.unsaved_keys_;
+        if (!late)
+        {
+            // The last batches of the checkpoint before are being written. All
+            // their keys still count as unsaved, but on average half of the
+            // work is done.
+            keys -= std::min(left, next.unsaved_keys_) / 2.0;
+        }
         current_ = next;
-        Start(now_us, busy_ && ended);
+        Start(now_us, keys, busy_ && ended);
     }
     else
     {
@@ -106,7 +119,7 @@ void WritePace::TakeAnnounced(uint64_t now_us)
     }
 }
 
-void WritePace::Learn(uint64_t saved_keys)
+void WritePace::Learn(uint64_t saved_keys, bool late)
 {
     if (saved_keys == 0 || saved_keys < learned_keys_ * kLearnPart)
     {
@@ -116,10 +129,16 @@ void WritePace::Learn(uint64_t saved_keys)
         return;
     }
     learned_keys_ = saved_keys;
-    us_per_key_ = done_us_ / saved_keys;
+    us_per_key_ = (done_us_ + before_us_) / (saved_keys + before_keys_);
+    if (late)
+    {
+        us_per_key_ = std::max(us_per_key_, done_us_ / saved_keys);
+    }
+    before_us_ = done_us_;
+    before_keys_ = saved_keys;
 }
 
-void WritePace::Start(uint64_t now_us, bool backlog)
+void WritePace::Start(uint64_t now_us, double keys, bool backlog)
 {
     start_us_ = now_us;
     done_us_ = 0;
@@ -128,7 +147,7 @@ void WritePace::Start(uint64_t now_us, bool backlog)
         pace_ = 1;
         return;
     }
-    expected_us_ = us_per_key_ * current_.unsaved_keys_;
+    expected_us_ = us_per_key_ * keys;
     const double times = std::clamp(current_.time_us_ / 10e6, 1.0, 3.0);
     const double least =
         backlog ? pace_ * std::pow(kBusyFactor, times) : kMinPace;

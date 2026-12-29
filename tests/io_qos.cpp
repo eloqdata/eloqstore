@@ -1227,12 +1227,13 @@ struct PacedShard
      */
     void Begin(uint64_t keys, double ops, uint64_t time_us)
     {
-        const uint64_t saved =
-            planned_ == 0 ? 0 : keys_ * (1 - todo_ / planned_);
+        const uint64_t saved = planned_ == 0 ? 0 : keys_ - KeysLeft();
         pace_.Begin(++id_, keys, saved, time_us);
         keys_ = keys;
         todo_ += ops;
         planned_ = todo_;
+        arriving_ = delay_us_ == 0 ? 0 : ops;
+        arrive_us_ = now_us_ + delay_us_;
         highest_ = 0;
     }
 
@@ -1253,9 +1254,13 @@ struct PacedShard
             }
             highest_ = std::max(highest_, pace_.Pace());
             credit_ += pace_.Pace() * kRate * kTickUs / 1e6;
-            const double wanted = todo_ + compaction_;
-            const double now = std::min(credit_, wanted);
-            const double saved = std::min(now, todo_);
+            if (now_us_ >= arrive_us_)
+            {
+                arriving_ = 0;
+            }
+            const double ready = todo_ - arriving_;
+            const double now = std::min(credit_, ready + compaction_);
+            const double saved = std::min(now, ready);
             todo_ -= saved;
             compaction_ -= now - saved;
             total_ += now;
@@ -1272,7 +1277,25 @@ struct PacedShard
         return ended;
     }
 
+    /**
+     * @brief The keys of the last checkpoint that do not count as saved yet,
+     * since their batch is not done.
+     */
+    uint64_t KeysLeft() const
+    {
+        const double left =
+            batch_ == 0 ? todo_ : std::ceil(todo_ / batch_) * batch_;
+        return planned_ == 0 ? 0 : keys_ * std::min(left / planned_, 1.0);
+    }
+
     eloqstore::WritePace pace_;
+    /** Operations after which the keys that they save count as saved; 0: at
+     * once. */
+    double batch_{0};
+    /** Time from the start of a checkpoint to its first write. */
+    uint64_t delay_us_{0};
+    double arriving_{0};     ///< Operations of todo_ that cannot start yet.
+    uint64_t arrive_us_{0};  ///< When they can.
     uint64_t id_{0};
     uint64_t now_us_{5'000'000};
     uint64_t keys_{0};      ///< Unsaved keys when the last one began.
@@ -1311,12 +1334,15 @@ TEST_CASE("write pace: a checkpoint takes the time it has", "[io_qos]")
         REQUIRE(took > 8.5);
         REQUIRE(took < 9.1);
     }
-    SECTION("larger values make one checkpoint late")
+    SECTION("larger values make two checkpoints late")
     {
         // A third more per key: it writes on after its time, faster, but not
-        // all of it before the next one starts. That one saves the rest too.
+        // all of it before the next one starts, which saves the rest too. The
+        // estimate comes from two checkpoints, so that one is late as well.
         shard.Checkpoint(1000, 4000);
         REQUIRE(shard.todo_ < 600);
+        shard.Checkpoint(1000 + shard.todo_ / 4, 4000);
+        REQUIRE(shard.todo_ < 300);
         REQUIRE(shard.Checkpoint(1000 + shard.todo_ / 4, 4000) != 0);
         const double took = shard.Checkpoint(1000, 4000);
         REQUIRE(took > 8.5);
@@ -1334,7 +1360,8 @@ TEST_CASE("write pace: a checkpoint takes the time it has", "[io_qos]")
         INFO("left at most: " << most);
         REQUIRE(took != 0);
         REQUIRE(most < 6000);
-        // Back to little work: evenly spread again after one checkpoint.
+        // Back to little work: evenly spread again after two checkpoints.
+        shard.Checkpoint(1000, 3000);
         shard.Checkpoint(1000, 3000);
         REQUIRE(shard.Checkpoint(1000, 3000) > 8.5);
     }
@@ -1439,6 +1466,68 @@ TEST_CASE("write pace: compaction does not starve", "[io_qos]")
         shard.Checkpoint(0, 0);
     }
     REQUIRE(shard.pace_.Pace() == 1);
+}
+
+TEST_CASE("write pace: checkpoints without a gap between them", "[io_qos]")
+{
+    // The time of each lasts until the next one starts, and its first keys
+    // arrive after half a second. A key counts as saved when its batch, a tenth
+    // of a checkpoint, is written, so what was written and what was saved do
+    // not match while a checkpoint goes on past the start of the next.
+    constexpr uint64_t kAllUs = 10'000'000;
+    PacedShard shard;
+    shard.batch_ = 300;
+    shard.delay_us_ = 500'000;
+    auto run = [&](double ops)
+    { shard.Checkpoint(1000 + shard.KeysLeft(), ops, kAllUs); };
+    run(3000);
+    run(3000);
+    run(3000);
+
+    SECTION("all are written at about the same rate")
+    {
+        double lowest = 1;
+        double highest = 0;
+        for (int i = 0; i < 20; ++i)
+        {
+            run(i % 3 == 0 ? 3060 : 2970);
+            INFO("checkpoint " << i << ", pace up to " << shard.highest_);
+            lowest = std::min(lowest, shard.highest_);
+            highest = std::max(highest, shard.highest_);
+            REQUIRE(shard.todo_ < 600);
+        }
+        INFO("pace from " << lowest << " to " << highest);
+        REQUIRE(lowest > 0.29);
+        REQUIRE(highest < 0.37);
+    }
+    SECTION("more work per key does not pile up")
+    {
+        for (int i = 0; i < 40; ++i)
+        {
+            run(3000 + 75 * i);
+            INFO("checkpoint " << i << ", left " << shard.todo_);
+            REQUIRE(shard.todo_ < 1000);
+        }
+    }
+    SECTION("the next one makes up for twice the work per key")
+    {
+        run(6000);
+        REQUIRE(shard.todo_ > 2000);
+        run(6000);
+        REQUIRE(shard.todo_ == 0);
+    }
+    SECTION("compaction does not starve")
+    {
+        double most = 0;
+        for (int i = 0; i < 60; ++i)
+        {
+            shard.compaction_ += 3000;
+            run(3000);
+            most = std::max(most, shard.compaction_);
+        }
+        REQUIRE(most > 0);
+        REQUIRE(shard.compaction_ < 1);
+    }
 }
 
 TEST_CASE("rate budget: reads get what the pace takes from writes", "[io_qos]")

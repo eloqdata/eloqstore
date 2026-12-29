@@ -17,7 +17,12 @@ namespace eloqstore
  * So each shard writes at a pace: a part of its write rate, from the work that
  * the checkpoint is expected to cause and the time it may take. The work is
  * the number of unsaved keys times what the shard wrote per key saved in the
- * checkpoint before. All its writes count, those of compaction too.
+ * last two checkpoints. All its writes count, those of compaction too.
+ *
+ * Two, because a checkpoint may still be writing when the next one starts. What
+ * it has written of its last batches counts before their keys do, so a key
+ * looks expensive in that checkpoint and cheap in the next. Estimates from one
+ * would alternate between too fast and too slow.
  *
  * Every doubt is resolved towards the full rate, since unsaved keys pile up in
  * memory otherwise: the pace only rises during a checkpoint, and it is the
@@ -125,6 +130,11 @@ public:
      * part of the keys that the last estimate comes from.
      */
     static constexpr double kLearnPart = 0.1;
+    /**
+     * A checkpoint is late if more than this part of its keys is unsaved when
+     * the next one starts. Less can be the batches that are being written.
+     */
+    static constexpr double kLatePart = 1.0 / 3;
     /** The shard uses its pace fully if it uses at least this part of it. */
     static constexpr double kBusyPart = 0.9;
 
@@ -136,17 +146,21 @@ private:
     void TakeAnnounced(uint64_t now_us);
 
     /**
-     * @brief Learns from the checkpoint before what a key takes.
+     * @brief Learns from the checkpoint that was the last one until now, and
+     * the one before, what a key takes.
      * @param saved_keys The keys that were saved in its time.
+     * @param late Whether it is far from done. Then it counts alone if a key
+     * took more than before.
      */
-    void Learn(uint64_t saved_keys);
+    void Learn(uint64_t saved_keys, bool late);
 
     /**
      * @brief Sets the pace for the checkpoint that starts.
      * @param now_us The time.
+     * @param keys The keys that it has to write.
      * @param backlog Whether compaction has fallen behind.
      */
-    void Start(uint64_t now_us, bool backlog);
+    void Start(uint64_t now_us, double keys, bool backlog);
 
     /**
      * @brief Raises the pace if the running checkpoint would take too long.
@@ -194,6 +208,9 @@ private:
      * since then that saved too few to learn from.
      */
     double learned_keys_{0};
+    /** done_us_ of the last checkpoint that us_per_key_ comes from. */
+    double before_us_{0};
+    uint64_t before_keys_{0};  ///< The keys that were saved in its time.
     /** Whether the shard used its pace fully in the last step. */
     bool busy_{false};
     double pace_{1};

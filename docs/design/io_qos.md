@@ -369,11 +369,20 @@ Each shard then writes to each disk at a pace between a tenth and all of its
 share there:
 
 - *Estimate.* Unsaved keys times what the shard wrote to the disk per saved
-  key in the checkpoint before, divided by the time. A checkpoint that saved far
+  key in the last two checkpoints, divided by the time. A checkpoint that saved far
   fewer keys than the one that the estimate comes from does not count: it was
   compaction that wrote. All background writes count, so key pages, the key log
   and compaction are included without a model of any of them. The keys are counted over all shards; what each shard writes per key of
   that count also tells how the keys are spread over the shards and disks.
+- *No gap between checkpoints.* The time may last until the next one starts. Some
+  batches of the last one are then still being written: part of their bytes
+  count in one checkpoint, their keys only in the next. An estimate from a single
+  checkpoint was therefore too high and too low in turns (measured with a
+  checkpoint every 10 s: 175 and 120 MB/s, one done after 8 s, the next one
+  late). Over two checkpoints the difference cancels out, and the keys that are
+  left over count half. If more than a third of the keys are left, the
+  checkpoint was late: they count in full, and it alone counts for the estimate
+  if a key took more than before.
 - *Correction*, once per second: if less was written than planned, for instance
   because the application was still collecting the keys, the pace rises to what
   the rest needs. Once the planned amount is written or the time is over, it
