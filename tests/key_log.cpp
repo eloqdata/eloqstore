@@ -518,6 +518,7 @@ TEST_CASE("key log: a failed commit changes nothing", "[key_log]")
 TEST_CASE("key log: turning the option on and off", "[key_log]")
 {
     KvOptions opts = KeyLogOpts(kNoLimit);
+    StopSharedStore();
     CleanupLocalStore(opts);
     MapVerifier verify(test_tbl_id, nullptr);
     verify.SetAutoClean(false);

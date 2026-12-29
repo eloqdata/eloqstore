@@ -8,9 +8,31 @@
 
 #include "utils.h"
 
-eloqstore::EloqStore *InitStore(const eloqstore::KvOptions &opts, bool cleanup)
+namespace
+{
+/**
+ * @brief The store that the test cases of a program share.
+ * @return Its owner; empty before the first InitStore().
+ */
+std::unique_ptr<eloqstore::EloqStore> &SharedStore()
 {
     static std::unique_ptr<eloqstore::EloqStore> eloq_store = nullptr;
+    return eloq_store;
+}
+}  // namespace
+
+void StopSharedStore()
+{
+    std::unique_ptr<eloqstore::EloqStore> &eloq_store = SharedStore();
+    if (eloq_store && !eloq_store->IsStopped())
+    {
+        eloq_store->Stop();
+    }
+}
+
+eloqstore::EloqStore *InitStore(const eloqstore::KvOptions &opts, bool cleanup)
+{
+    std::unique_ptr<eloqstore::EloqStore> &eloq_store = SharedStore();
 
     // Tear down any prior store before constructing the new one, so the old
     // destructor's worker-thread joins and LRU-cached fd releases finish
@@ -24,14 +46,8 @@ eloqstore::EloqStore *InitStore(const eloqstore::KvOptions &opts, bool cleanup)
     // multi-instance/topology tests own and coordinate all instances instead.
     // Tests that only need to preserve on-disk/cloud state across generations
     // (warm restart, cache-trim) pass cleanup = false.
-    if (eloq_store)
-    {
-        if (!eloq_store->IsStopped())
-        {
-            eloq_store->Stop();
-        }
-        eloq_store.reset();
-    }
+    StopSharedStore();
+    eloq_store.reset();
     if (cleanup)
     {
         if (!opts.cloud_store_path.empty())

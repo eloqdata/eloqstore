@@ -108,6 +108,15 @@ inline void SetKeyLogFromEnvironment(eloqstore::KvOptions &opts)
 eloqstore::EloqStore *InitStore(const eloqstore::KvOptions &opts,
                                 bool cleanup = true);
 
+/**
+ * @brief Stop the store that InitStore() returned last, if it still runs.
+ *
+ * A test case with a store of its own calls this before it deletes the
+ * directories: the store an earlier case left running still writes in the
+ * background and would find them gone.
+ */
+void StopSharedStore();
+
 bool ValidateFileSizes(const eloqstore::KvOptions &opts);
 
 inline std::string_view ConvertIntKey(char *ptr, uint64_t key)

@@ -676,6 +676,7 @@ TEST_CASE("kv separation: a GC round hands the partition to a waiting write",
         eloqstore::KvOptions opts = SeparatedOpts();
         // No GC while the garbage is made: the round under test is the first.
         opts.file_amplify_factor = 100;
+        StopSharedStore();
         CleanupLocalStore(opts);
         MapVerifier verify(tbl, nullptr);
         verify.SetAutoClean(false);
@@ -774,6 +775,7 @@ TEST_CASE(
         opts.max_compact_value_files = 2;
         // No GC while the garbage is made.
         opts.file_amplify_factor = 100;
+        StopSharedStore();
         CleanupLocalStore(opts);
         MapVerifier verify(tbl, nullptr);
         verify.SetAutoClean(false);
@@ -870,6 +872,7 @@ TEST_CASE("kv separation: a compaction round does not keep the disk for long",
         opts.max_write_tasks_per_disk = 1;
         // No GC while the garbage is made.
         opts.file_amplify_factor = 100;
+        StopSharedStore();
         CleanupLocalStore(opts);
         const eloqstore::TableIdent tbl{"gcturn", 0};
         MapVerifier verify(tbl, nullptr);
@@ -981,6 +984,7 @@ TEST_CASE("kv separation: one compaction round at a time per shard",
         // No GC while the garbage is made.
         opts.file_amplify_factor = 100;
         opts.max_compact_concurrency = limit;
+        StopSharedStore();
         CleanupLocalStore(opts);
         std::vector<std::unique_ptr<MapVerifier>> verify;
         for (uint32_t part = 0; part < kPartitions; ++part)
@@ -1192,6 +1196,7 @@ TEST_CASE("kv separation: the layout is fixed when a partition is created",
     eloqstore::KvOptions opts = append_opts;
     // 1 MiB value files, as in the other tests, once the option is on.
     opts.value_pages_per_file_shift = 8;
+    StopSharedStore();
     CleanupLocalStore(opts);
     {
         eloqstore::EloqStore store(opts);
@@ -1245,6 +1250,7 @@ TEST_CASE("kv separation: the layout is fixed when a partition is created",
         REQUIRE(CountFiles(opts, "value_", "separated.0") > value_files);
         store.Stop();
     }
+    StopSharedStore();
     CleanupLocalStore(opts);
 }
 
@@ -1310,6 +1316,7 @@ TEST_CASE(
 {
     using eloqstore::ManifestBuilder;
     const eloqstore::KvOptions opts = SeparatedOpts();
+    StopSharedStore();
     CleanupLocalStore(opts);
     const eloqstore::TableIdent tbl{"sepguard", 0};
     eloqstore::EloqStore store(opts);
