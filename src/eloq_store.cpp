@@ -3000,7 +3000,12 @@ void BatchWriteRequest::SetArgs(TableIdent tbl_id,
                                 std::vector<WriteDataEntry> &&batch)
 {
     SetTableId(std::move(tbl_id));
-    batch_ = std::move(batch);
+    batch_.clear();
+    for (WriteDataEntry &entry : batch)
+    {
+        batch_.emplace_back(std::move(entry));
+    }
+    batch.clear();
 }
 
 void BatchWriteRequest::AddWrite(std::string key,
@@ -3008,13 +3013,12 @@ void BatchWriteRequest::AddWrite(std::string key,
                                  uint64_t ts,
                                  WriteOp op)
 {
-    batch_.push_back({std::move(key), std::move(value), ts, op});
+    batch_.emplace_back(std::move(key), std::move(value), ts, op);
 }
 
 void BatchWriteRequest::Clear()
 {
     batch_.clear();
-    batch_.shrink_to_fit();
 }
 
 void TruncateRequest::SetArgs(TableIdent tbl_id, std::string_view position)

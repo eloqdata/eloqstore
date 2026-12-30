@@ -194,7 +194,7 @@ void DictCompression::AddSample(std::string_view sample)
 };
 
 void DictCompression::SampleAndBuildDictionaryIfNeeded(
-    const std::span<WriteDataEntry> &entries)
+    const WriteEntryList &entries)
 {
     if (!Options()->enable_compression || HasDictionary())
     {

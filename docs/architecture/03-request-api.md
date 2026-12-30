@@ -50,7 +50,12 @@ Semantics worth knowing:
   the object up to 23 bytes and in a heap block beyond), or bytes that it
   borrows from the caller (`EloqStoreBytes::Borrow`). Borrowed bytes are not
   copied; the caller keeps them valid and unchanged until the request has
-  completed.
+  completed. The entries are in `batch_`, a `WriteEntryList`: chunks of 512
+  entries with a table of chunk pointers, so that no allocation grows with the
+  batch. `Clear()` keeps a few chunks (`WriteEntryList::KeptChunks`, 4 by
+  default) for the request's next use and frees the others. A caller with
+  many entries appends them to `batch_` directly; `SetArgs` with a vector is
+  for small batches.
 - **`ReopenRequest`** — discard the in-memory state of a partition and replay
   its manifest; in cloud/standby mode this is how a node adopts a newer
   remote snapshot. `SetTag()` reopens from an archive instead of the live

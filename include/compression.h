@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "types.h"
+#include "write_entry_list.h"
 
 namespace eloqstore::compression
 {
@@ -62,8 +63,7 @@ public:
 
     void ClearSamples();
     void AddSample(std::string_view sample);
-    void SampleAndBuildDictionaryIfNeeded(
-        const std::span<WriteDataEntry> &entries);
+    void SampleAndBuildDictionaryIfNeeded(const WriteEntryList &entries);
     size_t SampleCount();
     void BuildDictionary();
 

@@ -628,3 +628,142 @@ TEST_CASE("EloqStoreBytes keep short bytes inside and long ones in a block",
     built.clear();
     REQUIRE(built.empty());
 }
+
+TEST_CASE("a write entry list keeps its entries in chunks", "[batch_write]")
+{
+    using eloqstore::WriteEntryList;
+    constexpr size_t kChunk = WriteEntryList::kChunkEntries;
+    auto key_of = [](size_t i)
+    {
+        char key[16];
+        snprintf(key, sizeof(key), "k%08zu", i);
+        return std::string(key);
+    };
+
+    WriteEntryList list;
+    REQUIRE(list.empty());
+    REQUIRE(list.AllocatedChunks() == 0);
+
+    // More than the chunks a cleared list keeps, and not a whole number of
+    // chunks.
+    const size_t count = (WriteEntryList::kDefaultKeptChunks + 3) * kChunk + 7;
+    for (size_t i = 0; i < count; ++i)
+    {
+        eloqstore::WriteDataEntry &entry = list.emplace_back();
+        // Descending keys, so that the sort below has work to do.
+        entry.key_ = key_of(count - 1 - i);
+        entry.val_ = std::string(i % 40, 'v');
+        entry.timestamp_ = i;
+        entry.op_ = eloqstore::WriteOp::Upsert;
+    }
+    REQUIRE(list.size() == count);
+    REQUIRE(list.AllocatedChunks() == WriteEntryList::kDefaultKeptChunks + 4);
+    // An entry does not move when later ones are added.
+    const eloqstore::WriteDataEntry *first = &list[0];
+    list.emplace_back(
+        key_of(count), std::string("x"), 0, eloqstore::WriteOp::Upsert);
+    REQUIRE(&list[0] == first);
+    list.pop_back();
+    REQUIRE(list.size() == count);
+
+    // Entries on both sides of a chunk boundary.
+    REQUIRE(list[kChunk - 1].key_ == key_of(count - kChunk));
+    REQUIRE(list[kChunk].key_ == key_of(count - kChunk - 1));
+    REQUIRE(list.back().key_ == key_of(0));
+
+    // The iterators are random access: sorting and binary search work.
+    std::sort(list.begin(), list.end());
+    REQUIRE(std::is_sorted(list.begin(), list.end()));
+    for (size_t i = 0; i < count; i += 97)
+    {
+        REQUIRE(list[i].key_ == key_of(i));
+    }
+    auto found = std::lower_bound(
+        list.begin(),
+        list.end(),
+        key_of(3 * kChunk + 1),
+        [](const eloqstore::WriteDataEntry &entry, const std::string &key)
+        { return entry.key_ < key; });
+    REQUIRE(found - list.begin() ==
+            static_cast<std::ptrdiff_t>(3 * kChunk + 1));
+    REQUIRE(found->key_ == key_of(3 * kChunk + 1));
+    size_t seen = 0;
+    const WriteEntryList &const_list = list;
+    for (const eloqstore::WriteDataEntry &entry : const_list)
+    {
+        REQUIRE(entry.key_ == key_of(seen));
+        ++seen;
+    }
+    REQUIRE(seen == count);
+
+    // Removing entries from the end frees the chunks they leave empty, down to
+    // the ones that are kept.
+    while (list.size() > 2 * kChunk)
+    {
+        list.pop_back();
+    }
+    REQUIRE(list.AllocatedChunks() == WriteEntryList::kDefaultKeptChunks);
+    REQUIRE(list.back().key_ == key_of(2 * kChunk - 1));
+
+    // A cleared list keeps its chunks for the next batch, and a moved-from one
+    // has none.
+    list.clear();
+    REQUIRE(list.empty());
+    REQUIRE(list.AllocatedChunks() == WriteEntryList::kDefaultKeptChunks);
+    list.emplace_back(
+        key_of(1), std::string("v"), 1, eloqstore::WriteOp::Upsert);
+    WriteEntryList moved = std::move(list);
+    REQUIRE(moved.size() == 1);
+    REQUIRE(moved[0].key_ == key_of(1));
+    REQUIRE(list.empty());  // NOLINT(bugprone-use-after-move)
+    REQUIRE(list.AllocatedChunks() == 0);
+
+    // A list told to keep nothing frees everything when it is cleared.
+    moved.SetKeptChunks(0);
+    moved.clear();
+    REQUIRE(moved.AllocatedChunks() == 0);
+}
+
+TEST_CASE("a batch larger than the kept chunks is written and its chunks freed",
+          "[batch_write]")
+{
+    using eloqstore::WriteEntryList;
+    eloqstore::EloqStore *store = InitStore(append_opts);
+    const eloqstore::TableIdent tbl_id{"chunks", 0};
+    const size_t count = (WriteEntryList::kDefaultKeptChunks + 2) *
+                             WriteEntryList::kChunkEntries +
+                         11;
+    eloqstore::BatchWriteRequest request;
+    request.SetTableId(tbl_id);
+    for (size_t i = 0; i < count; ++i)
+    {
+        char key[16];
+        snprintf(key, sizeof(key), "k%08zu", i);
+        eloqstore::WriteDataEntry &entry = request.batch_.emplace_back();
+        entry.key_ = std::string(key);
+        entry.val_ = std::string(30 + i % 50, static_cast<char>('a' + i % 26));
+        entry.timestamp_ = 1;
+        entry.op_ = eloqstore::WriteOp::Upsert;
+    }
+    store->ExecSync(&request);
+    REQUIRE(request.Error() == eloqstore::KvError::NoError);
+    request.Clear();
+    REQUIRE(request.batch_.AllocatedChunks() ==
+            WriteEntryList::kDefaultKeptChunks);
+
+    for (size_t i : {size_t{0},
+                     WriteEntryList::kChunkEntries - 1,
+                     WriteEntryList::kChunkEntries,
+                     count / 2,
+                     count - 1})
+    {
+        char key[16];
+        snprintf(key, sizeof(key), "k%08zu", i);
+        eloqstore::ReadRequest read;
+        read.SetArgs(tbl_id, key);
+        store->ExecSync(&read);
+        REQUIRE(read.Error() == eloqstore::KvError::NoError);
+        REQUIRE(read.value_ ==
+                std::string(30 + i % 50, static_cast<char>('a' + i % 26)));
+    }
+}

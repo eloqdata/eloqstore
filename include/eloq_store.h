@@ -18,6 +18,7 @@
 #include "error.h"
 #include "kv_options.h"
 #include "types.h"
+#include "write_entry_list.h"
 
 #ifdef ELOQSTORE_WITH_TXSERVICE
 #include "metrics.h"
@@ -547,13 +548,29 @@ public:
     {
         return RequestType::BatchWrite;
     }
+    /**
+     * @brief Sets the partition and moves a batch into batch_.
+     *
+     * For a small batch. A caller with many entries appends them to batch_
+     * itself (SetTableId() and batch_.emplace_back()), so that it never holds
+     * one array of all of them.
+     *
+     * @param tid The partition.
+     * @param batch The entries, in ascending order of their keys.
+     */
     void SetArgs(TableIdent tid, std::vector<WriteDataEntry> &&batch);
     void AddWrite(std::string key, std::string value, uint64_t ts, WriteOp op);
-    // used by caller.
+    /**
+     * @brief Removes the entries. batch_ keeps a few chunks for the next use
+     * of this request (WriteEntryList::KeptChunks()).
+     */
     void Clear();
 
-    // input
-    std::vector<WriteDataEntry> batch_;
+    /**
+     * Input: the entries, in ascending order of their keys, in chunks of a
+     * fixed size.
+     */
+    WriteEntryList batch_;
 };
 
 class TruncateRequest : public WriteRequest

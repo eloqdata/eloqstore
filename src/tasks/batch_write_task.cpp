@@ -198,7 +198,7 @@ void BatchWriteTask::Reset(const TableIdent &tbl_id)
     }
 }
 
-void BatchWriteTask::SetBatch(std::span<WriteDataEntry> entries)
+void BatchWriteTask::SetBatch(WriteEntryList &entries)
 {
 #ifndef NDEBUG
     const Comparator *cmp = Comp();
@@ -225,7 +225,7 @@ void BatchWriteTask::SetBatch(std::span<WriteDataEntry> entries)
     }
 #endif
 
-    data_batch_ = entries;
+    data_batch_ = &entries;
 }
 
 void BatchWriteTask::Abort()
@@ -253,7 +253,7 @@ KvError BatchWriteTask::Apply()
     // directly go to low priority queue and wait for scheduling
     YieldToLowPQ();
     KvError err = MakeCowRoot();
-    cow_meta_.compression_->SampleAndBuildDictionaryIfNeeded(data_batch_);
+    cow_meta_.compression_->SampleAndBuildDictionaryIfNeeded(*data_batch_);
     CHECK_KV_ERR(err);
     err = ApplyBatch(cow_meta_.root_id_, true);
     if (err != KvError::NoError)
@@ -318,10 +318,10 @@ KvError BatchWriteTask::ApplyBatch(PageId &root_id,
     size_t cidx = 0;
     const uint64_t now_ms =
         now_ts != 0 ? now_ts : utils::UnixTs<chrono::milliseconds>();
-    while (cidx < data_batch_.size())
+    while (cidx < data_batch_->size())
     {
-        std::string_view batch_start_key = {data_batch_[cidx].key_.data(),
-                                            data_batch_[cidx].key_.size()};
+        std::string_view batch_start_key = {(*data_batch_)[cidx].key_.data(),
+                                            (*data_batch_)[cidx].key_.size()};
         if (stack_.size() > 1)
         {
             err = SeekStack(batch_start_key);
@@ -422,17 +422,17 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
 
     data_page_builder_.Reset();
 
-    assert(cidx < data_batch_.size());
-    std::string_view change_key = {data_batch_[cidx].key_.data(),
-                                   data_batch_[cidx].key_.size()};
+    assert(cidx < data_batch_->size());
+    std::string_view change_key = {(*data_batch_)[cidx].key_.data(),
+                                   (*data_batch_)[cidx].key_.size()};
     assert(cmp->Compare(page_left_bound, change_key) <= 0);
     assert(page_right_bound.empty() ||
            cmp->Compare(page_left_bound, page_right_bound) < 0);
 
-    auto change_it = data_batch_.begin() + cidx;
+    auto change_it = data_batch_->begin() + cidx;
     auto change_end_it = std::lower_bound(
         change_it,
-        data_batch_.end(),
+        data_batch_->end(),
         page_right_bound,
         [&](const WriteDataEntry &change_item, std::string_view key)
         {
@@ -771,7 +771,7 @@ KvError BatchWriteTask::ApplyOnePage(size_t &cidx, uint64_t now_ms)
     assert(!TripleElement(1));
     leaf_triple_[1] = std::move(leaf_triple_[2]);
 
-    cidx = cidx + std::distance(data_batch_.begin() + cidx, change_end_it);
+    cidx = cidx + std::distance(data_batch_->begin() + cidx, change_end_it);
     return KvError::NoError;
 }
 
@@ -2034,9 +2034,7 @@ KvError BatchWriteTask::CleanExpiredKeys()
         }
     }
 
-    std::vector<WriteDataEntry> data_batch, ttl_batch;
-    data_batch.reserve(128);
-    ttl_batch.reserve(128);
+    WriteEntryList data_batch, ttl_batch;
     const uint64_t now_ts_ms = utils::UnixTs<chrono::milliseconds>();
     const uint64_t now_ts_us = utils::UnixTs<chrono::microseconds>();
     uint64_t next_expire_ts = 0;

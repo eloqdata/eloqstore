@@ -7,6 +7,7 @@
 #include "storage/data_page_builder.h"
 #include "storage/index_page_builder.h"
 #include "tasks/write_task.h"
+#include "write_entry_list.h"
 #include "write_tree_stack.h"
 
 namespace eloqstore
@@ -23,7 +24,12 @@ public:
     void Reset(const TableIdent &tbl_id) override;
     void Abort() override;
 
-    void SetBatch(std::span<WriteDataEntry> entries);
+    /**
+     * @brief Sets the entries that ApplyBatch() works through.
+     * @param entries The entries, in ascending order of their keys. They stay
+     * the caller's and must outlive the use.
+     */
+    void SetBatch(WriteEntryList &entries);
     KvError Apply();
 
     KvError Truncate(std::string_view trunc_pos);
@@ -89,12 +95,13 @@ private:
      */
     std::string RightBound(bool is_data_page);
 
-    std::span<WriteDataEntry> data_batch_;
+    /** The entries being applied; not owned. See SetBatch(). */
+    WriteEntryList *data_batch_{nullptr};
     DataPage applying_page_;
     /**
      * @brief Batch of updates that need to be applied on the TTL tree.
      */
-    std::vector<WriteDataEntry> ttl_batch_;
+    WriteEntryList ttl_batch_;
     bool do_update_ttl_{};
     inline void UpdateTTL(uint64_t expire_ts, std::string_view key, WriteOp op);
 
