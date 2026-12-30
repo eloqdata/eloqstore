@@ -35,6 +35,9 @@ clean up afterward.
 ```bash
 # All tests
 ctest --test-dir build/tests/ --output-on-failure
+# Without the benchmark cases (tests/large_value_benchmark.cpp, minutes each),
+# as CI runs them; `-L benchmark` runs only those:
+ctest --test-dir build/tests/ --output-on-failure -LE benchmark
 
 # Each tests/*.cpp builds into its own Catch2 executable in build/tests/.
 # Run one binary, or one test case by name / tag:

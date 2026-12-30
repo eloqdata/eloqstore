@@ -74,7 +74,10 @@ foreach( name ${LARGE_VALUE_TARGETS} )
    target_include_directories(${name} PUBLIC ${UTEST_INCLUDE} ${INCLUDE_DIR})
    target_link_libraries( ${name} PRIVATE Catch2::Catch2 test_util aws-cpp-sdk-core)
    if( name STREQUAL "large_value_benchmark" )
-      catch_discover_tests(${name} PROPERTIES TIMEOUT 3600)
+      # Every case of this program measures something and takes minutes. The
+      # label lets a run leave them out (ctest -LE benchmark), as CI does, or
+      # run only them (ctest -L benchmark).
+      catch_discover_tests(${name} PROPERTIES TIMEOUT 3600 LABELS benchmark)
    else()
       catch_discover_tests(${name} PROPERTIES TIMEOUT 600)
    endif()
