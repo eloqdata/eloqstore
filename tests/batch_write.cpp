@@ -475,6 +475,7 @@ void WriteBorrowedBatches(const eloqstore::KvOptions &opts)
                             static_cast<char>('a' + i % 26));
     }
     const std::vector<std::string> keys_before = keys;
+    const std::vector<std::string> values_before = values;
 
     auto write = [&](size_t step, uint64_t ts)
     {
@@ -496,6 +497,9 @@ void WriteBorrowedBatches(const eloqstore::KvOptions &opts)
         REQUIRE(request.Error() == eloqstore::KvError::NoError);
     };
     write(1, 1);
+    // The store did not change the caller's bytes.
+    REQUIRE(keys == keys_before);
+    REQUIRE(values == values_before);
     // The second batch updates existing keys, so it reads their pages first.
     for (size_t i = 0; i < kKeys; i += 2)
     {
@@ -504,7 +508,6 @@ void WriteBorrowedBatches(const eloqstore::KvOptions &opts)
     const std::vector<std::string> values_after = values;
     write(2, 2);
 
-    // The store did not change the caller's bytes.
     REQUIRE(keys == keys_before);
     REQUIRE(values == values_after);
     for (size_t i = 0; i < kKeys; ++i)
