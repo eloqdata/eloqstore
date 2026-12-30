@@ -12,32 +12,35 @@
 namespace eloqstore
 {
 /**
- * @brief The bytes of a key or of a value in a write: owned by the entry, or
- * borrowed from the caller. 24 bytes.
+ * @brief The bytes of a key or of a value that pass between a caller and
+ * EloqStore: owned by the object, or borrowed. 24 bytes.
  *
  * Owned bytes of up to kInlineCapacity bytes are kept inside the object, longer
  * ones in a heap block. Borrowed bytes are not copied: the object keeps a
- * pointer and a length, and the caller keeps the bytes valid and unchanged
- * until the request that carries the entry has completed (its callback has run,
- * or ExecSync has returned). An entry that EloqStore builds itself owns its
- * bytes.
+ * pointer and a length, and whoever lent the bytes keeps them valid and
+ * unchanged for as long as the object is used.
+ *
+ * A write entry (WriteDataEntry) holds its key and value in this form. There
+ * the caller keeps borrowed bytes valid until the request that carries the
+ * entry has completed (its callback has run, or ExecSync has returned); an
+ * entry that EloqStore builds itself owns its bytes.
  *
  * Reads like a std::string_view. A std::string given to it is copied; a view is
  * taken only through Borrow(), so that no borrow happens by accident.
  */
-class WriteBytes
+class EloqStoreBytes
 {
 public:
     /** The longest owned bytes that need no heap block. */
     static constexpr size_t kInlineCapacity = 23;
 
-    WriteBytes() = default;
+    EloqStoreBytes() = default;
 
     /**
      * @brief Copies a string.
      * @param owned The bytes.
      */
-    WriteBytes(const std::string &owned)  // NOLINT(runtime/explicit)
+    EloqStoreBytes(const std::string &owned)  // NOLINT(runtime/explicit)
     {
         CopyFrom(owned);
     }
@@ -46,12 +49,12 @@ public:
      * @brief Copies a C string.
      * @param owned The bytes, ending at the first NUL.
      */
-    WriteBytes(const char *owned)  // NOLINT(runtime/explicit)
+    EloqStoreBytes(const char *owned)  // NOLINT(runtime/explicit)
     {
         CopyFrom(std::string_view(owned));
     }
 
-    WriteBytes(const WriteBytes &other)
+    EloqStoreBytes(const EloqStoreBytes &other)
     {
         if (other.Kind() == kHeap)
         {
@@ -63,13 +66,13 @@ public:
         }
     }
 
-    WriteBytes(WriteBytes &&other) noexcept
+    EloqStoreBytes(EloqStoreBytes &&other) noexcept
     {
         TakeRaw(other);
         other.tag_ = 0;
     }
 
-    WriteBytes &operator=(const WriteBytes &other)
+    EloqStoreBytes &operator=(const EloqStoreBytes &other)
     {
         if (this != &other)
         {
@@ -86,7 +89,7 @@ public:
         return *this;
     }
 
-    WriteBytes &operator=(WriteBytes &&other) noexcept
+    EloqStoreBytes &operator=(EloqStoreBytes &&other) noexcept
     {
         if (this != &other)
         {
@@ -97,7 +100,7 @@ public:
         return *this;
     }
 
-    ~WriteBytes()
+    ~EloqStoreBytes()
     {
         Release();
     }
@@ -107,9 +110,9 @@ public:
      * @param bytes The bytes to copy.
      * @return The copy.
      */
-    static WriteBytes Copy(std::string_view bytes)
+    static EloqStoreBytes Copy(std::string_view bytes)
     {
-        WriteBytes copy;
+        EloqStoreBytes copy;
         copy.CopyFrom(bytes);
         return copy;
     }
@@ -120,9 +123,9 @@ public:
      * request that carries the entry has completed.
      * @return Bytes that own nothing.
      */
-    static WriteBytes Borrow(std::string_view bytes)
+    static EloqStoreBytes Borrow(std::string_view bytes)
     {
-        WriteBytes borrowed;
+        EloqStoreBytes borrowed;
         borrowed.tag_ = kBorrowed;
         borrowed.SetPointer(bytes.data());
         borrowed.SetLongSize(bytes.size());
@@ -208,14 +211,14 @@ public:
 
     template <typename T>
         requires std::convertible_to<const T &, std::string_view>
-    friend bool operator==(const WriteBytes &lhs, const T &rhs)
+    friend bool operator==(const EloqStoreBytes &lhs, const T &rhs)
     {
         return lhs.View() == std::string_view(rhs);
     }
 
     template <typename T>
         requires std::convertible_to<const T &, std::string_view>
-    friend auto operator<=>(const WriteBytes &lhs, const T &rhs)
+    friend auto operator<=>(const EloqStoreBytes &lhs, const T &rhs)
     {
         return lhs.View() <=> std::string_view(rhs);
     }
@@ -285,7 +288,7 @@ private:
      * included. The caller has released this object's own block and makes sure
      * that only one of the two frees the block.
      */
-    void TakeRaw(const WriteBytes &other)
+    void TakeRaw(const EloqStoreBytes &other)
     {
         tag_ = other.tag_;
         std::memcpy(rest_, other.rest_, sizeof(rest_));
@@ -300,5 +303,5 @@ private:
     char rest_[kInlineCapacity]{};
 };
 
-static_assert(sizeof(WriteBytes) == 24);
+static_assert(sizeof(EloqStoreBytes) == 24);
 }  // namespace eloqstore

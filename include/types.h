@@ -14,9 +14,9 @@
 #include <variant>
 #include <vector>
 
+#include "eloq_store_bytes.h"
 #include "external/span.hpp"
 #include "io_string_buffer.h"
-#include "write_bytes.h"
 
 namespace eloqstore
 {
@@ -230,10 +230,10 @@ struct WriteDataEntry
     void RecycleLargeValue(GlobalRegisteredMemory *mem,
                            uint16_t reg_mem_index_base);
 
-    /** The key; borrowed or owned (WriteBytes). */
-    WriteBytes key_;
+    /** The key; borrowed or owned (EloqStoreBytes). */
+    EloqStoreBytes key_;
     /** The value, or the large value's metadata; borrowed or owned. */
-    WriteBytes val_;
+    EloqStoreBytes val_;
     LargeValueVariant large_val_;
     uint64_t timestamp_;
     WriteOp op_;

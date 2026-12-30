@@ -475,7 +475,7 @@ void Benchmark::GenBatchRecord(const Benchmark &bm,
         uint32_t value_len = 0;
         const char *val_ptr = obj_gen.get_value(key_index, &value_len);
 
-        entry.val_ = ::eloqstore::WriteBytes::Copy({val_ptr, value_len});
+        entry.val_ = ::eloqstore::EloqStoreBytes::Copy({val_ptr, value_len});
         entry.timestamp_ = timestamp_ts;
         entry.op_ = ::eloqstore::WriteOp::Upsert;
 
