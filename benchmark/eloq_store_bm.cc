@@ -468,12 +468,14 @@ void Benchmark::GenBatchRecord(const Benchmark &bm,
         ::eloqstore::WriteDataEntry entry;
 
         key_index = obj_gen.get_key_index(iter);
-        obj_gen.generate_key(key_index, entry.key_);
+        std::string key;
+        obj_gen.generate_key(key_index, key);
+        entry.key_ = key;
 
         uint32_t value_len = 0;
         const char *val_ptr = obj_gen.get_value(key_index, &value_len);
 
-        entry.val_.append(val_ptr, value_len);
+        entry.val_ = ::eloqstore::EloqStoreBytes::Copy({val_ptr, value_len});
         entry.timestamp_ = timestamp_ts;
         entry.op_ = ::eloqstore::WriteOp::Upsert;
 
@@ -504,7 +506,7 @@ void Benchmark::GenBatchRecord(const Benchmark &bm,
         {
             k_oss << std::setw(2)
                   << static_cast<unsigned>(
-                         static_cast<uint8_t>(kvalue.key_[i]));
+                         static_cast<uint8_t>(kvalue.key_.View()[i]));
         }
         k_oss << ";";
     }
@@ -519,7 +521,8 @@ void Benchmark::GenBatchRecord(const Benchmark &bm,
         for (size_t j = 0; j < value_len; ++j)
         {
             oss << std::setw(2)
-                << static_cast<unsigned>(static_cast<uint8_t>(kvalue.val_[j]));
+                << static_cast<unsigned>(
+                       static_cast<uint8_t>(kvalue.val_.View()[j]));
         }
         oss << ";";
     }

@@ -187,7 +187,7 @@ void DictCompression::ClearSamples()
     sample_sizes_.clear();
 }
 
-void DictCompression::AddSample(const std::string &sample)
+void DictCompression::AddSample(std::string_view sample)
 {
     sample_data_ += sample;
     sample_sizes_.push_back(sample.size());

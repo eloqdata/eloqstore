@@ -425,14 +425,14 @@ void MapVerifier::ExecWrite(eloqstore::KvRequest *req)
         const auto wreq = static_cast<eloqstore::BatchWriteRequest *>(req);
         for (const eloqstore::WriteDataEntry &ent : wreq->batch_)
         {
-            auto it = answer_.find(ent.key_);
+            auto it = answer_.find(ent.key_.ToString());
             if (it == answer_.end())
             {
                 if (ent.op_ == eloqstore::WriteOp::Delete)
                 {
                     continue;
                 }
-                auto ret = answer_.try_emplace(ent.key_);
+                auto ret = answer_.try_emplace(ent.key_.ToString());
                 assert(ret.second);
                 it = ret.first;
             }
@@ -447,8 +447,10 @@ void MapVerifier::ExecWrite(eloqstore::KvRequest *req)
 
             if (ent.op_ == eloqstore::WriteOp::Upsert)
             {
-                it->second = eloqstore::KvEntry(
-                    ent.key_, ent.val_, ent.timestamp_, ent.expire_ts_);
+                it->second = eloqstore::KvEntry(ent.key_.ToString(),
+                                                ent.val_.ToString(),
+                                                ent.timestamp_,
+                                                ent.expire_ts_);
             }
             else if (ent.op_ == eloqstore::WriteOp::Delete)
             {
@@ -737,7 +739,9 @@ void ConcurrencyTester::ExecWrite(Partition &partition)
             if (partition.kvs_[i] != 0)
             {
                 eloqstore::WriteDataEntry &ent = entries.emplace_back();
-                EncodeKey(&ent.key_, i);
+                std::string key;
+                EncodeKey(&key, i);
+                ent.key_ = std::move(key);
                 ent.timestamp_ = ts;
                 ent.op_ = eloqstore::WriteOp::Delete;
             }
@@ -745,8 +749,12 @@ void ConcurrencyTester::ExecWrite(Partition &partition)
         else
         {
             eloqstore::WriteDataEntry &ent = entries.emplace_back();
-            EncodeKey(&ent.key_, i);
-            EncodeValue(&ent.val_, new_val);
+            std::string key;
+            std::string value;
+            EncodeKey(&key, i);
+            EncodeValue(&value, new_val);
+            ent.key_ = std::move(key);
+            ent.val_ = std::move(value);
             ent.timestamp_ = ts;
             ent.op_ = eloqstore::WriteOp::Upsert;
         }
@@ -840,8 +848,12 @@ void ConcurrencyTester::Init()
         for (uint32_t i = 0; i < kvs_num; i++)
         {
             eloqstore::WriteDataEntry &ent = entries.emplace_back();
-            EncodeKey(&ent.key_, i);
-            EncodeValue(&ent.val_, val_size_);
+            std::string key;
+            std::string value;
+            EncodeKey(&key, i);
+            EncodeValue(&value, val_size_);
+            ent.key_ = std::move(key);
+            ent.val_ = std::move(value);
             ent.timestamp_ = ts;
             ent.op_ = eloqstore::WriteOp::Upsert;
         }
