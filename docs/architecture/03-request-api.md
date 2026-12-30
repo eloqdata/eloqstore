@@ -45,7 +45,12 @@ Semantics worth knowing:
 - **`BatchWriteRequest`** — atomic multi-key upsert/delete batch
   (`WriteDataEntry{key, val, large_val_, timestamp, op, expire_ts}`) against
   one partition. An entry whose timestamp is older than the stored version is
-  silently skipped.
+  silently skipped. `key` and `val` are `EloqStoreBytes` (24 bytes each): bytes
+  that the entry owns (a copy of the `std::string` given to it, kept inside
+  the object up to 23 bytes and in a heap block beyond), or bytes that it
+  borrows from the caller (`EloqStoreBytes::Borrow`). Borrowed bytes are not
+  copied; the caller keeps them valid and unchanged until the request has
+  completed.
 - **`ReopenRequest`** — discard the in-memory state of a partition and replay
   its manifest; in cloud/standby mode this is how a node adopts a newer
   remote snapshot. `SetTag()` reopens from an archive instead of the live

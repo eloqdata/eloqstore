@@ -74,6 +74,10 @@ fn has_ccache() -> bool {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(eloqstore_static_exe)");
+    // The variable decides what is linked and whether the embedded shared
+    // library is loaded, so a change of it must rebuild the crate.
+    println!("cargo:rerun-if-env-changed=ELOQSTORE_STATIC_EXE");
     // Initialize and update git submodule before build
     // vendor/{src,include,external} are soft-linked to repository root
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -240,6 +244,9 @@ fn main() {
                 fs::copy(&static_lib, lib_dir.join("libeloqstore.a"))
                     .expect("Failed to copy libeloqstore.a");
                 println!("cargo:rustc-link-lib=static=eloqstore");
+                // The engine is in the executable. Loading the embedded shared
+                // library as well would put a second engine into the process.
+                println!("cargo:rustc-cfg=eloqstore_static_exe");
 
                 // Also need to link all abseil libraries statically
                 let absl_dir = build_dir.join("external/abseil/absl");

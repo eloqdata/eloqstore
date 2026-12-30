@@ -61,6 +61,13 @@ pub(crate) fn ensure_library_available() -> Result<PathBuf, String> {
 ///    and on Unix calls `dlopen` so the library is loaded before symbol resolution.
 /// Returns `Ok(Some(path))` on success, `Ok(None)` only on internal failure (e.g. lock poison).
 fn extract_embedded_library() -> Result<Option<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
+    // An executable that was linked against the shared library has it loaded
+    // before `main` runs. A second copy, loaded from another path, would
+    // register the engine's gflags again, and gflags ends the process.
+    if library_already_loaded() {
+        return Ok(Some(PathBuf::from(LIB_NAME)));
+    }
+
     if let Some(path) = find_library_in_standard_paths() {
         return Ok(Some(path));
     }
@@ -138,6 +145,26 @@ fn extract_embedded_library() -> Result<Option<PathBuf>, Box<dyn std::error::Err
     }
 
     Ok(Some(lib_path))
+}
+
+/// File name (and soname) of the engine's shared library.
+const LIB_NAME: &str = "libeloqstore_combine.so";
+
+/// Whether the dynamic loader already has the engine's shared library in this
+/// process, under whatever path it was found.
+#[cfg(unix)]
+fn library_already_loaded() -> bool {
+    let name = std::ffi::CString::new(LIB_NAME).expect("no NUL in the library name");
+    // RTLD_NOLOAD loads nothing: it returns a handle only if the library is
+    // already there. The handle is kept; the library stays for the process.
+    let handle = unsafe { dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD) };
+    !handle.is_null()
+}
+
+/// Whether the engine's shared library is already in this process.
+#[cfg(not(unix))]
+fn library_already_loaded() -> bool {
+    false
 }
 
 /// Looks for `libeloqstore_combine.so` in standard locations without extracting.

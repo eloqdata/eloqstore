@@ -61,7 +61,7 @@ public:
     void ClearDirty();
 
     void ClearSamples();
-    void AddSample(const std::string &sample);
+    void AddSample(std::string_view sample);
     void SampleAndBuildDictionaryIfNeeded(
         const std::span<WriteDataEntry> &entries);
     size_t SampleCount();

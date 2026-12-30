@@ -1,7 +1,10 @@
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -446,4 +449,182 @@ TEST_CASE("empty batch write completes and leaves the partition writable",
     store->ExecSync(&read);
     REQUIRE(read.Error() == eloqstore::KvError::NoError);
     REQUIRE(read.value_ == "v");
+}
+
+namespace
+{
+/**
+ * @brief Writes a batch whose keys and values the caller keeps
+ * (EloqStoreBytes::Borrow), then a second one that overwrites half of it, and
+ * reads everything back.
+ * @param opts Options of the store.
+ */
+void WriteBorrowedBatches(const eloqstore::KvOptions &opts)
+{
+    eloqstore::EloqStore *store = InitStore(opts);
+    const eloqstore::TableIdent tbl_id{"borrowed", 0};
+    constexpr size_t kKeys = 3000;
+    std::vector<std::string> keys;
+    std::vector<std::string> values;
+    for (size_t i = 0; i < kKeys; ++i)
+    {
+        char key[16];
+        snprintf(key, sizeof(key), "key%08zu", i);
+        keys.emplace_back(key);
+        // Short and long values, and an empty one now and then.
+        values.emplace_back(i % 97 == 0 ? 0 : 20 + (i * 37) % 1500,
+                            static_cast<char>('a' + i % 26));
+    }
+    const std::vector<std::string> keys_before = keys;
+    const std::vector<std::string> values_before = values;
+
+    auto write = [&](size_t step, uint64_t ts)
+    {
+        std::vector<eloqstore::WriteDataEntry> entries;
+        for (size_t i = 0; i < kKeys; i += step)
+        {
+            eloqstore::WriteDataEntry &entry = entries.emplace_back();
+            entry.key_ = eloqstore::EloqStoreBytes::Borrow(keys[i]);
+            entry.val_ = eloqstore::EloqStoreBytes::Borrow(values[i]);
+            entry.timestamp_ = ts;
+            entry.op_ = eloqstore::WriteOp::Upsert;
+            REQUIRE(entry.key_.IsBorrowed());
+            REQUIRE(entry.key_.data() == keys[i].data());
+            REQUIRE(entry.val_.data() == values[i].data());
+        }
+        eloqstore::BatchWriteRequest request;
+        request.SetArgs(tbl_id, std::move(entries));
+        store->ExecSync(&request);
+        REQUIRE(request.Error() == eloqstore::KvError::NoError);
+    };
+    write(1, 1);
+    // The store did not change the caller's bytes.
+    REQUIRE(keys == keys_before);
+    REQUIRE(values == values_before);
+    // The second batch updates existing keys, so it reads their pages first.
+    for (size_t i = 0; i < kKeys; i += 2)
+    {
+        values[i].assign(50 + i % 700, static_cast<char>('A' + i % 26));
+    }
+    const std::vector<std::string> values_after = values;
+    write(2, 2);
+
+    REQUIRE(keys == keys_before);
+    REQUIRE(values == values_after);
+    for (size_t i = 0; i < kKeys; ++i)
+    {
+        eloqstore::ReadRequest read;
+        read.SetArgs(tbl_id, keys[i]);
+        store->ExecSync(&read);
+        REQUIRE(read.Error() == eloqstore::KvError::NoError);
+        REQUIRE(read.value_ == values[i]);
+        REQUIRE(read.ts_ == (i % 2 == 0 ? 2u : 1u));
+    }
+}
+}  // namespace
+
+TEST_CASE("a write of borrowed keys and values in append mode", "[batch_write]")
+{
+    WriteBorrowedBatches(append_opts);
+}
+
+TEST_CASE("a write of borrowed keys and values in memory", "[batch_write]")
+{
+    WriteBorrowedBatches(mem_store_opts);
+}
+
+TEST_CASE("EloqStoreBytes compare and convert as their bytes", "[batch_write]")
+{
+    const std::string backing = "abc";
+    const eloqstore::EloqStoreBytes owned(std::string("abc"));
+    const eloqstore::EloqStoreBytes borrowed =
+        eloqstore::EloqStoreBytes::Borrow(backing);
+    REQUIRE_FALSE(owned.IsBorrowed());
+    REQUIRE(borrowed.IsBorrowed());
+    REQUIRE(owned == borrowed);
+    REQUIRE(owned == std::string("abc"));
+    REQUIRE(borrowed == std::string_view("abc"));
+    REQUIRE(borrowed < eloqstore::EloqStoreBytes(std::string("abd")));
+    REQUIRE(borrowed.ToString() == "abc");
+    REQUIRE(std::string_view(borrowed).data() == backing.data());
+    REQUIRE(eloqstore::EloqStoreBytes().empty());
+
+    // A copy of a borrowed value still points at the caller's bytes; a copy of
+    // an owned one has its own.
+    const eloqstore::EloqStoreBytes borrowed_copy = borrowed;
+    const eloqstore::EloqStoreBytes owned_copy = owned;
+    REQUIRE(borrowed_copy.data() == backing.data());
+    REQUIRE(owned_copy.data() != owned.data());
+    REQUIRE(owned_copy == owned);
+}
+
+TEST_CASE("EloqStoreBytes keep short bytes inside and long ones in a block",
+          "[batch_write]")
+{
+    using eloqstore::EloqStoreBytes;
+    static_assert(sizeof(EloqStoreBytes) == 24);
+    // Every length around the largest one that is kept inside the object.
+    for (size_t len : {size_t{0},
+                       size_t{1},
+                       EloqStoreBytes::kInlineCapacity - 1,
+                       EloqStoreBytes::kInlineCapacity,
+                       EloqStoreBytes::kInlineCapacity + 1,
+                       size_t{100},
+                       size_t{70000}})
+    {
+        std::string text(len, 'x');
+        for (size_t i = 0; i < len; ++i)
+        {
+            text[i] = static_cast<char>('a' + i % 26);
+        }
+        EloqStoreBytes bytes = EloqStoreBytes::Copy(text);
+        REQUIRE_FALSE(bytes.IsBorrowed());
+        REQUIRE(bytes.size() == len);
+        REQUIRE(bytes == text);
+        REQUIRE(bytes.data() != text.data());
+        // Bytes kept inside the object lie within it.
+        const char *begin = reinterpret_cast<const char *>(&bytes);
+        const bool inside =
+            bytes.data() >= begin && bytes.data() < begin + sizeof(bytes);
+        REQUIRE(inside == (len <= EloqStoreBytes::kInlineCapacity));
+
+        // A copy is equal and separate; the original is untouched.
+        EloqStoreBytes copy = bytes;
+        REQUIRE(copy == text);
+        REQUIRE((len == 0 || copy.data() != bytes.data()));
+        REQUIRE(bytes == text);
+
+        // A move takes the bytes and leaves the source empty.
+        const char *before = bytes.data();
+        EloqStoreBytes moved = std::move(bytes);
+        REQUIRE(moved == text);
+        REQUIRE(bytes.empty());  // NOLINT(bugprone-use-after-move)
+        REQUIRE((inside || moved.data() == before));
+
+        // Assignment over a value of the other kind, and over itself.
+        EloqStoreBytes target =
+            EloqStoreBytes::Copy(std::string(len == 100 ? 3 : 100, 'y'));
+        target = moved;
+        REQUIRE(target == text);
+        target = EloqStoreBytes::Borrow(text);
+        REQUIRE(target.data() == text.data());
+        target = copy;
+        REQUIRE(target == text);
+        EloqStoreBytes &self = target;
+        target = self;
+        REQUIRE(target == text);
+    }
+
+    // Bytes that the caller fills in and changes in place.
+    EloqStoreBytes built;
+    char *room = built.ResizeOwned(5);
+    std::memcpy(room, "hello", 5);
+    REQUIRE(built == "hello");
+    built.MutableData()[0] = 'j';
+    REQUIRE(built == "jello");
+    room = built.ResizeOwned(40);
+    std::memset(room, 'z', 40);
+    REQUIRE(built == std::string(40, 'z'));
+    built.clear();
+    REQUIRE(built.empty());
 }

@@ -16,6 +16,22 @@ static INIT_RESULT: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 /// This is called automatically when creating Options, but can be called manually if needed
 /// Returns an error if library extraction or loading fails
 pub fn ensure_library_loaded() -> Result<(), String> {
+    // A static build (ELOQSTORE_STATIC_EXE) has the engine linked in. The
+    // embedded shared library is a second copy of it: loaded into the same
+    // process, it registers the engine's gflags a second time and gflags ends
+    // the process.
+    #[cfg(eloqstore_static_exe)]
+    return Ok(());
+
+    #[cfg(not(eloqstore_static_exe))]
+    {
+        ensure_embedded_library_loaded()
+    }
+}
+
+/// Extracts the embedded shared library if needed and loads it, once.
+#[cfg(not(eloqstore_static_exe))]
+fn ensure_embedded_library_loaded() -> Result<(), String> {
     // Check if we've already initialized (success or failure)
     {
         let result_guard = INIT_RESULT
