@@ -2,8 +2,6 @@
 
 #include <boost/functional/hash.hpp>
 #include <cassert>
-#include <compare>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -18,6 +16,7 @@
 
 #include "external/span.hpp"
 #include "io_string_buffer.h"
+#include "write_bytes.h"
 
 namespace eloqstore
 {
@@ -180,135 +179,6 @@ enum class WriteOp : uint8_t
 };
 
 class GlobalRegisteredMemory;
-
-/**
- * @brief The bytes of a key or of a value in a write: owned by the entry, or
- * borrowed from the caller.
- *
- * Borrowed bytes are not copied. The caller keeps them valid and unchanged
- * until the request that carries the entry has completed (its callback has
- * run, or ExecSync has returned). An entry that EloqStore builds itself owns
- * its bytes.
- *
- * Reads like a std::string_view. A std::string given to it is owned; a view is
- * taken only through Borrow(), so that no borrow happens by accident.
- */
-class WriteBytes
-{
-public:
-    WriteBytes() = default;
-
-    /**
-     * @brief Takes the bytes over.
-     * @param owned The bytes.
-     */
-    WriteBytes(std::string owned)  // NOLINT(runtime/explicit)
-        : owned_(std::move(owned))
-    {
-    }
-
-    /**
-     * @brief Copies a C string.
-     * @param owned The bytes, ending at the first NUL.
-     */
-    WriteBytes(const char *owned)  // NOLINT(runtime/explicit)
-        : owned_(owned)
-    {
-    }
-
-    /**
-     * @brief Points at bytes that the caller keeps.
-     * @param bytes The bytes. They must stay valid and unchanged until the
-     * request that carries the entry has completed.
-     * @return Bytes that own nothing.
-     */
-    static WriteBytes Borrow(std::string_view bytes)
-    {
-        WriteBytes borrowed;
-        borrowed.borrowed_ = bytes.data();
-        borrowed.borrowed_size_ = bytes.size();
-        return borrowed;
-    }
-
-    /** @return Whether the bytes belong to the caller (Borrow()). */
-    bool IsBorrowed() const
-    {
-        return borrowed_ != nullptr;
-    }
-
-    /** @return The bytes. */
-    std::string_view View() const
-    {
-        return borrowed_ != nullptr
-                   ? std::string_view(borrowed_, borrowed_size_)
-                   : std::string_view(owned_);
-    }
-
-    operator std::string_view() const  // NOLINT(runtime/explicit)
-    {
-        return View();
-    }
-
-    /** @return A copy of the bytes. */
-    std::string ToString() const
-    {
-        return std::string(View());
-    }
-
-    const char *data() const
-    {
-        return View().data();
-    }
-
-    size_t size() const
-    {
-        return View().size();
-    }
-
-    bool empty() const
-    {
-        return View().empty();
-    }
-
-    /**
-     * @brief The entry's own string, for a caller that builds or changes the
-     * bytes in place.
-     * @return The owned string.
-     * @warning Not for borrowed bytes: those belong to the caller.
-     */
-    std::string &Owned()
-    {
-        assert(borrowed_ == nullptr);
-        return owned_;
-    }
-
-    /** @brief Drops the bytes; owned ones are freed with the entry. */
-    void clear()
-    {
-        owned_.clear();
-        borrowed_ = nullptr;
-        borrowed_size_ = 0;
-    }
-
-    template <typename T>
-        requires std::convertible_to<const T &, std::string_view>
-    friend bool operator==(const WriteBytes &lhs, const T &rhs)
-    {
-        return lhs.View() == std::string_view(rhs);
-    }
-
-    template <typename T>
-        requires std::convertible_to<const T &, std::string_view>
-    friend auto operator<=>(const WriteBytes &lhs, const T &rhs)
-    {
-        return lhs.View() <=> std::string_view(rhs);
-    }
-
-private:
-    std::string owned_;              ///< The bytes, unless borrowed.
-    const char *borrowed_{nullptr};  ///< The caller's bytes, or null.
-    size_t borrowed_size_{0};        ///< Their length.
-};
 
 struct WriteDataEntry
 {

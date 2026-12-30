@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -555,4 +556,75 @@ TEST_CASE("write bytes compare and convert as their bytes", "[batch_write]")
     REQUIRE(borrowed_copy.data() == backing.data());
     REQUIRE(owned_copy.data() != owned.data());
     REQUIRE(owned_copy == owned);
+}
+
+TEST_CASE("write bytes keep short bytes inside and long ones in a block",
+          "[batch_write]")
+{
+    using eloqstore::WriteBytes;
+    static_assert(sizeof(WriteBytes) == 24);
+    // Every length around the largest one that is kept inside the object.
+    for (size_t len : {size_t{0},
+                       size_t{1},
+                       WriteBytes::kInlineCapacity - 1,
+                       WriteBytes::kInlineCapacity,
+                       WriteBytes::kInlineCapacity + 1,
+                       size_t{100},
+                       size_t{70000}})
+    {
+        std::string text(len, 'x');
+        for (size_t i = 0; i < len; ++i)
+        {
+            text[i] = static_cast<char>('a' + i % 26);
+        }
+        WriteBytes bytes = WriteBytes::Copy(text);
+        REQUIRE_FALSE(bytes.IsBorrowed());
+        REQUIRE(bytes.size() == len);
+        REQUIRE(bytes == text);
+        REQUIRE(bytes.data() != text.data());
+        // Bytes kept inside the object lie within it.
+        const char *begin = reinterpret_cast<const char *>(&bytes);
+        const bool inside =
+            bytes.data() >= begin && bytes.data() < begin + sizeof(bytes);
+        REQUIRE(inside == (len <= WriteBytes::kInlineCapacity));
+
+        // A copy is equal and separate; the original is untouched.
+        WriteBytes copy = bytes;
+        REQUIRE(copy == text);
+        REQUIRE((len == 0 || copy.data() != bytes.data()));
+        REQUIRE(bytes == text);
+
+        // A move takes the bytes and leaves the source empty.
+        const char *before = bytes.data();
+        WriteBytes moved = std::move(bytes);
+        REQUIRE(moved == text);
+        REQUIRE(bytes.empty());  // NOLINT(bugprone-use-after-move)
+        REQUIRE((inside || moved.data() == before));
+
+        // Assignment over a value of the other kind, and over itself.
+        WriteBytes target =
+            WriteBytes::Copy(std::string(len == 100 ? 3 : 100, 'y'));
+        target = moved;
+        REQUIRE(target == text);
+        target = WriteBytes::Borrow(text);
+        REQUIRE(target.data() == text.data());
+        target = copy;
+        REQUIRE(target == text);
+        WriteBytes &self = target;
+        target = self;
+        REQUIRE(target == text);
+    }
+
+    // Bytes that the caller fills in and changes in place.
+    WriteBytes built;
+    char *room = built.ResizeOwned(5);
+    std::memcpy(room, "hello", 5);
+    REQUIRE(built == "hello");
+    built.MutableData()[0] = 'j';
+    REQUIRE(built == "jello");
+    room = built.ResizeOwned(40);
+    std::memset(room, 'z', 40);
+    REQUIRE(built == std::string(40, 'z'));
+    built.clear();
+    REQUIRE(built.empty());
 }

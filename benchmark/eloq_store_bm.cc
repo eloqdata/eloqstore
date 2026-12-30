@@ -468,12 +468,14 @@ void Benchmark::GenBatchRecord(const Benchmark &bm,
         ::eloqstore::WriteDataEntry entry;
 
         key_index = obj_gen.get_key_index(iter);
-        obj_gen.generate_key(key_index, entry.key_.Owned());
+        std::string key;
+        obj_gen.generate_key(key_index, key);
+        entry.key_ = key;
 
         uint32_t value_len = 0;
         const char *val_ptr = obj_gen.get_value(key_index, &value_len);
 
-        entry.val_.Owned().append(val_ptr, value_len);
+        entry.val_ = ::eloqstore::WriteBytes::Copy({val_ptr, value_len});
         entry.timestamp_ = timestamp_ts;
         entry.op_ = ::eloqstore::WriteOp::Upsert;
 

@@ -97,9 +97,9 @@ void Writer::Continue()
 
     for (auto &entry : req.batch_)
     {
-        uint64_t key = DecodeKey(entry.key_.Owned());
+        uint64_t key = DecodeKey(entry.key_.ToString());
         key += FLAGS_batch_size * FLAGS_inflight_batchs;
-        EncodeKey(entry.key_.Owned().data(), key);
+        EncodeKey(entry.key_.MutableData(), key);
         entry.timestamp_ = finished_batch_cnt_;
     }
 
