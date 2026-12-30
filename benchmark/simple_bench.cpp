@@ -139,7 +139,7 @@ void Writer::NextBatch()
     for (auto &entry : request_.batch_)
     {
         writing_key_ += FLAGS_load ? 1 : ((rand_gen() % key_interval) + 1);
-        EncodeKey(entry.key_.data(), writing_key_);
+        EncodeKey(entry.key_.Owned().data(), writing_key_);
         entry.timestamp_ = ts;
         if (!FLAGS_load && (rand_gen() % del_ratio == 0))
         {
