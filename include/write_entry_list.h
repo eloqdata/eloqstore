@@ -193,6 +193,12 @@ public:
         const size_t chunk = size_ / kChunkEntries;
         if (chunk == chunks_.size())
         {
+            // Room in the table first, so that adding the chunk to it cannot
+            // throw and lose the chunk.
+            if (chunks_.size() == chunks_.capacity())
+            {
+                chunks_.reserve(std::max<size_t>(8, chunks_.capacity() * 2));
+            }
             chunks_.push_back(static_cast<WriteDataEntry *>(
                 ::operator new(kChunkEntries * sizeof(WriteDataEntry),
                                std::align_val_t(alignof(WriteDataEntry)))));
