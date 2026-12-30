@@ -26,6 +26,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <system_error>
@@ -484,6 +485,16 @@ KvError IouringMgr::BootstrapRing(Shard *shard, GlobalMemoryConfig config)
         }
         else
         {
+            // One shard at a time. In pinned-memory mode every shard registers
+            // the caller's chunks, and the shards start together. To register
+            // a buffer the kernel pins its pages for good, and first moves
+            // them out of memory that must stay movable (ZONE_MOVABLE, CMA).
+            // That move fails while another thread holds a reference to a
+            // page, which is what a second shard does that pins the same
+            // pages at the same moment; the registration then returns ENOMEM,
+            // or EFAULT if part of the range was pinned already.
+            static std::mutex register_buffers_mux;
+            std::lock_guard<std::mutex> lk(register_buffers_mux);
             ret =
                 io_uring_register_buffers(&ring_, iovecs.data(), iovecs.size());
         }
