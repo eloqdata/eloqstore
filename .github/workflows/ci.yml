@@ -100,7 +100,10 @@ jobs:
       - name: Run C++ unit tests
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited || true
-          ctest --test-dir build/tests/ --output-on-failure
+          # Without the benchmark cases (tests/large_value_benchmark.cpp):
+          # they take half of this step and their numbers mean nothing in a
+          # Debug build on a shared runner.
+          ctest --test-dir build/tests/ --output-on-failure -LE benchmark
 
       # ── Python SDK ────────────────────────────────────────────────
 
