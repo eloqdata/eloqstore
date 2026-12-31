@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -627,4 +628,232 @@ TEST_CASE("EloqStoreBytes keep short bytes inside and long ones in a block",
     REQUIRE(built == std::string(40, 'z'));
     built.clear();
     REQUIRE(built.empty());
+}
+
+TEST_CASE("a chunked vector keeps its elements in chunks", "[batch_write]")
+{
+    using WriteEntryList = eloqstore::ChunkedVector<eloqstore::WriteDataEntry>;
+    constexpr size_t kChunk = WriteEntryList::kChunkElements;
+    // 512 entries: the largest power of two in 64 KB.
+    REQUIRE(kChunk == 512);
+    auto key_of = [](size_t i)
+    {
+        char key[16];
+        snprintf(key, sizeof(key), "k%08zu", i);
+        return std::string(key);
+    };
+
+    WriteEntryList list;
+    REQUIRE(list.empty());
+    REQUIRE(list.AllocatedChunks() == 0);
+
+    // More than the chunks a cleared list keeps, and not a whole number of
+    // chunks.
+    const size_t count = (WriteEntryList::kDefaultKeptChunks + 3) * kChunk + 7;
+    for (size_t i = 0; i < count; ++i)
+    {
+        eloqstore::WriteDataEntry &entry = list.emplace_back();
+        // Descending keys, so that the sort below has work to do.
+        entry.key_ = key_of(count - 1 - i);
+        entry.val_ = std::string(i % 40, 'v');
+        entry.timestamp_ = i;
+        entry.op_ = eloqstore::WriteOp::Upsert;
+    }
+    REQUIRE(list.size() == count);
+    REQUIRE(list.AllocatedChunks() == WriteEntryList::kDefaultKeptChunks + 4);
+    // An entry does not move when later ones are added.
+    const eloqstore::WriteDataEntry *first = &list[0];
+    list.emplace_back(
+        key_of(count), std::string("x"), 0, eloqstore::WriteOp::Upsert);
+    REQUIRE(&list[0] == first);
+    list.pop_back();
+    REQUIRE(list.size() == count);
+
+    // Entries on both sides of a chunk boundary.
+    REQUIRE(list[kChunk - 1].key_ == key_of(count - kChunk));
+    REQUIRE(list[kChunk].key_ == key_of(count - kChunk - 1));
+    REQUIRE(list.back().key_ == key_of(0));
+
+    // The iterators are random access: sorting and binary search work.
+    std::sort(list.begin(), list.end());
+    REQUIRE(std::is_sorted(list.begin(), list.end()));
+    for (size_t i = 0; i < count; i += 97)
+    {
+        REQUIRE(list[i].key_ == key_of(i));
+    }
+    auto found = std::lower_bound(
+        list.begin(),
+        list.end(),
+        key_of(3 * kChunk + 1),
+        [](const eloqstore::WriteDataEntry &entry, const std::string &key)
+        { return entry.key_ < key; });
+    REQUIRE(found - list.begin() ==
+            static_cast<std::ptrdiff_t>(3 * kChunk + 1));
+    REQUIRE(found->key_ == key_of(3 * kChunk + 1));
+    size_t seen = 0;
+    const WriteEntryList &const_list = list;
+    for (const eloqstore::WriteDataEntry &entry : const_list)
+    {
+        REQUIRE(entry.key_ == key_of(seen));
+        ++seen;
+    }
+    REQUIRE(seen == count);
+
+    // Removing entries from the end frees the chunks they leave empty, down to
+    // the ones that are kept.
+    while (list.size() > 2 * kChunk)
+    {
+        list.pop_back();
+    }
+    REQUIRE(list.AllocatedChunks() == WriteEntryList::kDefaultKeptChunks);
+    REQUIRE(list.back().key_ == key_of(2 * kChunk - 1));
+
+    // A cleared list keeps its chunks for the next batch, and a moved-from one
+    // has none.
+    list.clear();
+    REQUIRE(list.empty());
+    REQUIRE(list.AllocatedChunks() == WriteEntryList::kDefaultKeptChunks);
+    list.emplace_back(
+        key_of(1), std::string("v"), 1, eloqstore::WriteOp::Upsert);
+    WriteEntryList moved = std::move(list);
+    REQUIRE(moved.size() == 1);
+    REQUIRE(moved[0].key_ == key_of(1));
+    REQUIRE(list.empty());  // NOLINT(bugprone-use-after-move)
+    REQUIRE(list.AllocatedChunks() == 0);
+
+    // A list told to keep nothing frees everything when it is cleared.
+    moved.SetKeptChunks(0);
+    moved.clear();
+    REQUIRE(moved.AllocatedChunks() == 0);
+}
+
+TEST_CASE("a chunked vector is cleared a chunk at a time", "[batch_write]")
+{
+    // Elements that count how many of them are alive, in small chunks.
+    struct Counted
+    {
+        explicit Counted(size_t *alive) : alive_(alive)
+        {
+            ++*alive_;
+        }
+        Counted(const Counted &) = delete;
+        Counted &operator=(const Counted &) = delete;
+        ~Counted()
+        {
+            --*alive_;
+        }
+        size_t *alive_;
+        char padding_[56];
+    };
+    using Vector = eloqstore::ChunkedVector<Counted, 1024>;
+    constexpr size_t kChunk = Vector::kChunkElements;
+    REQUIRE(kChunk == 16);
+    constexpr size_t kKept = Vector::kDefaultKeptChunks;
+
+    size_t alive = 0;
+    Vector vector;
+    const size_t count = (kKept + 5) * kChunk + 3;
+    for (size_t i = 0; i < count; ++i)
+    {
+        vector.emplace_back(&alive);
+    }
+    REQUIRE(alive == count);
+    REQUIRE(vector.AllocatedChunks() == kKept + 6);
+
+    // A step removes the last chunk's elements: first the three of the chunk
+    // that is not full, then a whole chunk.
+    REQUIRE(vector.PopChunk() == count - 3);
+    REQUIRE(alive == count - 3);
+    REQUIRE(vector.AllocatedChunks() == kKept + 5);
+    REQUIRE(vector.PopChunk() == count - 3 - kChunk);
+    REQUIRE(alive == count - 3 - kChunk);
+    REQUIRE(vector.AllocatedChunks() == kKept + 4);
+
+    // With no time at all a call still removes one chunk, and says that
+    // elements are left.
+    REQUIRE_FALSE(vector.ClearFor(std::chrono::nanoseconds(0)));
+    REQUIRE(vector.size() == count - 3 - 2 * kChunk);
+    REQUIRE(alive == vector.size());
+    size_t calls = 1;
+    while (!vector.ClearFor(std::chrono::nanoseconds(0)))
+    {
+        ++calls;
+        REQUIRE(alive == vector.size());
+    }
+    // One chunk per call; the last call finds the last chunk and the end.
+    REQUIRE(calls == kKept + 3);
+    REQUIRE(vector.empty());
+    REQUIRE(alive == 0);
+    REQUIRE(vector.AllocatedChunks() == kKept);
+
+    // With enough time one call removes everything.
+    for (size_t i = 0; i < count; ++i)
+    {
+        vector.emplace_back(&alive);
+    }
+    REQUIRE(vector.ClearFor(std::chrono::seconds(10)));
+    REQUIRE(alive == 0);
+    REQUIRE(vector.AllocatedChunks() == kKept);
+
+    // On an empty vector a step only frees chunks that are not kept: one per
+    // step within a time, all of them without.
+    vector.SetKeptChunks(1);
+    REQUIRE_FALSE(vector.ClearFor(std::chrono::nanoseconds(0)));
+    REQUIRE(vector.AllocatedChunks() == kKept - 1);
+    REQUIRE(vector.PopChunk() == 0);
+    REQUIRE(vector.AllocatedChunks() == 1);
+    vector.SetKeptChunks(0);
+    REQUIRE(vector.ClearFor(std::chrono::nanoseconds(0)));
+    REQUIRE(vector.AllocatedChunks() == 0);
+}
+
+TEST_CASE("a batch larger than the kept chunks is written and its chunks freed",
+          "[batch_write]")
+{
+    using WriteEntryList = eloqstore::ChunkedVector<eloqstore::WriteDataEntry>;
+    eloqstore::EloqStore *store = InitStore(append_opts);
+    const eloqstore::TableIdent tbl_id{"chunks", 0};
+    const size_t count = (WriteEntryList::kDefaultKeptChunks + 2) *
+                             WriteEntryList::kChunkElements +
+                         11;
+    eloqstore::BatchWriteRequest request;
+    request.SetTableId(tbl_id);
+    for (size_t i = 0; i < count; ++i)
+    {
+        char key[16];
+        snprintf(key, sizeof(key), "k%08zu", i);
+        eloqstore::WriteDataEntry &entry = request.batch_.emplace_back();
+        entry.key_ = std::string(key);
+        entry.val_ = std::string(30 + i % 50, static_cast<char>('a' + i % 26));
+        entry.timestamp_ = 1;
+        entry.op_ = eloqstore::WriteOp::Upsert;
+    }
+    store->ExecSync(&request);
+    REQUIRE(request.Error() == eloqstore::KvError::NoError);
+    // Cleared in steps, as a thread that must not be held does it.
+    size_t steps = 1;
+    while (!request.ClearFor(std::chrono::microseconds(0)))
+    {
+        ++steps;
+    }
+    REQUIRE(steps == WriteEntryList::kDefaultKeptChunks + 3);
+    REQUIRE(request.batch_.empty());
+    REQUIRE(request.batch_.AllocatedChunks() ==
+            WriteEntryList::kDefaultKeptChunks);
+
+    for (size_t i : {size_t{0},
+                     WriteEntryList::kChunkElements - 1,
+                     WriteEntryList::kChunkElements,
+                     count / 2,
+                     count - 1})
+    {
+        char key[16];
+        snprintf(key, sizeof(key), "k%08zu", i);
+        eloqstore::ReadRequest read;
+        read.SetArgs(tbl_id, key);
+        store->ExecSync(&read);
+        REQUIRE(read.Error() == eloqstore::KvError::NoError);
+        REQUIRE(read.value_ ==
+                std::string(30 + i % 50, static_cast<char>('a' + i % 26)));
+    }
 }

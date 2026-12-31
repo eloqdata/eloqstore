@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "chunked_vector.h"
 #include "types.h"
 
 namespace eloqstore::compression
@@ -63,7 +64,7 @@ public:
     void ClearSamples();
     void AddSample(std::string_view sample);
     void SampleAndBuildDictionaryIfNeeded(
-        const std::span<WriteDataEntry> &entries);
+        const ChunkedVector<WriteDataEntry> &entries);
     size_t SampleCount();
     void BuildDictionary();
 

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -15,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "chunked_vector.h"
 #include "error.h"
 #include "kv_options.h"
 #include "types.h"
@@ -547,13 +549,43 @@ public:
     {
         return RequestType::BatchWrite;
     }
+    /**
+     * @brief Sets the partition and moves a batch into batch_.
+     *
+     * For a small batch. A caller with many entries appends them to batch_
+     * itself (SetTableId() and batch_.emplace_back()), so that it never holds
+     * one array of all of them.
+     *
+     * @param tid The partition.
+     * @param batch The entries, in ascending order of their keys.
+     */
     void SetArgs(TableIdent tid, std::vector<WriteDataEntry> &&batch);
     void AddWrite(std::string key, std::string value, uint64_t ts, WriteOp op);
-    // used by caller.
+    /**
+     * @brief Removes the entries, all at once. batch_ keeps a few chunks for
+     * the next use of this request (ChunkedVector::KeptChunks()).
+     * @note Takes time in proportion to the number of entries; a thread that
+     * must not be held uses ClearFor().
+     */
     void Clear();
+    /**
+     * @brief Removes entries as Clear() does, a chunk at a time, until none
+     * is left or the given time has passed.
+     *
+     * The caller does its other work (or yields) and calls again until the
+     * result is true. The time is looked at after each chunk, so a call can
+     * run over by the time one chunk takes.
+     *
+     * @param budget How long the call may take.
+     * @return Whether no entries are left.
+     */
+    bool ClearFor(std::chrono::microseconds budget);
 
-    // input
-    std::vector<WriteDataEntry> batch_;
+    /**
+     * Input: the entries, in ascending order of their keys, in chunks of a
+     * fixed size.
+     */
+    ChunkedVector<WriteDataEntry> batch_;
 };
 
 class TruncateRequest : public WriteRequest
