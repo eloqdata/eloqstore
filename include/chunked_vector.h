@@ -274,25 +274,38 @@ public:
      * left or the given time has passed. Chunks are freed as in clear().
      *
      * For a thread that must not be held: it calls this, does its other work
-     * (or yields), and calls again until the result is true. The time is
-     * looked at after each chunk, so a call can run over by the time one
-     * chunk takes, and always removes at least one chunk's elements.
+     * (or yields), and calls again until the result is true. A step removes
+     * the elements of one chunk and frees it unless it is kept, or frees one
+     * chunk that was empty already. The time is looked at after each step, so
+     * a call can run over by the time one step takes, and always does at
+     * least one.
      *
      * @param budget How long the call may take.
-     * @return Whether no elements are left.
+     * @return Whether it is done: no elements are left, and no chunks but the
+     * kept ones.
      */
     template <typename Rep, typename Period>
     bool ClearFor(std::chrono::duration<Rep, Period> budget)
     {
         const auto deadline = std::chrono::steady_clock::now() + budget;
-        while (PopChunk() != 0)
+        for (;;)
         {
+            if (!FreeLastUnusedChunk() && size_ != 0)
+            {
+                const size_t chunk = (size_ - 1) / kChunkElements;
+                std::destroy_n(chunks_[chunk], size_ - chunk * kChunkElements);
+                size_ = chunk * kChunkElements;
+                FreeLastUnusedChunk();
+            }
+            if (size_ == 0 && chunks_.size() <= kept_chunks_)
+            {
+                return true;
+            }
             if (std::chrono::steady_clock::now() >= deadline)
             {
                 return false;
             }
         }
-        return true;
     }
 
     /**
@@ -394,6 +407,23 @@ private:
             FreeChunk(chunks_.back());
             chunks_.pop_back();
         }
+    }
+
+    /**
+     * @brief Frees the last chunk if it holds no elements and is not to be
+     * kept.
+     * @return Whether a chunk was freed.
+     */
+    bool FreeLastUnusedChunk()
+    {
+        const size_t used = (size_ + kChunkElements - 1) / kChunkElements;
+        if (chunks_.size() <= std::max(used, kept_chunks_))
+        {
+            return false;
+        }
+        FreeChunk(chunks_.back());
+        chunks_.pop_back();
+        return true;
     }
 
     /** @brief Removes all elements and frees every chunk. */

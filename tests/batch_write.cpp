@@ -795,8 +795,11 @@ TEST_CASE("a chunked vector is cleared a chunk at a time", "[batch_write]")
     REQUIRE(alive == 0);
     REQUIRE(vector.AllocatedChunks() == kKept);
 
-    // On an empty vector a step only frees the chunks that are not kept.
+    // On an empty vector a step only frees chunks that are not kept: one per
+    // step within a time, all of them without.
     vector.SetKeptChunks(1);
+    REQUIRE_FALSE(vector.ClearFor(std::chrono::nanoseconds(0)));
+    REQUIRE(vector.AllocatedChunks() == kKept - 1);
     REQUIRE(vector.PopChunk() == 0);
     REQUIRE(vector.AllocatedChunks() == 1);
     vector.SetKeptChunks(0);
