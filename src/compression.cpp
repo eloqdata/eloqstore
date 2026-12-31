@@ -194,7 +194,7 @@ void DictCompression::AddSample(std::string_view sample)
 };
 
 void DictCompression::SampleAndBuildDictionaryIfNeeded(
-    const WriteEntryList &entries)
+    const ChunkedVector<WriteDataEntry> &entries)
 {
     if (!Options()->enable_compression || HasDictionary())
     {

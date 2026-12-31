@@ -4,10 +4,10 @@
 #include <string_view>
 #include <utility>
 
+#include "chunked_vector.h"
 #include "storage/data_page_builder.h"
 #include "storage/index_page_builder.h"
 #include "tasks/write_task.h"
-#include "write_entry_list.h"
 #include "write_tree_stack.h"
 
 namespace eloqstore
@@ -29,7 +29,7 @@ public:
      * @param entries The entries, in ascending order of their keys. They stay
      * the caller's and must outlive the use.
      */
-    void SetBatch(WriteEntryList &entries);
+    void SetBatch(ChunkedVector<WriteDataEntry> &entries);
     KvError Apply();
 
     KvError Truncate(std::string_view trunc_pos);
@@ -96,12 +96,12 @@ private:
     std::string RightBound(bool is_data_page);
 
     /** The entries being applied; not owned. See SetBatch(). */
-    WriteEntryList *data_batch_{nullptr};
+    ChunkedVector<WriteDataEntry> *data_batch_{nullptr};
     DataPage applying_page_;
     /**
      * @brief Batch of updates that need to be applied on the TTL tree.
      */
-    WriteEntryList ttl_batch_;
+    ChunkedVector<WriteDataEntry> ttl_batch_;
     bool do_update_ttl_{};
     inline void UpdateTTL(uint64_t expire_ts, std::string_view key, WriteOp op);
 

@@ -3021,6 +3021,11 @@ void BatchWriteRequest::Clear()
     batch_.clear();
 }
 
+bool BatchWriteRequest::ClearFor(std::chrono::microseconds budget)
+{
+    return batch_.ClearFor(budget);
+}
+
 void TruncateRequest::SetArgs(TableIdent tbl_id, std::string_view position)
 {
     SetTableId(std::move(tbl_id));

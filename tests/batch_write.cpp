@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -629,10 +630,12 @@ TEST_CASE("EloqStoreBytes keep short bytes inside and long ones in a block",
     REQUIRE(built.empty());
 }
 
-TEST_CASE("a write entry list keeps its entries in chunks", "[batch_write]")
+TEST_CASE("a chunked vector keeps its elements in chunks", "[batch_write]")
 {
-    using eloqstore::WriteEntryList;
-    constexpr size_t kChunk = WriteEntryList::kChunkEntries;
+    using WriteEntryList = eloqstore::ChunkedVector<eloqstore::WriteDataEntry>;
+    constexpr size_t kChunk = WriteEntryList::kChunkElements;
+    // 512 entries: the largest power of two in 64 KB.
+    REQUIRE(kChunk == 512);
     auto key_of = [](size_t i)
     {
         char key[16];
@@ -724,14 +727,91 @@ TEST_CASE("a write entry list keeps its entries in chunks", "[batch_write]")
     REQUIRE(moved.AllocatedChunks() == 0);
 }
 
+TEST_CASE("a chunked vector is cleared a chunk at a time", "[batch_write]")
+{
+    // Elements that count how many of them are alive, in small chunks.
+    struct Counted
+    {
+        explicit Counted(size_t *alive) : alive_(alive)
+        {
+            ++*alive_;
+        }
+        Counted(const Counted &) = delete;
+        Counted &operator=(const Counted &) = delete;
+        ~Counted()
+        {
+            --*alive_;
+        }
+        size_t *alive_;
+        char padding_[56];
+    };
+    using Vector = eloqstore::ChunkedVector<Counted, 1024>;
+    constexpr size_t kChunk = Vector::kChunkElements;
+    REQUIRE(kChunk == 16);
+    constexpr size_t kKept = Vector::kDefaultKeptChunks;
+
+    size_t alive = 0;
+    Vector vector;
+    const size_t count = (kKept + 5) * kChunk + 3;
+    for (size_t i = 0; i < count; ++i)
+    {
+        vector.emplace_back(&alive);
+    }
+    REQUIRE(alive == count);
+    REQUIRE(vector.AllocatedChunks() == kKept + 6);
+
+    // A step removes the last chunk's elements: first the three of the chunk
+    // that is not full, then a whole chunk.
+    REQUIRE(vector.PopChunk() == count - 3);
+    REQUIRE(alive == count - 3);
+    REQUIRE(vector.AllocatedChunks() == kKept + 5);
+    REQUIRE(vector.PopChunk() == count - 3 - kChunk);
+    REQUIRE(alive == count - 3 - kChunk);
+    REQUIRE(vector.AllocatedChunks() == kKept + 4);
+
+    // With no time at all a call still removes one chunk, and says that
+    // elements are left.
+    REQUIRE_FALSE(vector.ClearFor(std::chrono::nanoseconds(0)));
+    REQUIRE(vector.size() == count - 3 - 2 * kChunk);
+    REQUIRE(alive == vector.size());
+    size_t calls = 1;
+    while (!vector.ClearFor(std::chrono::nanoseconds(0)))
+    {
+        ++calls;
+        REQUIRE(alive == vector.size());
+    }
+    // One chunk per call; the last call finds the last chunk and the end.
+    REQUIRE(calls == kKept + 3);
+    REQUIRE(vector.empty());
+    REQUIRE(alive == 0);
+    REQUIRE(vector.AllocatedChunks() == kKept);
+
+    // With enough time one call removes everything.
+    for (size_t i = 0; i < count; ++i)
+    {
+        vector.emplace_back(&alive);
+    }
+    REQUIRE(vector.ClearFor(std::chrono::seconds(10)));
+    REQUIRE(alive == 0);
+    REQUIRE(vector.AllocatedChunks() == kKept);
+
+    // On an empty vector a step only frees the chunks that are not kept.
+    vector.SetKeptChunks(1);
+    REQUIRE(vector.PopChunk() == 0);
+    REQUIRE(vector.AllocatedChunks() == 1);
+    vector.SetKeptChunks(0);
+    REQUIRE(vector.ClearFor(std::chrono::nanoseconds(0)));
+    REQUIRE(vector.AllocatedChunks() == 0);
+}
+
 TEST_CASE("a batch larger than the kept chunks is written and its chunks freed",
           "[batch_write]")
 {
-    using eloqstore::WriteEntryList;
+    using WriteEntryList = eloqstore::ChunkedVector<eloqstore::WriteDataEntry>;
     eloqstore::EloqStore *store = InitStore(append_opts);
     const eloqstore::TableIdent tbl_id{"chunks", 0};
     const size_t count = (WriteEntryList::kDefaultKeptChunks + 2) *
-                             WriteEntryList::kChunkEntries +
+                             WriteEntryList::kChunkElements +
                          11;
     eloqstore::BatchWriteRequest request;
     request.SetTableId(tbl_id);
@@ -747,13 +827,20 @@ TEST_CASE("a batch larger than the kept chunks is written and its chunks freed",
     }
     store->ExecSync(&request);
     REQUIRE(request.Error() == eloqstore::KvError::NoError);
-    request.Clear();
+    // Cleared in steps, as a thread that must not be held does it.
+    size_t steps = 1;
+    while (!request.ClearFor(std::chrono::microseconds(0)))
+    {
+        ++steps;
+    }
+    REQUIRE(steps == WriteEntryList::kDefaultKeptChunks + 3);
+    REQUIRE(request.batch_.empty());
     REQUIRE(request.batch_.AllocatedChunks() ==
             WriteEntryList::kDefaultKeptChunks);
 
     for (size_t i : {size_t{0},
-                     WriteEntryList::kChunkEntries - 1,
-                     WriteEntryList::kChunkEntries,
+                     WriteEntryList::kChunkElements - 1,
+                     WriteEntryList::kChunkElements,
                      count / 2,
                      count - 1})
     {

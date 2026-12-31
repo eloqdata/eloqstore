@@ -198,7 +198,7 @@ void BatchWriteTask::Reset(const TableIdent &tbl_id)
     }
 }
 
-void BatchWriteTask::SetBatch(WriteEntryList &entries)
+void BatchWriteTask::SetBatch(ChunkedVector<WriteDataEntry> &entries)
 {
 #ifndef NDEBUG
     const Comparator *cmp = Comp();
@@ -2034,7 +2034,7 @@ KvError BatchWriteTask::CleanExpiredKeys()
         }
     }
 
-    WriteEntryList data_batch, ttl_batch;
+    ChunkedVector<WriteDataEntry> data_batch, ttl_batch;
     const uint64_t now_ts_ms = utils::UnixTs<chrono::milliseconds>();
     const uint64_t now_ts_us = utils::UnixTs<chrono::microseconds>();
     uint64_t next_expire_ts = 0;
