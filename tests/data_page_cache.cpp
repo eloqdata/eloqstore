@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common.h"
+#include "fail_point.h"
 #include "test_utils.h"
 
 using test_util::MapVerifier;
@@ -154,6 +155,41 @@ TEST_CASE("data page cache: works in append mode", "[data_page_cache]")
     // Pages just written should be in cache from WritePage promotion.
     REQUIRE(store->DataCacheHits() > 0);
 }
+
+#ifndef NDEBUG
+TEST_CASE("failed index relocation cannot leak into a later manifest snapshot",
+          "[data_page_cache][compact][abort]")
+{
+    using namespace eloqstore;
+    KvOptions opts = append_opts;
+    opts.pages_per_file_shift = 1;
+    opts.file_amplify_factor = 0;
+    opts.enable_data_page_cache = false;
+    // Make WritePage observe the failed completion before it returns.
+    opts.write_buffer_size = 0;
+    opts.write_buffer_ratio = 0;
+    opts.max_write_batch_pages = 1;
+    opts.manifest_limit = page_align;  // Force a snapshot on the next write.
+    EloqStore *store = InitStore(opts);
+    MapVerifier verify(test_tbl_id, store, false);
+    verify.Upsert(1);
+
+    CompactRequest compact;
+    compact.SetTableId(test_tbl_id);
+    FailPoint::GetInstance().ArmOnce("IndexPageWriteFail");
+    store->ExecSync(&compact);
+    FailPoint::GetInstance().Disarm();
+    REQUIRE(compact.Error() == KvError::IoFail);
+
+    // This update reuses the aborted destination for data, leaving the
+    // logical root unchanged. Replay must still find the original index.
+    verify.Upsert(1);
+    store->Stop();
+    REQUIRE(store->Start(MainBranchName, 0) == KvError::NoError);
+    verify.Read(1);
+    verify.Validate();
+}
+#endif
 
 TEST_CASE("data page cache: OOM retry under concurrent writes",
           "[data_page_cache][oom_retry]")

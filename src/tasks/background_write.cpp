@@ -283,8 +283,10 @@ KvError BackgroundWrite::DoCompactDataFile(MovingCachedPages &moving_cached)
                     FilePageId src_fp_id = handle->GetFilePageId();
                     handle->SetFilePageId(new_fp_id);
                     err = WritePage(handle, new_fp_id);
-                    CHECK_KV_ERR(err);
+                    // WritePage can report an error before it returns.
+                    // Include this page in rollback even on that path.
                     moving_cached.Add(std::move(handle), src_fp_id);
+                    CHECK_KV_ERR(err);
                 }
                 else
                 {
